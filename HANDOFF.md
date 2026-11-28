@@ -1,12 +1,11 @@
 # Handoff: Kindle Library startup
 
 For current work, use the
-[camera-independent driver study](tools/startup-observer/portrait-notification/DRIVER-AB.md).
-The pilot and the separately approved replacement both returned safely and
-produced zero measured pairs. The replacement stopped at the A warmup with
-an unclassified read refusal. The old receipts cannot identify the failing
-stage; an offline-verified read protocol now distinguishes it for a future
-visit. The separate
+[one-shot collection check](tools/startup-observer/portrait-notification/DRIVER-AB.md#one-shot-collection-check).
+It prepares one untimed polling visit, separate from the driver A/B. The
+pilot and its replacement returned safely with zero measured pairs; old
+receipts do not identify their exact read failures. Any physical check still
+needs separate authorization and exclusive device handoff. The separate
 [offline first-screen plan](tools/startup-observer/portrait-notification/FIRST-SCREEN-AB.md)
 retains the visible endpoint and loading-dwell gate. The
 [November 28 notification record](docs/review/STARTUP_NOTIFICATION_HANDOFF_20261128.md#physical-notification-diagnostic-completed)

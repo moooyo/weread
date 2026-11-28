@@ -110,7 +110,48 @@ the block loader and was removed. These are readback checks, not optical or
 startup samples. No physical device was contacted and no new batch was sealed.
 Any follow-up needs a fresh visit and separate authorization.
 
-## Execution gates
+## One-shot collection check
+
+`run_collection_check.py` prepares one A (polling) visit with a fresh label and
+purpose `portrait-driver-collection-check`. It uses the unchanged public A
+archive and the latest fully audited handback as the expected original. This
+is not proof of the current installed files: the runner still checks their
+identity and bytes before `prepare` can navigate. No B arm or next slot exists.
+
+The only pass is a same-launch, populated Library submission followed by a
+valid snapshot of takeover, the owned portrait command, `SEND` and matching
+uncached `WAIT`, then independent release with native state restored and the
+original files verified. The visit remains `not_timed` even on success. A
+snapshot failure keeps its bounded reason separate from handback; recovery is
+close-only with the original token and does not retry collection. Do not mix
+this visit into the A/B, use it as an optical sample, or reopen its label.
+
+On `test-env`, the `seal` and `preflight` actions require network isolation.
+Use a fresh private worker, the immutable offline A/B material, the retained
+returned driver worker and the reviewed BusyBox:
+
+```sh
+unshare --net python3 -I -B "$CHECK" seal --work "$WORK" \
+    --material "$OFFLINE_MATERIAL" --returned-work "$RETURNED_WORKER" --busybox "$BUSYBOX"
+unshare --net python3 -I -B "$CHECK" preflight --work "$WORK" --material "$OFFLINE_MATERIAL"
+```
+
+Preflight does not create an attempt or read credentials. The one-shot
+operator requires a plan-bound offline receipt covering stage/install framing,
+read framing, the firmware read rehearsal and isolated transaction controls.
+Device authorization and explicit handoff are separate requirements. If both
+are supplied later, use the same frozen worker and shared lock for the one
+visit; a successful verification does not authorize an A/B or a deployment.
+
+The sealed one-shot passed 101 host regressions, seven transaction tests each
+under GNU and BusyBox, four ARM loopback install controls, ten loopback read
+controls, and four read-wire controls through the isolated Scribe 5.20.1
+firmware's Dropbear. The first guest attempt failed before boot because the
+Unix socket path was too long; the shorter-path rerun passed and removed its
+guest disk. The guest read checks use synthetic outcomes, not a physical
+Library launch. No device connection, lease or formal sample was made.
+
+## A/B execution gates
 
 Use a new private worker directory on `test-env` with the reviewed source staged
 under `src`. The original optical-preflight headers and packages remain

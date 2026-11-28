@@ -20,7 +20,7 @@ import time
 
 from load_progress import DIAGNOSTIC_INSTALL_SECONDS, DIAGNOSTIC_RECEIVE_SECONDS, HEADER_RECEIVED, checked_progress
 import portrait_read_wire
-from qualified_submit import PORTRAIT_DRIVER_PURPOSE, PORTRAIT_OBSERVATION_PURPOSES
+from qualified_submit import PORTRAIT_COLLECTION_CHECK_PURPOSE, PORTRAIT_DRIVER_PURPOSES, PORTRAIT_OBSERVATION_PURPOSES
 from run_daily_render import LABEL, SHARED, Refused, now, public_reason
 from stock_ab_transaction import (LOAD_CLOSE_RECEIPTS, METADATA, WireRefusal, bind_syscall_refusal, checkpoint,
                                   drive, fresh_journal, initial, valid_installation_receipt, valid_journal)
@@ -374,7 +374,11 @@ def execute(args, *, diagnostic_verifier=None, collect_diagnostic=None):
     observe = config['purpose'] in PORTRAIT_OBSERVATION_PURPOSES
     if observe != (diagnostic_verifier is not None):
         raise Refused('invalid_diagnostic_scope')
-    driver = config['purpose'] == PORTRAIT_DRIVER_PURPOSE
+    driver = config['purpose'] in PORTRAIT_DRIVER_PURPOSES
+    collection_check = config['purpose'] == PORTRAIT_COLLECTION_CHECK_PURPOSE
+    if collection_check and (config['lane'] != 'A' or config['role'] != 'collection_check' or
+                             any(type(config[key]) is not int or config[key] != 0 for key in ('slot','pair'))):
+        raise Refused('invalid_collection_check_scope')
     expected = {key:config[key] for key in METADATA}
     if observe:
         budgets = dict(receive_deadline_s=DIAGNOSTIC_RECEIVE_SECONDS, host_install_deadline_s=DIAGNOSTIC_INSTALL_SECONDS)

@@ -4,7 +4,7 @@ import json
 import os
 import re
 
-from qualified_submit import (ISOLATED_SUBMISSION, PORTRAIT_DIAGNOSTIC_PURPOSE, PORTRAIT_OBSERVATION_PURPOSES,
+from qualified_submit import (ISOLATED_SUBMISSION, PORTRAIT_OBSERVATION_PURPOSES, PORTRAIT_UNTIMED_PURPOSES,
                               SUBMITTED, checked_submission, qualify)
 from run_daily_render import CLOCK, Refused, json_line, now, release_bounds
 
@@ -41,7 +41,7 @@ def valid_installation_receipt(row, state):
 
 def initial(config, owner):
     return dict({key: config[key] for key in METADATA}, owner=owner, protocol='isolated_stock_launch',
-                measurement_build=('temporary_diagnostic_build' if config['purpose'] == PORTRAIT_DIAGNOSTIC_PURPOSE
+                measurement_build=('temporary_diagnostic_build' if config['purpose'] in PORTRAIT_UNTIMED_PURPOSES
                                    else 'temporary_measurement_build'), fixture='disposable_public', started_at_utc=now(),
                 operations=[], guard_checks=[], primary='not_timed', released=False, device_accessed=False,
                 recovery_required=False, native_guard_verified=False)
@@ -148,7 +148,7 @@ def valid_journal(journal, label):
 
 def drive(transport, release, report, journal, save, persist, *, recovering=False, expected_installation=None,
           capture_diagnostic=None):
-    diagnostic = report['purpose'] == PORTRAIT_DIAGNOSTIC_PURPOSE
+    untimed = report['purpose'] in PORTRAIT_UNTIMED_PURPOSES
     observe = report['purpose'] in PORTRAIT_OBSERVATION_PURPOSES
     if not recovering and observe != (capture_diagnostic is not None):
         raise Refused('invalid_diagnostic_scope')
@@ -294,7 +294,7 @@ def drive(transport, release, report, journal, save, persist, *, recovering=Fals
         return 0
     if 'refused' in report or not report['native_guard_verified']:
         return 1
-    if diagnostic:
+    if untimed:
         return 0
     try:
         result = qualify(report)

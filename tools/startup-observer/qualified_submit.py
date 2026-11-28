@@ -15,14 +15,17 @@ SUBMITTED = re.compile(r'WEREAD_LIBRARY_SUBMITTED ([0-9a-f]{16}) ([1-9][0-9]{0,1
 REQUEST_LIFETIME_NS = 60_000_000_000
 PORTRAIT_DIAGNOSTIC_PURPOSE = 'portrait-notification-diagnostic'
 PORTRAIT_DRIVER_PURPOSE = 'portrait-notification-driver-ab'
-PORTRAIT_OBSERVATION_PURPOSES = frozenset((PORTRAIT_DIAGNOSTIC_PURPOSE, PORTRAIT_DRIVER_PURPOSE))
+PORTRAIT_COLLECTION_CHECK_PURPOSE = 'portrait-driver-collection-check'
+PORTRAIT_DRIVER_PURPOSES = frozenset((PORTRAIT_DRIVER_PURPOSE, PORTRAIT_COLLECTION_CHECK_PURPOSE))
+PORTRAIT_UNTIMED_PURPOSES = frozenset((PORTRAIT_DIAGNOSTIC_PURPOSE, PORTRAIT_COLLECTION_CHECK_PURPOSE))
+PORTRAIT_OBSERVATION_PURPOSES = PORTRAIT_DRIVER_PURPOSES | PORTRAIT_UNTIMED_PURPOSES
 
 
 def qualify(report):
     """Use the live arm and collect receipts, including the original stage's tile release."""
     if not isinstance(report, dict) or not isinstance(report.get('label'), str) or not LABEL.fullmatch(report['label']):
         raise Refused('unknown_batch')
-    if report.get('purpose') == PORTRAIT_DIAGNOSTIC_PURPOSE:
+    if report.get('purpose') in PORTRAIT_UNTIMED_PURPOSES:
         raise Refused('diagnostic_only')
     if (report.get('released') is not True or report.get('owner_and_token_checked') is not True or
             report.get('recovery_required') is not False or not isinstance(report.get('released_at_utc'), str) or
