@@ -14,6 +14,8 @@ ISOLATED_SEQUENCE = ISOLATED_SUBMISSION + ('stop', 'restore', 'close', 'absent')
 SUBMITTED = re.compile(r'WEREAD_LIBRARY_SUBMITTED ([0-9a-f]{16}) ([1-9][0-9]{0,18}) (entries|empty)\n')
 REQUEST_LIFETIME_NS = 60_000_000_000
 PORTRAIT_DIAGNOSTIC_PURPOSE = 'portrait-notification-diagnostic'
+PORTRAIT_DRIVER_PURPOSE = 'portrait-notification-driver-ab'
+PORTRAIT_OBSERVATION_PURPOSES = frozenset((PORTRAIT_DIAGNOSTIC_PURPOSE, PORTRAIT_DRIVER_PURPOSE))
 
 
 def qualify(report):

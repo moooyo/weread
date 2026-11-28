@@ -4,7 +4,8 @@ import json
 import os
 import re
 
-from qualified_submit import ISOLATED_SUBMISSION, PORTRAIT_DIAGNOSTIC_PURPOSE, SUBMITTED, checked_submission, qualify
+from qualified_submit import (ISOLATED_SUBMISSION, PORTRAIT_DIAGNOSTIC_PURPOSE, PORTRAIT_OBSERVATION_PURPOSES,
+                              SUBMITTED, checked_submission, qualify)
 from run_daily_render import CLOCK, Refused, json_line, now, release_bounds
 
 
@@ -148,7 +149,8 @@ def valid_journal(journal, label):
 def drive(transport, release, report, journal, save, persist, *, recovering=False, expected_installation=None,
           capture_diagnostic=None):
     diagnostic = report['purpose'] == PORTRAIT_DIAGNOSTIC_PURPOSE
-    if not recovering and diagnostic != (capture_diagnostic is not None):
+    observe = report['purpose'] in PORTRAIT_OBSERVATION_PURPOSES
+    if not recovering and observe != (capture_diagnostic is not None):
         raise Refused('invalid_diagnostic_scope')
     if expected_installation is not None and not valid_installation_receipt(expected_installation, 'original'):
         raise Refused('invalid_installation_baseline')
@@ -156,7 +158,7 @@ def drive(transport, release, report, journal, save, persist, *, recovering=Fals
     label = report['label']
 
     def install_evidence(mode, row):
-        if mode == 'install' and diagnostic:
+        if mode == 'install' and observe:
             row['install_receive'] = getattr(transport, 'install_receive', None)
 
     def step(mode, action):
@@ -248,7 +250,7 @@ def drive(transport, release, report, journal, save, persist, *, recovering=Fals
             call('claim')
             call('witness')
             step('library_submit', channel.collect)
-            if diagnostic:
+            if observe:
                 submission = checked_submission(report, ISOLATED_SUBMISSION, isolated=True)
                 if submission['content'] != 'entries':
                     raise Refused('unexpected_public_fixture_content')

@@ -1,11 +1,13 @@
 # Handoff: Kindle Library startup
 
-For current work, use the [offline first-screen A/B plan](tools/startup-observer/portrait-notification/FIRST-SCREEN-AB.md).
-It prepares matched polling and notification arms but does not measure
-visible first-screen performance or authorize device access. The
+For current work, use the
+[camera-independent driver study](tools/startup-observer/portrait-notification/DRIVER-AB.md).
+Two physical warmups returned, but B's auxiliary observation was refused;
+there are zero measured pairs. The separate
+[offline first-screen plan](tools/startup-observer/portrait-notification/FIRST-SCREEN-AB.md)
+retains the visible endpoint and loading-dwell gate. The
 [November 28 notification record](docs/review/STARTUP_NOTIFICATION_HANDOFF_20261128.md#physical-notification-diagnostic-completed)
-records a returned diagnostic that observed one timely hint. That proves
-that the mechanism can work, not that startup is faster. The retired
+shows that the mechanism can work, not that startup is faster. The retired
 comparison, the [November 26 power-wait handoff](docs/STARTUP_POWER_WAIT_HANDOFF_20261126.md),
 and the rest of this file are historical.
 

@@ -19,7 +19,7 @@ import tempfile
 import time
 
 from load_progress import DIAGNOSTIC_INSTALL_SECONDS, DIAGNOSTIC_RECEIVE_SECONDS, HEADER_RECEIVED, checked_progress
-from qualified_submit import PORTRAIT_DIAGNOSTIC_PURPOSE
+from qualified_submit import PORTRAIT_DRIVER_PURPOSE, PORTRAIT_OBSERVATION_PURPOSES
 from run_daily_render import LABEL, SHARED, Refused, now, public_reason
 from stock_ab_transaction import (LOAD_CLOSE_RECEIPTS, METADATA, WireRefusal, bind_syscall_refusal, checkpoint,
                                   drive, fresh_journal, initial, valid_installation_receipt, valid_journal)
@@ -360,11 +360,12 @@ def execute(args, *, diagnostic_verifier=None, collect_diagnostic=None):
         body = (plan / 'device.sh').read_bytes()
     else:
         config, body = diagnostic_verifier(work, plan, recovery=bool(args.recover))
-    diagnostic = config['purpose'] == PORTRAIT_DIAGNOSTIC_PURPOSE
-    if diagnostic != (diagnostic_verifier is not None):
+    observe = config['purpose'] in PORTRAIT_OBSERVATION_PURPOSES
+    if observe != (diagnostic_verifier is not None):
         raise Refused('invalid_diagnostic_scope')
+    driver = config['purpose'] == PORTRAIT_DRIVER_PURPOSE
     expected = {key:config[key] for key in METADATA}
-    if diagnostic:
+    if observe:
         budgets = dict(receive_deadline_s=DIAGNOSTIC_RECEIVE_SECONDS, host_install_deadline_s=DIAGNOSTIC_INSTALL_SECONDS)
         marker = f"exec timeout -s KILL {DIAGNOSTIC_RECEIVE_SECONDS} /bin/sh -c '".encode('ascii')
         if (any(type(config.get(key)) is not int or config[key] != value for key, value in budgets.items())
@@ -380,7 +381,8 @@ def execute(args, *, diagnostic_verifier=None, collect_diagnostic=None):
         print(json.dumps(dict(**expected, validated=True, device_accessed=False, lease_requested=False)))
         return 0
     expected_installation = getattr(args, 'expected_installation', None)
-    if expected_installation is not None and not valid_installation_receipt(expected_installation, 'original'):
+    if ((driver and not args.recover and expected_installation is None) or
+            expected_installation is not None and not valid_installation_receipt(expected_installation, 'original')):
         raise Refused('invalid_installation_baseline')
     if not args.owner or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}', args.owner) or not args.lease_tool:
         raise ValueError('An owner and approved lease utility are required')
@@ -394,7 +396,7 @@ def execute(args, *, diagnostic_verifier=None, collect_diagnostic=None):
         password = password_input()
         attempt = original_attempt(plan, config, args)
         report = initial(config, args.owner)
-        if diagnostic:
+        if observe:
             report.update(budgets)
         receipt = attempt / ('recovery.json' if args.recover else 'operations.json')
         if args.recover and receipt.exists():
@@ -444,7 +446,7 @@ def execute(args, *, diagnostic_verifier=None, collect_diagnostic=None):
             env = dict(os.environ, SSH_ASKPASS=str(askpass), SSH_ASKPASS_REQUIRE='force', DISPLAY='unused',
                        WEREAD_TRANSIENT_PASSWORD=password)
             wire = None if args.recover else staged_wire(archive,install_header,Path(private)/'install.stream')
-            transport = Transport(ssh, body, label, archive, originals, env, owned, wire=wire, diagnostic=diagnostic)
+            transport = Transport(ssh, body, label, archive, originals, env, owned, wire=wire, diagnostic=observe)
             signal.signal(signal.SIGTERM, interrupt)
             if args.recover:
                 original = read_json(attempt/'operations.json')
@@ -486,7 +488,7 @@ def execute(args, *, diagnostic_verifier=None, collect_diagnostic=None):
                     # replace the authoritative submission/handback results.
                     diagnostic_result = {'status': 'unavailable', 'reason': 'diagnostic_collection_error'}
 
-            options = {'capture_diagnostic': capture} if diagnostic else {}
+            options = {'capture_diagnostic': capture} if observe else {}
             status = drive(transport, release, report, journal, save, persist, recovering=bool(args.recover),
                            expected_installation=expected_installation, **options)
         if report['released']:
@@ -495,8 +497,8 @@ def execute(args, *, diagnostic_verifier=None, collect_diagnostic=None):
                        released=report['released'], recovery_required=report['recovery_required'],
                        reason=report.get('close_reason') or report.get('refused') or report.get('qualification_reason'),
                        receipt=str(receipt))
-        if diagnostic and not args.recover:
-            path = attempt/'portrait-notification.json'
+        if observe and not args.recover:
+            path = attempt/('portrait-driver.json' if driver else 'portrait-notification.json')
             independent = diagnostic_result | {'label':label, 'purpose':config['purpose'], 'released':report['released'],
                                                'startup_timing_eligible':False}
             # Persist auxiliary evidence after leaving the physical operation.

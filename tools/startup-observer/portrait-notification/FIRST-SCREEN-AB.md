@@ -4,7 +4,9 @@
 completed notification diagnostic and from earlier comparisons. Physical
 performance is unmeasured. There is no physical entry point: each frozen
 shell exits before dispatch, and the freezer requires a network namespace
-with only loopback. Do not remove the fence to run on a Kindle.
+with only loopback. Do not remove the fence to run on a Kindle. The separate
+[camera-independent driver study](DRIVER-AB.md) uses the matched materials to
+measure software takeover and driver completion, not the visible endpoint.
 
 ## Matched experiment
 
