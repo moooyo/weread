@@ -1,11 +1,16 @@
 # Handoff: Kindle Library startup
 
 For current work, use the
-[one-shot collection check](tools/startup-observer/portrait-notification/DRIVER-AB.md#one-shot-collection-check).
-It prepares one untimed polling visit, separate from the driver A/B. The
-pilot and its replacement returned safely with zero measured pairs; old
-receipts do not identify their exact read failures. Any physical check still
-needs separate authorization and exclusive device handoff. The separate
+[formal driver A/B and collector-exit record](tools/startup-observer/portrait-notification/DRIVER-AB.md#latest-formal-batch-and-collector-exit).
+The November 28–29 batch returned all five visits and stopped at one of four
+measured pairs. One auxiliary read was interrupted after collector entry; the
+original receipt cannot identify the exact stage or the source of the signal.
+The revised reader records the last entered stage and elapsed read time
+separately from native return. Do not reopen a used slot or substitute an
+[untimed collection check](tools/startup-observer/portrait-notification/DRIVER-AB.md#one-shot-collection-check)
+for a measured visit.
+Any further physical work needs fresh preparation, specific authorization,
+and exclusive handoff. The separate
 [offline first-screen plan](tools/startup-observer/portrait-notification/FIRST-SCREEN-AB.md)
 retains the visible endpoint and loading-dwell gate. The
 [November 28 notification record](docs/review/STARTUP_NOTIFICATION_HANDOFF_20261128.md#physical-notification-diagnostic-completed)

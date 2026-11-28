@@ -189,8 +189,11 @@ class LiveShapeTests(unittest.TestCase):
                     self.assertEqual(case.run_visit(),0)
                     receipt = json.loads(case.receipt.read_bytes())
                     self.assertEqual(receipt['reason'],'diagnostic_collector_refused')
-                    self.assertEqual(receipt['read_evidence'],dict(phase='collector',ssh_returncode=1,device_returncode=1,
-                                                                  refusal=expected,framing_valid=True))
+                    evidence = receipt['read_evidence']
+                    self.assertEqual(evidence.pop('phase'),expected)
+                    self.assertGreaterEqual(evidence.pop('device_elapsed_cs'),0)
+                    self.assertGreaterEqual(evidence.pop('host_elapsed_ms'),0)
+                    self.assertEqual(evidence,dict(ssh_returncode=1,device_returncode=1,refusal=expected,framing_valid=True))
                     self.assertTrue(receipt['released']); self.assertFalse(case.token.exists()); case.assert_lock(held=False)
                 self.apply(scenario)
 
@@ -201,6 +204,45 @@ class LiveShapeTests(unittest.TestCase):
             receipt = json.loads(case.receipt.read_bytes())
             self.assertEqual(receipt['reason'],'library_frame_snapshot_unavailable')
             self.assertTrue(receipt['released']); self.assertFalse(case.stage.exists()); case.assert_lock(held=False)
+        self.apply(scenario)
+
+    def test_interrupted_collector_records_the_stage_and_preserves_return(self):
+        def scenario(case):
+            case.config['lane'] = 'B'
+            hook = b'entry_guard() {\n'
+            self.assertEqual(case.code.count(hook),1)
+            interrupt = b'    if [ "$mode" = portrait_diagnostic ]; then command kill -KILL "$$"; fi\n'
+            case.code = case.code.replace(hook,hook+interrupt)
+            (case.plan/'device.sh').write_bytes(case.code)
+            self.assertEqual(case.run_visit(),0)
+            receipt = json.loads(case.receipt.read_bytes())
+            self.assertEqual(receipt['reason'],'diagnostic_device_watchdog_or_signal')
+            evidence = receipt['read_evidence']
+            self.assertEqual((evidence['phase'],evidence['device_returncode']),('entry_guard',137))
+            self.assertLess(evidence['device_elapsed_cs'],1200)
+            self.assertTrue(receipt['released']); self.assertFalse(case.token.exists()); case.assert_lock(held=False)
+        self.apply(scenario)
+
+    def test_watchdog_cannot_publish_a_late_snapshot_or_block_return(self):
+        def scenario(case):
+            case.config['lane'] = 'B'
+            hook = b'read_driver_startup_log() (\n'
+            self.assertEqual(case.code.count(hook),1)
+            stall = b'    case "$1" in */portrait-shell) command sleep 4.2;; esac\n'
+            case.code = case.code.replace(hook,hook+stall)
+            (case.plan/'device.sh').write_bytes(case.code)
+            with patch.object(runner,'PORTRAIT_DEVICE_SECONDS',4):
+                self.assertEqual(case.run_visit(),0)
+            receipt = json.loads(case.receipt.read_bytes())
+            report = json.loads((case.attempt/'operations.json').read_bytes())
+            self.assertEqual(receipt['reason'],'diagnostic_device_watchdog_or_signal')
+            evidence = receipt['read_evidence']
+            self.assertEqual((evidence['phase'],evidence['ssh_returncode'],evidence['device_returncode']),('portrait_trace',137,137))
+            self.assertTrue(evidence['framing_valid'])
+            self.assertGreaterEqual(evidence['device_elapsed_cs'],399)
+            self.assertTrue(report['native_guard_verified'] and receipt['released'])
+            self.assertEqual(case.calls[-5:],['stop','restore','close','absent','audit_after'])
+            self.assertFalse(case.stage.exists()); self.assertFalse(case.token.exists()); case.assert_lock(held=False)
         self.apply(scenario)
 
     def test_driver_transport_requires_expected_original_before_any_action(self):

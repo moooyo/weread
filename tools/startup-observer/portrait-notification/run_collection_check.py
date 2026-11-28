@@ -23,7 +23,7 @@ import first_screen as frame
 import freeze_first_screen as frozen
 import run_driver_ab as driver
 from load_progress import DIAGNOSTIC_INSTALL_SECONDS, DIAGNOSTIC_RECEIVE_SECONDS
-from portrait_read_wire import REFUSALS
+from portrait_read_wire import PHASES, REFUSALS
 from qualified_submit import PORTRAIT_COLLECTION_CHECK_PURPOSE as PURPOSE
 from run_daily_render import LABEL, Refused
 from run_stock_ab_range import LEASE_TOOL, controller_guard
@@ -173,12 +173,15 @@ def result(work, material):
         failure = out | {'result':'returned_without_collection', 'reason':reason}
         if 'read_evidence' in snapshot:
             evidence = snapshot['read_evidence']
-            need(type(evidence) is dict and evidence.keys() == {'phase','ssh_returncode','device_returncode','refusal','framing_valid'} and
-                 evidence['phase'] in ('not_seen','command','header','collector') and type(evidence['framing_valid']) is bool and
+            need(type(evidence) is dict and evidence.keys() == {'phase','ssh_returncode','device_returncode','refusal','framing_valid',
+                                                               'device_elapsed_cs','host_elapsed_ms'} and
+                 evidence['phase'] in ('not_seen', *PHASES) and type(evidence['framing_valid']) is bool and
                  (evidence['refusal'] is None or type(evidence['refusal']) is str and evidence['refusal'] in
                   {code.decode('ascii') for code in REFUSALS}) and
                  all(evidence[k] is None or type(evidence[k]) is int and low <= evidence[k] <= 255
-                     for k,low in (('ssh_returncode',-255),('device_returncode',0))), 'invalid_collection_read_evidence')
+                     for k,low in (('ssh_returncode',-255),('device_returncode',0))) and
+                 all(evidence[k] is None or type(evidence[k]) is int and evidence[k] >= 0
+                     for k in ('device_elapsed_cs','host_elapsed_ms')), 'invalid_collection_read_evidence')
             failure['read_evidence'] = evidence
         return failure
     rows = snapshot.get('records')

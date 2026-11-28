@@ -151,6 +151,71 @@ Unix socket path was too long; the shorter-path rerun passed and removed its
 guest disk. The guest read checks use synthetic outcomes, not a physical
 Library launch. No device connection, lease or formal sample was made.
 
+## Latest formal batch and collector exit
+
+On November 28–29, 2026 (Asia/Shanghai), both warmups and the first measured
+`AB` pair qualified on the Kindle Scribe 2022 / 5.19.5. The next B reached a
+verified populated Library submission, but the auxiliary read was interrupted
+and produced no qualifying snapshot. The batch stopped with **one of four
+pairs**; all five visits independently restored native state and returned with
+unchanged original files. The first pair's A-minus-B intervals were:
+
+| Endpoint | A-minus-B |
+| --- | ---: |
+| Initial takeover | +130 to +170 ms |
+| Owned portrait command | −70 to −30 ms |
+| Release to driver `SEND` | −140.078 to −138.104 ms |
+| Release to matching driver `WAIT` | −139.946 to −137.971 ms |
+
+The takeover saving in this one pair did not carry over to `SEND` or `WAIT`.
+The batch cannot decide whether notification waiting improves takeover. It
+never measured optical first screen or visible loading dwell.
+
+The interrupted B accepted the full 118,419-byte script and entered the
+collector. The terminal device receipt and SSH exit both reported 137, without
+a specific refusal. The old collector checkpoint preceded ownership and GUI
+checks. The host timestamps bracket completion of submission through completion
+of `stop` (21.023 s on the failed B versus 18.181–19.587 s on the four successes);
+that interval does not measure how long the collector ran. In the four
+successes, the validated driver `WAIT` preceded the on-device submission witness
+observation by 4.701–10.367 s. The interrupted B has no `WAIT` record; the
+successes do not prove where it stopped.
+
+Isolated controls reproduced that same terminal status both when a watchdog
+expired and when the command received an early `SIGKILL`. Artificial delays
+in the entry proof, GUI checks, frame read, and launcher-log reads reproduced
+the old coarse checkpoint. BusyBox also reproduced a separate framing defect:
+when it killed the watched shell, an old collector subshell could publish rows
+after the terminal receipt. The physical receipt was well framed, so this
+second finding does not explain that interruption.
+
+The revised auxiliary reader records the last entered stage (entry guard,
+submission anchor, initial GUI binding, frame snapshot, GUI recheck, either
+launcher log, or final GUI proof). The frame snapshot stage includes checks
+around the existing `WAIT` evidence, not a second driver call. The outer shell
+brackets the watched command with `/proc/uptime` at 10 ms resolution, excluding
+the header read; the host separately records monotonic SSH read time. Only
+elapsed values and fixed categories are retained on failure. A span near the
+12-second budget is consistent with the watchdog, not proof of who sent the
+signal. The watched shell alone publishes the snapshot; finished reads in its
+children cannot publish a late snapshot. The device/host read budgets remain
+12/25 seconds. The guards, payload limits, sample admission, and independent
+native return are unchanged. This does not resolve the historical physical
+exit or authorize opening another slot.
+
+On `test-env`, 103 host regressions, 12 driver cases each with GNU and BusyBox,
+25 related collection cases, and seven one-shot plan and transaction cases
+passed. Four additional BusyBox delay controls reported distinct stages and
+completed native return in the isolated fixture. Nine OpenSSH loopback controls
+passed with GNU, native BusyBox, and the 5.19.5 ARM BusyBox under QEMU user-mode.
+Six isolated Scribe 5.20.1 Dropbear controls passed with full-size headers.
+The injected early kill and watchdog each returned 137 in the frame snapshot
+stage; their device brackets were 0.11 s and 12.31 s, respectively. The firmware
+fixture needed integer sleeps; its unsupported fractional sleep had returned
+without exercising the watchdog. The firmware guest was removed. The offline
+preflight also accepted all ten regenerated A/B headers without starting a
+visit. These are engineering checks, not physical measurements.
+
 ## A/B execution gates
 
 Use a new private worker directory on `test-env` with the reviewed source staged

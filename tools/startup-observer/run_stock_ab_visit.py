@@ -270,16 +270,22 @@ class Transport:
             source.seek(0)
             with subprocess.Popen([*self.ssh, command], stdin=source, stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL, env=self.env, start_new_session=True) as process:
-                deadline = time.monotonic() + PORTRAIT_HOST_SECONDS
+                started = time.monotonic()
+                deadline = started + PORTRAIT_HOST_SECONDS
                 cap = limit + portrait_read_wire.OVERHEAD
                 data = bytearray()
                 completed = False
+
+                def result(status, failure=None):
+                    return portrait_read_wire.outcome(bytes(data), self.label, status, limit, failure=failure,
+                                                      require_collector=self.driver,
+                                                      host_elapsed_ms=int((time.monotonic() - started) * 1000))
+
                 try:
                     while len(data) <= cap:
                         remaining = deadline - time.monotonic()
                         if remaining <= 0 or not select.select([process.stdout], [], [], remaining)[0]:
-                            return portrait_read_wire.outcome(bytes(data), self.label, process.poll(), limit, require_collector=self.driver,
-                                                              failure='diagnostic_read_timeout')
+                            return result(process.poll(), 'diagnostic_read_timeout')
                         chunk = os.read(process.stdout.fileno(), min(4096, cap + 1 - len(data)))
                         if not chunk:
                             break
@@ -287,14 +293,12 @@ class Transport:
                         if len(data) > limit and portrait_read_wire.payload_over_limit(bytes(data), self.label, limit):
                             break
                     if len(data) > cap or portrait_read_wire.payload_over_limit(bytes(data), self.label, limit):
-                        return portrait_read_wire.outcome(bytes(data), self.label, process.poll(), limit, require_collector=self.driver,
-                                                          failure='diagnostic_output_limit')
+                        return result(process.poll(), 'diagnostic_output_limit')
                     status = process.wait(timeout=max(0, deadline - time.monotonic()))
                     completed = True
-                    return portrait_read_wire.outcome(bytes(data), self.label, status, limit, require_collector=self.driver)
+                    return result(status)
                 except subprocess.TimeoutExpired:
-                    return portrait_read_wire.outcome(bytes(data), self.label, process.poll(), limit, require_collector=self.driver,
-                                                      failure='diagnostic_read_timeout')
+                    return result(process.poll(), 'diagnostic_read_timeout')
                 finally:
                     if not completed:
                         try:
