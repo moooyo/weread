@@ -45,10 +45,12 @@ retirement, including an early refusal before navigation.
 These checks apply equally to both arms, before card release or during
 handback. The ordinary stock receiver still uses `head`. A separately sealed
 [portrait diagnostic visit](portrait-notification/README.md#install-progress-and-eof)
-can instrument the same boundary with a small static reader. It positively
-observes EOF and tracks cumulative reads and writes independently, but
-retirement still requires the separate original terminal marker and closed
-SSH. A timeout sample never unblocks a pending journal entry.
+can instrument the same boundary with a small static reader. Its separate
+240-second receive and 330-second SSH install limits do not change the
+ordinary A/B receiver, other operations, or the retirement policy. It
+positively observes EOF and tracks cumulative reads and writes independently,
+but retirement still requires the separate original terminal marker and
+closed SSH. A timeout sample never unblocks a pending journal entry.
 
 This is test tooling, not part of the production Kindle package or an
 application timing endpoint. Freeze fresh visit inputs before use; previous

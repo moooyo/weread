@@ -534,12 +534,61 @@ firmware VM or a physical visit. See the private verification summary at
 `test-env:/var/tmp/weread-receive-progress-20261128.VP1MxyYd/logs/verified.json`.
 No device connection or lease was attempted.
 
+### Second physical diagnostic attempt: still receiving at cutoff
+
+The new B-only diagnostic on Scribe 2022 / 5.19.5 also returned
+`install_receive_timeout` before opening the card. At the final sample,
+149.112 seconds after the reader started, it had read 75,707,964 of 102,967,335
+bytes (73.53%) and written 75,683,388 bytes. The sample followed the latest
+successful data read by 2.462 microseconds. It had not observed EOF. This
+shows that the input was still arriving near the cutoff and the archive was
+incomplete; it is not evidence of a full archive waiting for EOF. At the
+observed average speed, the whole archive would take about 203 seconds;
+this is an extrapolation, not a physical throughput guarantee.
+
+The original receive retirement, native return, independent stage absence,
+installation identities and byte audit passed. The owner/token returned at
+**20:43:33.054906 Asia/Shanghai**. No card input, application launch, portrait
+notification record or timing sample resulted. The original attempt remains
+private under `test-env:/var/tmp/weread-portrait-one-shot-20261128.8bljT5um`.
+Do not reopen that label or infer the cause of the earlier uninstrumented
+failure from this separate attempt.
+
+### Diagnostic-only 240/330 second policy
+
+The diagnostic renderer now freezes a 240-second receive watchdog and a
+330-second total SSH install budget. Neither limit changes the ordinary
+stock A/B runner's receive policy, the startup endpoint, or the original
+handback rules. The reader's bounded sidecar retains one-second samples all
+the way to the new receive fence, with room for its terminal sample.
+
+On `test-env`, 91 host regressions, 19 diagnostic visit tests each under GNU
+and BusyBox, and eight receiver tests each natively and under ARM QEMU
+user-mode passed. Loopback SSH used the same archived 102,967,335 bytes and
+an imposed 0.507725 MB/s host sender rate. The 150-second receive control
+refused after reading 76,611,584 bytes; the 240-second path received all bytes
+and observed EOF, with a closed SSH receipt at 203.345 host seconds. The
+full-data/no-EOF control still refused and retired: its last receiver sample
+was at 239.482 seconds, with all bytes read and EOF unobserved. Expiry of the
+outer SSH budget at 330.102 host seconds did not establish retirement.
+
+The first Scribe 5.20.1 guest attempt with an extra audit copy in the timed
+path hit the SSH limit. With that fixture-only copy removed, the unchanged
+240/330 policy passed: the guest received the full archive, validated and
+extracted both manifests, and returned the closed SSH receipt at 313.085
+host seconds. A separate complete byte comparison and guest removal passed.
+The guest used a throttled host sender but a different guest clock; the
+result does not bound physical 5.19.5 validation or include native selector
+operations. See the private verification summary at
+`test-env:/var/tmp/weread-receive-budget-20261128.dfraWx2i/logs/verified.json`.
+No physical device connection, lease, or new live plan was made.
+
 Before another separately authorized physical diagnostic, rebuild the reader,
-freeze fresh inputs and a new label against the current installation baseline,
-and qualify that exact install/control path on the designated worker. Do not
-rerun the attempted slot, change the historical verdict, or replace any
-ordinary installed component. The physical timeout and v6 notification miss
-remain separate unresolved observations.
+freeze fresh inputs and a new label against the latest audited installation
+baseline, and qualify that exact install/control path on the designated
+worker. Do not rerun an attempted slot, change the historical verdict, or
+replace any ordinary installed component. The v6 notification miss is still
+unresolved.
 
 For any separately authorized, non-diagnostic comparison, use the existing
 synthetic stock-card release bracket and the same-launch

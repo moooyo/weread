@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 
 from analyze import LIMIT, WAIT_FIELDS, analyze
+from load_progress import DIAGNOSTIC_RECEIVE_SECONDS
 from prepare import replace, source
 from qualified_submit import PORTRAIT_DIAGNOSTIC_PURPOSE
 from prepare_daily_render import check_arm_elf
@@ -31,7 +32,7 @@ def receive_program(text, reader):
     fragment = source(HERE/'receive-progress.sh').replace('@RECEIVER_BASE64@', inline).replace('@RECEIVER_BYTES@', str(len(reader)))
     text = replace(text, 'receive_archive() {\n', fragment + '\nreceive_archive() {\n')
     text = replace(text, "(exec 7<&- 8<&-; exec timeout -s KILL 150 sh -c '",
-                   "(exec 3<&- 4<&- 7<&- 8<&-; exec timeout -s KILL 150 /bin/sh -c '")
+                   f"(exec 3<&- 4<&- 7<&- 8<&-; exec timeout -s KILL {DIAGNOSTIC_RECEIVE_SECONDS} /bin/sh -c '")
     text = replace(text, '''[ "$(stat -Lc "%d:%i" /proc/self/fd/6)" = "$2" ] || exit 76
         exec head -c "$3" >/proc/self/fd/6''', '''[ "$(stat -Lc "%d:%i" /proc/self/fd/6)" = "$2" ] &&
             exec 5<"$4" && [ "$4" -ef /proc/self/fd/5 ] &&

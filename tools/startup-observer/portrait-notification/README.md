@@ -48,6 +48,9 @@ with purpose `portrait-notification-diagnostic`. Its verifier returns the
 plan metadata, its underlying stock device program with concrete archive
 length, and the fresh static ARM receive helper bytes. The adapter verifies
 that the sealed device program is exactly `device_program(base, reader)`.
+The plan must declare integer `receive_deadline_s: 240` and
+`host_install_deadline_s: 330`; offline preflight rejects a different pair
+or a device program that does not contain the new receive fence.
 Use a trial renderer that separately checks the original installation references
 and permits the verified diagnostic launcher/helper bytes. The ordinary
 stock A/B freezer is not a diagnostic material verifier. For recovery use
@@ -107,13 +110,20 @@ these are the last completed samples, not an exact deadline snapshot;
 or a malformed or unretired reply, is represented by `null`, not by zero
 bytes or a negative EOF claim.
 
-An exact archive with no EOF cannot be promoted. The 150-second device receive
-and 240-second host install deadlines, the length-plus-one fence, and the
-original retirement and handback proof still apply. The snapshot is emitted
-only after the waiting shell retakes the original writer lock, and the host
-retains it only with the original closed transport and retirement record. The
-snapshot neither authorizes cleanup nor certifies archive identity. A failure
+An exact archive with no EOF cannot be promoted. A fresh diagnostic visit
+has a 240-second device receive deadline and a separate 330-second host SSH
+install deadline. The latter covers framing, receive, validation and command
+exit; it is not extra receive time. The ordinary stock A/B limits remain
+150 and 240 seconds. The diagnostic sidecar still uses bounded one-second
+samples: at most 256 records and 40 KiB, with space for boundary and terminal
+samples. The snapshot is emitted only after the waiting shell retakes the
+original writer lock, and the host retains it only with the closed transport
+and original retirement record. The length-plus-one fence and the handback
+proof still apply. An SSH deadline expiry without retirement leaves the
+original journal pending; it does not authorize removal or retry. A failure
 in the optional progress record does not become an install or cleanup verdict.
+The two deadlines are recorded in the diagnostic preflight and operation
+receipts. Retired attempts remain tied to their original worker and limits.
 For offline controls, run `test_receive_progress.py` under `unshare --net`
 with the native compiler and again with `--reader "$QEMU_ARM" "$ARM_READER"`.
 

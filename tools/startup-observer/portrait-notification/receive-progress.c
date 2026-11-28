@@ -13,6 +13,9 @@
 
 #define MAX_ARCHIVE (180u * 1024u * 1024u)
 #define NS_PER_SECOND UINT64_C(1000000000)
+/* One routine row per second for 240 seconds, plus boundary/terminal rows. */
+#define MAX_PROGRESS_ROWS 256u
+#define RESERVED_PROGRESS_ROWS 4u
 
 struct progress {
     const char *label;
@@ -50,7 +53,7 @@ static void disable_progress(struct progress *p) {
 }
 
 static void sample(struct progress *p, const char *state, int force) {
-    if (p->fd < 0 || p->rows >= (force ? 160u : 156u)) return;
+    if (p->fd < 0 || p->rows >= (force ? MAX_PROGRESS_ROWS : MAX_PROGRESS_ROWS - RESERVED_PROGRESS_ROWS)) return;
     uint64_t now = monotonic_ns();
     if (!p->started || now < p->started || now < p->last_read || now < p->reported) {
         disable_progress(p);

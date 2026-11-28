@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from qualified_submit import ISOLATED_SEQUENCE
+from qualified_submit import ISOLATED_SEQUENCE, PORTRAIT_DIAGNOSTIC_PURPOSE
 from run_daily_render import Refused
 from run_stock_ab_visit import HEADER_RECEIVED, RequestChannel, Transport, audit_reference, execute, invocation, original_attempt, physical_operation, references, staged_wire, transport_failure
 from stock_ab_transaction import GUARDS, LOAD_CLOSE_RECEIPTS, STATES, WireRefusal, checkpoint, checked, drive, fresh_journal, initial, valid_journal
@@ -321,6 +321,18 @@ if IFS= read -r line; then exit 1; fi; printf '{"result":1}\\n' '''
             self.assertEqual(transport.call('install'),data)
             self.assertEqual(transport.call('audit_after'),b'DOC\nLAUNCH\n'); self.assertEqual(sent,['check','check'])
 
+    def test_only_diagnostic_install_uses_longer_ssh_budget(self):
+        marker = LOAD_CLOSE_RECEIPTS['install'] + LABEL.encode('ascii') + b'\n'
+        result = subprocess.CompletedProcess([],0,line({'state':'installed'}),HEADER_RECEIVED+b'\n'+marker)
+        for diagnostic, seconds in ((False,240),(True,330)):
+            with self.subTest(diagnostic=diagnostic), patch('run_stock_ab_visit.subprocess.run',return_value=result) as run:
+                transport = Transport(['unused'],b':',LABEL,None,b'',os.environ,lambda:None,
+                                      wire=Path(__file__),diagnostic=diagnostic)
+                self.assertEqual(transport.call('install'),result.stdout)
+                self.assertEqual(run.call_args.kwargs['timeout'],seconds)
+                transport.call('stop')
+                self.assertEqual(run.call_args.kwargs['timeout'],100)
+
     def test_arm_framing_limits_exec_length_and_does_not_consume_any_archive_byte(self):
         with tempfile.TemporaryDirectory() as work:
             root=Path(work); archive=root/'payload'; data=bytes(range(256))*10+b'\n\x00\r\xff'; archive.write_bytes(data)
@@ -561,6 +573,16 @@ if IFS= read -r line; then exit 1; fi; printf '{"result":1}\\n' '''
         self.enterContext(patch('run_stock_ab_visit.signal.signal'))
         self.enterContext(patch.object(sys, 'stdout', StringIO()))
         return events, CONFIG, args
+
+    def test_diagnostic_metadata_cannot_claim_a_different_device_deadline(self):
+        events, config, args = self.host_visit_fixture()
+        args.preflight = True
+        config = config | {'purpose':PORTRAIT_DIAGNOSTIC_PURPOSE,'receive_deadline_s':240,'host_install_deadline_s':330}
+        for body in (b"exec timeout -s KILL 150 /bin/sh -c '\\n:\\n'", b':'):
+            with self.subTest(body=body), self.assertRaisesRegex(Refused, 'invalid_diagnostic_install_budget'):
+                execute(args, diagnostic_verifier=lambda *_,**unused:(config,body), collect_diagnostic=lambda *_:None)
+        self.assertEqual(events, [])
+        self.assertFalse((args.plan/'attempt').exists())
 
     def test_preflight_does_not_read_password_resolve_ssh_or_create_attempt(self):
         with tempfile.TemporaryDirectory() as root:

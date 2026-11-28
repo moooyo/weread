@@ -18,7 +18,7 @@ import tarfile
 import tempfile
 import time
 
-from load_progress import HEADER_RECEIVED, checked_progress
+from load_progress import DIAGNOSTIC_INSTALL_SECONDS, DIAGNOSTIC_RECEIVE_SECONDS, HEADER_RECEIVED, checked_progress
 from qualified_submit import PORTRAIT_DIAGNOSTIC_PURPOSE
 from run_daily_render import LABEL, SHARED, Refused, now, public_reason
 from stock_ab_transaction import (LOAD_CLOSE_RECEIPTS, METADATA, WireRefusal, bind_syscall_refusal, checkpoint,
@@ -212,10 +212,11 @@ class RequestChannel:
 
 
 class Transport:
-    def __init__(self, ssh, script, label, archive, reference, env, owned, *, wire=None):
+    def __init__(self, ssh, script, label, archive, reference, env, owned, *, wire=None, diagnostic=False):
         self.ssh, self.script, self.label = ssh, script, label
         self.archive, self.reference, self.env, self.owned = archive, reference, env, owned
         self.wire = wire
+        self.install_seconds = DIAGNOSTIC_INSTALL_SECONDS if diagnostic else TIMES['install']
         self.install_receive = None
 
     def request(self):
@@ -235,7 +236,7 @@ class Transport:
                 with self.wire.open('rb') as source:
                     expected_bytes = os.fstat(source.fileno()).st_size - len(header)
                     result = subprocess.run([*self.ssh, command], stdin=source,
-                                            capture_output=True, env=self.env, timeout=TIMES['install'])
+                                            capture_output=True, env=self.env, timeout=self.install_seconds)
             else:
                 payload = header + (self.reference if operation == 'audit' else b'')
                 result = subprocess.run([*self.ssh, command], input=payload, capture_output=True, env=self.env,
@@ -363,6 +364,13 @@ def execute(args, *, diagnostic_verifier=None, collect_diagnostic=None):
     if diagnostic != (diagnostic_verifier is not None):
         raise Refused('invalid_diagnostic_scope')
     expected = {key:config[key] for key in METADATA}
+    if diagnostic:
+        budgets = dict(receive_deadline_s=DIAGNOSTIC_RECEIVE_SECONDS, host_install_deadline_s=DIAGNOSTIC_INSTALL_SECONDS)
+        marker = f"exec timeout -s KILL {DIAGNOSTIC_RECEIVE_SECONDS} /bin/sh -c '".encode('ascii')
+        if (any(type(config.get(key)) is not int or config[key] != value for key, value in budgets.items())
+                or body.count(marker) != 1):
+            raise Refused('invalid_diagnostic_install_budget')
+        expected.update(budgets)
     label = config['label']
     invocation(body, 'request', label)
     _, install_header = invocation(body, 'install', label)
@@ -386,6 +394,8 @@ def execute(args, *, diagnostic_verifier=None, collect_diagnostic=None):
         password = password_input()
         attempt = original_attempt(plan, config, args)
         report = initial(config, args.owner)
+        if diagnostic:
+            report.update(budgets)
         receipt = attempt / ('recovery.json' if args.recover else 'operations.json')
         if args.recover and receipt.exists():
             previous = read_json(receipt)
@@ -434,7 +444,7 @@ def execute(args, *, diagnostic_verifier=None, collect_diagnostic=None):
             env = dict(os.environ, SSH_ASKPASS=str(askpass), SSH_ASKPASS_REQUIRE='force', DISPLAY='unused',
                        WEREAD_TRANSIENT_PASSWORD=password)
             wire = None if args.recover else staged_wire(archive,install_header,Path(private)/'install.stream')
-            transport = Transport(ssh, body, label, archive, originals, env, owned, wire=wire)
+            transport = Transport(ssh, body, label, archive, originals, env, owned, wire=wire, diagnostic=diagnostic)
             signal.signal(signal.SIGTERM, interrupt)
             if args.recover:
                 original = read_json(attempt/'operations.json')

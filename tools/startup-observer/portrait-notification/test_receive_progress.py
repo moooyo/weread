@@ -48,7 +48,7 @@ class ReceiveTests(unittest.TestCase):
         rows = self.records.read_bytes().splitlines(keepends=True)
         if not rows or not rows[-1].endswith(b'\n'):
             return None
-        self.assertLessEqual(len(rows),160)
+        self.assertLessEqual(len(rows),256)
         return checked_progress(HEADER_RECEIVED+b'\n'+rows[-1]+b'retired\n',LABEL,LIMIT)
 
     def run_reader(self, data, identity=None, output=None):

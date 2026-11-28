@@ -99,7 +99,8 @@ load_terminal() {''', 1)
         locks['operation_lock'].__wrapped__.__globals__['_LOCK_PATH'] = self.lockfile
         self.args = SimpleNamespace(work=self.root, plan=self.plan, owner='fixture', lease_tool=self.program,
                                     preflight=False, recover=None)
-        self.config = CONFIG | {'label': LABEL, 'lane':'A', 'purpose':PORTRAIT_DIAGNOSTIC_PURPOSE}
+        self.config = CONFIG | {'label': LABEL, 'lane':'A', 'purpose':PORTRAIT_DIAGNOSTIC_PURPOSE,
+                                'receive_deadline_s':240, 'host_install_deadline_s':330}
         self.calls = []
         self.trace_kind = 'valid'
         self.corrupt_gui = self.fail_anchor = self.fail_write = self.detached_reader = False
@@ -226,6 +227,7 @@ load_terminal() {''', 1)
         report = self.returned()
         self.assertEqual(self.calls[-7:-5], ['witness',READ])
         self.assertEqual(self.calls.count(READ), 1)
+        self.assertEqual((report['receive_deadline_s'],report['host_install_deadline_s']), (240,330))
         install = next(row for row in report['operations'] if row['mode']=='install')
         receive = install['install_receive']
         self.assertTrue(receive['eof_observed'])
@@ -339,6 +341,16 @@ load_terminal() {''', 1)
         self.assertFalse(self.token.exists()); self.assertFalse(self.lease.held)
         self.assertFalse(self.stage.exists()); self.assert_lock(held=False)
 
+    def test_wrong_budget_is_rejected_before_attempt_or_lease(self):
+        valid = self.config
+        for changes in ({'receive_deadline_s':150}, {'host_install_deadline_s':240}, {'host_install_deadline_s':330.0}):
+            with self.subTest(changes=changes):
+                self.config = valid | changes
+                with self.assertRaisesRegex(Refused, 'invalid_diagnostic_install_budget'):
+                    self.run_visit()
+        self.assertEqual(self.calls, []); self.assertFalse(self.attempt.exists())
+        self.assertEqual(self.lease.requested, 0)
+
     def test_ordinary_or_changed_program_cannot_use_diagnostic_entry(self):
         diagnostic_config = self.config
         self.config = CONFIG
@@ -359,6 +371,9 @@ class WireTests(unittest.TestCase):
         base = diagnostic.source(FROZEN_DEVICE).encode('ascii')
         program = diagnostic.device_program(base, b'fixture reader')
         self.assertIn(b'trace) exit 64;;', program)
+        self.assertIn(b'exec timeout -s KILL 240 /bin/sh -c', program)
+        self.assertIn(b'exec timeout -s KILL 150 sh -c', base)
+        self.assertIn(b'exec timeout -s KILL 1 sleep 3', program)
         self.assertNotIn(b'portrait-diagnostic-submit', base)
         shell = ['busybox', 'sh'] if os.getenv('WEREAD_TEST_BUSYBOX') else ['sh']
         subprocess.run([*shell, '-n'], input=program, check=True, timeout=5)

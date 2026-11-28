@@ -31,10 +31,10 @@ receive_progress_snapshot() (
         [ "$receive_records" -ef /proc/self/fd/4 ] &&
         identity=$(stat -Lc '%d:%i:%s' /proc/self/fd/4) || return 1
     size=${identity##*:}
-    [ "${identity%:*}" = "$receive_records_id" ] && [ "$size" -gt 0 ] && [ "$size" -le 25600 ] || return 1
-    latest=$(dd bs=25601 count=1 <&4 2>/dev/null | LC_ALL=C awk -v label="$label" -v size="$size" '
+    [ "${identity%:*}" = "$receive_records_id" ] && [ "$size" -gt 0 ] && [ "$size" -le 40960 ] || return 1
+    latest=$(dd bs=40961 count=1 <&4 2>/dev/null | LC_ALL=C awk -v label="$label" -v size="$size" '
         {bytes+=length($0)+1}
-        NR>160 || length($0)>159 || NF!=8 || $1!="WEREAD_STOCK_RECEIVE_PROGRESS" || "x"$2!="x"label ||
+        NR>256 || length($0)>159 || NF!=8 || $1!="WEREAD_STOCK_RECEIVE_PROGRESS" || "x"$2!="x"label ||
             $8!~/^(receiving|eof|overrun|read_error|write_error)$/ {bad=1; exit}
         {
             for (i=3;i<=7;i++) if (length($i)>19 || $i!~/^(0|[1-9][0-9]*)$/) {bad=1; exit}
