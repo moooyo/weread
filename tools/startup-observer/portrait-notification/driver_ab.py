@@ -4,6 +4,7 @@ import re
 
 import first_screen as frame_trial
 from first_screen import bounds, closed_submission, difference, keys_equal, require
+from portrait_read_wire import PortraitReadRefusal
 from prepare import replace, source
 from qualified_submit import PORTRAIT_DRIVER_PURPOSE as PURPOSE, qualify
 from run_daily_render import Refused
@@ -34,11 +35,32 @@ STAMP = re.compile(rb'(0|[1-9][0-9]{0,11})\.([0-9]{2}) ([a-z_]{1,32})')
 def device_program(first_screen_program):
     """Use the same guarded visit and receiver, with an explicit driver snapshot."""
     text = first_screen_program.decode('ascii')
-    text = replace(text, '    rows=$(collect_first_screen) || return 1',
-                   '    rows=$(collect_driver_startup) || return 1')
-    text = replace(text, frame_trial.SNAPSHOT.decode('ascii'), SNAPSHOT.decode('ascii'))
-    point = '\ncase "$mode" in\n    portrait_diagnostic)'
-    text = replace(text, point, '\n' + source(frame_trial.HERE/'driver-ab.sh') + point)
+    # The host has already closed the original request channel. Verify its
+    # absent paths and the full session/anchor chain without taking its lock
+    # again. The ordinary close path still independently proves channel idle.
+    close = '    if [ "$1" = close ]; then stock_request_absent && channel_idle; return; fi'
+    text = replace(text,close,'''    if [ "$1" = close ]; then
+        stock_request_absent && { [ "${2-}" = read_only ] || channel_idle; }; return
+    fi''')
+    require(text.count('stock_request_anchor "$1"') == 2, 'unexpected_driver_request_anchor_boundary')
+    text = text.replace('stock_request_anchor "$1"', 'stock_request_anchor "$1" "${2-}"')
+    first = '\nportrait_diagnostic_receipt() (\n'
+    end = '\n# Read only the bounded trial markers from the same live, submitted GUI.'
+    require(text.count(first) == text.count(end) == 1, 'unexpected_driver_collector_boundary')
+    begin = text.index(first)
+    finish = text.index(end, begin)
+    receipt = text[begin:finish]
+    anchor_start = '\n    shell_trusted=1\n'
+    anchor_end = '    rows=$(collect_first_screen) || return 1\n'
+    require(receipt.count(anchor_start) == receipt.count(anchor_end) == 1, 'unexpected_driver_anchor_boundary')
+    start = receipt.index(anchor_start) + len(anchor_start)
+    anchor = receipt[start:receipt.index(anchor_end, start)]
+    # The immutable optical template already has the checked anchor reader.
+    # Keep its checks verbatim instead of requiring a new optical seal.
+    text = text[:begin] + '\nportrait_diagnostic_load_anchor() {\n' + anchor + '}\n' + text[finish:]
+    dispatch = '\ncase "$mode" in\n    portrait_diagnostic) portrait_diagnostic_receipt 2>/dev/null || fail diagnostic_snapshot;;'
+    text = replace(text, dispatch, '\n' + source(frame_trial.HERE/'driver-ab.sh') +
+                   '\ncase "$mode" in\n    portrait_diagnostic) driver_startup_snapshot 2>/dev/null || fail diagnostic_snapshot;;')
     bounded = text.encode('ascii')
     require(len(bounded) <= frame_trial.stock.MAX_HEADER, 'oversized_driver_program')
     return bounded
@@ -119,6 +141,8 @@ def collect(transport, submission, lane):
             require(reason in MISSING, 'unrecognized_driver_refusal')
             return {'status':'unavailable', 'reason':reason.decode('ascii')}
         observed = snapshot(raw, submission, lane)
+    except PortraitReadRefusal as problem:
+        return {'status':'unavailable', 'reason':str(problem), 'read_evidence':problem.evidence}
     except Refused as problem:
         return {'status':'unavailable', 'reason':str(problem)}
     except (ValueError, KeyError, TypeError):

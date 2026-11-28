@@ -62,10 +62,53 @@ proof that the watcher failed. The application witness is not an optical
 endpoint or the raw driver `SEND` timestamp. A was returned at 22:28:18 and
 B at 22:33:47 (Asia/Shanghai). Warmups are not samples. There were zero
 measured pairs and no estimate of the treatment effect. The original trial
-archives and physical receipts stay private. A replacement is prepared with
-fresh labels and bounded failure categories; no change to the candidate,
-qualification thresholds or ordinary app was made. It needs separate
-physical coordination and authorization and must not reopen an attempted slot.
+archives and physical receipts stay private.
+
+## Replacement warmup and offline refusal localization
+
+A separately authorized replacement stopped at the A polling warmup. The
+actual Scribe 2022 / 5.19.5 accepted a populated Library frame and produced the
+application submission witness at 7.066375–7.067562 s after synthetic release.
+The auxiliary collector still returned `diagnostic_read_refused`, before any
+usable driver snapshot reached the host. A returned at 22:59:10 Asia/Shanghai,
+with the original installation unchanged, native state restored, owned stage
+absent and no pending write or token. B did not start. No formal pair was run;
+this is not evidence that either waiting strategy improved startup.
+
+The retained receipts did not capture the auxiliary SSH exit, the header
+checkpoint, or the collector entry checkpoint. On isolated OpenSSH, a short
+header (64), a collector refusal (1), and a signaled GNU or BusyBox watchdog
+(reported as SSH 255 by the old wrapper) all mapped to `diagnostic_read_refused`.
+The old physical records cannot distinguish those cases. A successful install,
+submission, and later cleanup use separate SSH commands and do not establish
+that this particular read arrived or completed.
+
+In a separate Scribe 5.20.1 firmware guest, an older byte-at-a-time read with
+an exact header once hit the host limit with the command checkpoint but no
+header checkpoint. This is a reproduced transport failure mode, not a
+retrospective diagnosis of either physical refusal. The auxiliary loader now
+fills a single exact block despite short reads and does not wait for EOF after
+that block. The ordinary request and archive install framing are unchanged.
+
+The auxiliary reader reports only a fixed progression: remote command seen,
+complete header accepted, collector entered, and a numeric remote exit if the
+outer shell reaches it. It keeps both the SSH and device status when observed;
+an SSH status alone does not prove a remote exit or watchdog cause. The
+watchdog deadlines are unchanged. Stage and shell identity, the submission
+anchor, and GUI binding must still pass before the reader emits data. The
+reader checks the closed request's absent paths without reacquiring its
+observer flock; normal stop and restoration still check that the channel is
+idle. The same-launch categories distinguish missing direction or wait data,
+matched frame, and the launcher traces without exporting raw stderr, rejected
+rows or private identities.
+
+On `test-env`, 101 host regressions, ten driver tests each with GNU and
+BusyBox, 19 detail-collector regressions, and ten OpenSSH controls passed.
+The 5.19.5 ARM BusyBox under QEMU user-mode read the exact and short headers.
+The isolated Scribe 5.20.1 Dropbear guest passed six read-path controls with
+the block loader and was removed. These are readback checks, not optical or
+startup samples. No physical device was contacted and no new batch was sealed.
+Any follow-up needs a fresh visit and separate authorization.
 
 ## Execution gates
 

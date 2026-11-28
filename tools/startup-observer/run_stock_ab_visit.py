@@ -19,6 +19,7 @@ import tempfile
 import time
 
 from load_progress import DIAGNOSTIC_INSTALL_SECONDS, DIAGNOSTIC_RECEIVE_SECONDS, HEADER_RECEIVED, checked_progress
+import portrait_read_wire
 from qualified_submit import PORTRAIT_DRIVER_PURPOSE, PORTRAIT_OBSERVATION_PURPOSES
 from run_daily_render import LABEL, SHARED, Refused, now, public_reason
 from stock_ab_transaction import (LOAD_CLOSE_RECEIPTS, METADATA, WireRefusal, bind_syscall_refusal, checkpoint,
@@ -55,10 +56,16 @@ def invocation(body, mode, label):
             or b'\r' in header or b'\0' in header):
         raise ValueError('Invalid frozen device program or operation')
     acknowledged = "printf '%s\\n' " + HEADER_RECEIVED.decode('ascii') + ' >&2; ' if mode == 'install' else ''
-    watchdog = f'timeout -s KILL {PORTRAIT_DEVICE_SECONDS} ' if mode == PORTRAIT_READ else ''
-    command = (f'export LC_ALL=C; program=$(dd bs=1 count={len(header)} 2>/dev/null); '
-               f'[ "${{#program}}" = {len(header)} ] || exit 64; ' + acknowledged + f'exec {watchdog}sh -c "$program" ' +
-               shlex.join(['weread-stock-ab', mode, label]))
+    checked_length = f'[ "${{#program}}" = {len(header)} ] || exit 64;'
+    launch = 'sh -c "$program" ' + shlex.join(['weread-stock-ab', mode, label])
+    if mode == PORTRAIT_READ:
+        # A read-only request carries just the header. Fill one exact block
+        # across short reads, without one syscall per byte or waiting for EOF.
+        loader = f'program=$(dd iflag=fullblock bs={len(header)} count=1 2>/dev/null) || exit 65; {checked_length}'
+        command = portrait_read_wire.invocation(loader, f'timeout -s KILL {PORTRAIT_DEVICE_SECONDS} ' + launch, label)
+    else:
+        loader = f'program=$(dd bs=1 count={len(header)} 2>/dev/null); {checked_length}'
+        command = f'export LC_ALL=C; {loader} ' + acknowledged + 'exec ' + launch
     return command, header
 
 
@@ -212,10 +219,10 @@ class RequestChannel:
 
 
 class Transport:
-    def __init__(self, ssh, script, label, archive, reference, env, owned, *, wire=None, diagnostic=False):
+    def __init__(self, ssh, script, label, archive, reference, env, owned, *, wire=None, diagnostic=False, driver=False):
         self.ssh, self.script, self.label = ssh, script, label
         self.archive, self.reference, self.env, self.owned = archive, reference, env, owned
-        self.wire = wire
+        self.wire, self.driver = wire, driver
         self.install_seconds = DIAGNOSTIC_INSTALL_SECONDS if diagnostic else TIMES['install']
         self.install_receive = None
 
@@ -264,26 +271,30 @@ class Transport:
             with subprocess.Popen([*self.ssh, command], stdin=source, stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL, env=self.env, start_new_session=True) as process:
                 deadline = time.monotonic() + PORTRAIT_HOST_SECONDS
+                cap = limit + portrait_read_wire.OVERHEAD
                 data = bytearray()
                 completed = False
                 try:
-                    while len(data) <= limit:
+                    while len(data) <= cap:
                         remaining = deadline - time.monotonic()
                         if remaining <= 0 or not select.select([process.stdout], [], [], remaining)[0]:
-                            raise Refused('diagnostic_read_timeout')
-                        chunk = os.read(process.stdout.fileno(), min(4096, limit + 1 - len(data)))
+                            return portrait_read_wire.outcome(bytes(data), self.label, process.poll(), limit, require_collector=self.driver,
+                                                              failure='diagnostic_read_timeout')
+                        chunk = os.read(process.stdout.fileno(), min(4096, cap + 1 - len(data)))
                         if not chunk:
                             break
                         data.extend(chunk)
-                    if len(data) > limit:
-                        raise Refused('diagnostic_output_limit')
+                        if len(data) > limit and portrait_read_wire.payload_over_limit(bytes(data), self.label, limit):
+                            break
+                    if len(data) > cap or portrait_read_wire.payload_over_limit(bytes(data), self.label, limit):
+                        return portrait_read_wire.outcome(bytes(data), self.label, process.poll(), limit, require_collector=self.driver,
+                                                          failure='diagnostic_output_limit')
                     status = process.wait(timeout=max(0, deadline - time.monotonic()))
                     completed = True
-                    if status:
-                        raise Refused('diagnostic_read_timeout' if status in (-9, 124, 137) else 'diagnostic_read_refused')
-                    return bytes(data)
+                    return portrait_read_wire.outcome(bytes(data), self.label, status, limit, require_collector=self.driver)
                 except subprocess.TimeoutExpired:
-                    raise Refused('diagnostic_read_timeout') from None
+                    return portrait_read_wire.outcome(bytes(data), self.label, process.poll(), limit, require_collector=self.driver,
+                                                      failure='diagnostic_read_timeout')
                 finally:
                     if not completed:
                         try:
@@ -446,7 +457,7 @@ def execute(args, *, diagnostic_verifier=None, collect_diagnostic=None):
             env = dict(os.environ, SSH_ASKPASS=str(askpass), SSH_ASKPASS_REQUIRE='force', DISPLAY='unused',
                        WEREAD_TRANSIENT_PASSWORD=password)
             wire = None if args.recover else staged_wire(archive,install_header,Path(private)/'install.stream')
-            transport = Transport(ssh, body, label, archive, originals, env, owned, wire=wire, diagnostic=observe)
+            transport = Transport(ssh, body, label, archive, originals, env, owned, wire=wire, diagnostic=observe, driver=driver)
             signal.signal(signal.SIGTERM, interrupt)
             if args.recover:
                 original = read_json(attempt/'operations.json')

@@ -71,9 +71,15 @@ another launch.
 - The read runs once before `stop`, while the host holds the shared operation
   lock and verifies the visit owner. It rechecks the GUI around a bounded,
   pinned private file snapshot. The read-only command has its own deadline
-  (12 seconds on the device, 25 on the host). It rechecks the stage inode
-  without retaining a stage descriptor or flock, so a stalled reader does
-  not own any stage resource needed by `stop`.
+  (12 seconds for the device collector after the header, 25 on the host).
+  Its exact block read tolerates fragmentation without waiting for EOF after
+  the expected header. A bounded command/header/exit receipt distinguishes a
+  rejected header, an unconfirmed SSH exit, and a remote watchdog or signal
+  status when the numeric exit is observed. No raw
+  stderr is retained. The separate driver collector adds ownership-check
+  stages. The read rechecks the stage inode without retaining a stage
+  descriptor or flock, so a stalled reader does not own any stage resource
+  needed by `stop`.
 - The normal stop, restoration, closed transports, absence check and byte
   audit still govern handback. In the private attempt directory,
   `portrait-notification.json` records `collected`, `unavailable`, or

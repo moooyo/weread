@@ -6,6 +6,7 @@ import re
 
 from analyze import LIMIT, WAIT_FIELDS, analyze
 from load_progress import DIAGNOSTIC_RECEIVE_SECONDS
+from portrait_read_wire import PortraitReadRefusal
 from prepare import replace, source
 from qualified_submit import PORTRAIT_DIAGNOSTIC_PURPOSE
 from prepare_daily_render import check_arm_elf
@@ -94,6 +95,8 @@ def snapshot(raw, submission):
 def collect(transport, submission):
     try:
         raw = transport.read_portrait_diagnostic(WIRE_LIMIT)
+    except PortraitReadRefusal as error:
+        return {'status': 'unavailable', 'reason': str(error), 'read_evidence': error.evidence, 'submission': submission}
     except Refused as error:
         reason = str(error)
         if reason not in ('diagnostic_read_timeout', 'diagnostic_read_refused', 'diagnostic_output_limit'):

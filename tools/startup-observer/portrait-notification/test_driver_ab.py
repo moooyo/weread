@@ -109,10 +109,18 @@ class DriverFixture(CollectionFixture):
         # The fixture's original identity is from its disposable filesystem.
         original = self.call('absent','absent') | {'state':'original'}
         self.args.expected_installation = original
+        idle = b'\nchannel_idle() (\n'
+        self.assertEqual(self.base_program.count(idle), 1)
+        base = self.base_program.replace(idle, idle + b'''    if [ "$mode" = portrait_diagnostic ]; then
+        : >"$fixture/auxiliary-channel-lock-attempted"
+        return 1
+    fi
+''')
         with patch.object(frame.stock,'check_arm_elf'):
-            self.code = trial.device_program(frame.device_program(self.base_program,self.reader))
+            self.code = trial.device_program(frame.device_program(base,self.reader))
         (self.plan/'device.sh').write_bytes(self.code)
         self.invalid_ticks = False
+        self.frame_missing = False
         self.expected_baseline = original
 
     def write_trace(self):
@@ -125,7 +133,8 @@ class DriverFixture(CollectionFixture):
                 payload[-1] = b'unrelated private output'
             data = self.stage/'arm/data/logs'
             data.mkdir()
-            (data/'application-bootstrap.log').write_bytes(wire(payload[3:9]))
+            if not self.frame_missing:
+                (data/'application-bootstrap.log').write_bytes(wire(payload[3:9]))
             (self.stage/'portrait-notice').write_bytes(wire(payload[2:3]))
             (self.stage/'startup-handoff').write_bytes(wire(payload[9:33]))
             (self.stage/'portrait-shell').write_bytes(wire(payload[33:]))
@@ -157,6 +166,7 @@ class LiveShapeTests(unittest.TestCase):
             seen, _, _ = trial.checked_record(case.config,'fixture',case.expected_baseline,report,journal,receipt)
             self.assertEqual((seen['waits'],seen['hints']),(2,0))
             self.assertEqual(case.calls[-6:],['portrait_diagnostic','stop','restore','close','absent','audit_after'])
+            self.assertFalse((case.root/'auxiliary-channel-lock-attempted').exists())
             self.assertFalse(case.token.exists()); self.assertFalse(case.stage.exists()); case.assert_lock(held=False)
         self.apply(scenario)
 
@@ -169,6 +179,28 @@ class LiveShapeTests(unittest.TestCase):
             self.assertTrue(receipt['released']); self.assertFalse(case.stage.exists())
             self.assertNotIn('unrelated private output',str(receipt))
             case.assert_lock(held=False)
+        self.apply(scenario)
+
+    def test_anchor_and_gui_refusals_are_not_frame_refusals(self):
+        for fault, expected in (('fail_anchor','submit_anchor'),('corrupt_gui','gui_binding')):
+            with self.subTest(fault=fault):
+                def scenario(case):
+                    setattr(case,fault,True)
+                    self.assertEqual(case.run_visit(),0)
+                    receipt = json.loads(case.receipt.read_bytes())
+                    self.assertEqual(receipt['reason'],'diagnostic_collector_refused')
+                    self.assertEqual(receipt['read_evidence'],dict(phase='collector',ssh_returncode=1,device_returncode=1,
+                                                                  refusal=expected,framing_valid=True))
+                    self.assertTrue(receipt['released']); self.assertFalse(case.token.exists()); case.assert_lock(held=False)
+                self.apply(scenario)
+
+    def test_live_gui_without_frame_returns_a_bound_frame_refusal(self):
+        def scenario(case):
+            case.frame_missing = True
+            self.assertEqual(case.run_visit(),0)
+            receipt = json.loads(case.receipt.read_bytes())
+            self.assertEqual(receipt['reason'],'library_frame_snapshot_unavailable')
+            self.assertTrue(receipt['released']); self.assertFalse(case.stage.exists()); case.assert_lock(held=False)
         self.apply(scenario)
 
     def test_driver_transport_requires_expected_original_before_any_action(self):
