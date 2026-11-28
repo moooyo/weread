@@ -1,10 +1,12 @@
 # Handoff: Kindle startup notification comparison
 
-November 28, 2026 (Asia/Shanghai). **Formal v6 stopped after two warmups
-and one measured pair because measured B received no ready hint.** All four
-visits returned the device. There are zero eligible formal pairs. Do not
-resume v6 or reuse a slot from an earlier roster. This document is not a
-reservation or authorization to contact a device.
+November 28, 2026 (Asia/Shanghai). The [separate notification diagnostic](#physical-notification-diagnostic-completed)
+completed and returned the device. It is not a startup timing sample. The
+[new first-screen plan](../../tools/startup-observer/portrait-notification/FIRST-SCREEN-AB.md)
+is offline only. The formal v6 comparison is retired: all four visits
+returned the device and there are no eligible formal pairs. Its missed hint
+is not an open task or a gate for the new plan. This document does not
+reserve or authorize device access.
 
 ## Current receiver and shared operation lock
 
@@ -583,26 +585,28 @@ operations. See the private verification summary at
 `test-env:/var/tmp/weread-receive-budget-20261128.dfraWx2i/logs/verified.json`.
 No physical device connection, lease, or new live plan was made.
 
-Before another separately authorized physical diagnostic, rebuild the reader,
-freeze fresh inputs and a new label against the latest audited installation
-baseline, and qualify that exact install/control path on the designated
-worker. Do not rerun an attempted slot, change the historical verdict, or
-replace any ordinary installed component. The v6 notification miss is still
-unresolved.
+### Physical notification diagnostic completed
 
-For any separately authorized, non-diagnostic comparison, use the existing
-synthetic stock-card release bracket and the same-launch
-render, `SEND` and matching positive, uncached `WAIT` endpoints. Require
-at least three of four positive lower bounds and a positive paired median
-lower bound for the entire owned portrait command. The matching Library
-`WAIT` paired median saving lower bound must be nonnegative. Report every
-pair and its bounds; a missing optional publication bracket is unmeasured,
-not zero. An EPDC `WAIT` is not a visible or optically stable first screen;
-visible loading dwell and optical first-screen timing remain unmeasured.
+A fresh, independently authorized B-only diagnostic ran once on Kindle
+Scribe 2022 / 5.19.5. The 102,967,335-byte archive reached actual EOF after
+210.473 seconds on the device. The trial launched the public Library shelf
+and collected a same-launch, bounded notification snapshot. Two recorded
+publications occurred after their notification deadlines. In the third
+recorded wait, registration preceded publication by a resolved margin;
+the rename bracket was 64.149–64.446 ms before the deadline, userspace read
+the matching named event, and the final completion filename was verified.
+These are three recorded waits, not a separately verified total slot count.
 
-After an engineering pass, verify the ordinary non-diagnostic package and
-its handback separately before promoting the notification change. Only
-then may that change be merged and pushed, followed by building the formal
-development package from the pushed `main` and deployment in a separately
-coordinated window. The host trial tooling in this handoff is not a Kindle
-package change and does not by itself warrant replacing the installed app.
+Stop, native restoration, stage absence, the original entry, supervisor and
+application identity checks, independent original entry/supervisor byte
+comparisons, and owner/token return all passed. The original lease was
+released at **21:22:56.032290 Asia/Shanghai**. No recovery remained pending.
+This historical return does not establish current device availability.
+
+**Conclusion:** the notification mechanism can wake on the intended event.
+This detailed diagnostic is `not_timed`: it cannot establish a faster
+visible first screen, and must not be added to a performance comparison.
+The ordinary package was not changed. Continue with the separate
+[first-screen A/B plan](../../tools/startup-observer/portrait-notification/FIRST-SCREEN-AB.md),
+whose visible endpoint and loading dwell are distinct from driver `WAIT`.
+The retired comparison does not need to be reopened.

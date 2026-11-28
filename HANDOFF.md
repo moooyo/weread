@@ -1,6 +1,13 @@
 # Handoff: Kindle Library startup
 
-For the current work, use the [November 28 startup notification handoff](docs/review/STARTUP_NOTIFICATION_HANDOFF_20261128.md). The formal v6 comparison stopped after its first measured pair because B recorded no ready hint. All four visits returned the device; there are no eligible formal pairs. The [November 26 power-wait handoff](docs/STARTUP_POWER_WAIT_HANDOFF_20261126.md) and the record below are historical and do not authorize a new device visit.
+For current work, use the [offline first-screen A/B plan](tools/startup-observer/portrait-notification/FIRST-SCREEN-AB.md).
+It prepares matched polling and notification arms but does not measure
+visible first-screen performance or authorize device access. The
+[November 28 notification record](docs/review/STARTUP_NOTIFICATION_HANDOFF_20261128.md#physical-notification-diagnostic-completed)
+records a returned diagnostic that observed one timely hint. That proves
+that the mechanism can work, not that startup is faster. The retired
+comparison, the [November 26 power-wait handoff](docs/STARTUP_POWER_WAIT_HANDOFF_20261126.md),
+and the rest of this file are historical.
 
 Updated November 22, 2026 (Asia/Shanghai). **Font optimization measured,
 deployed and retested on Kindle Scribe 2022 / firmware 5.19.5.** The standard

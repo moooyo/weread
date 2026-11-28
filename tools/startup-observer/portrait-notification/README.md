@@ -5,7 +5,11 @@ sources. It does not modify the ordinary Kindle package, the v6 inputs or
 its acceptance rules. It does not prepare a physical roster or contact a
 Kindle. The generated builds are **not startup performance candidates**:
 clock reads, bounded appends and a dedicated `renameat` publisher can change
-scheduling. Do not mix their timings with v6.
+scheduling. Do not mix their timings with any comparison.
+
+For the separate low-overhead experiment, see the
+[first visible Library screen A/B plan](FIRST-SCREEN-AB.md). It has a
+network-isolated preflight and no physical entry point.
 
 ## What the receipt establishes
 

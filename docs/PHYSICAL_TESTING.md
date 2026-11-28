@@ -43,7 +43,10 @@ the first complete WeRead Library frame in that launch**. The frame must show
 the normal shelf layout and navigation, plus recognizable entries or the
 legitimate empty-library state. Covers may still be placeholders. A splash,
 blank frame, QR Login, route name or open input descriptor does not qualify.
-No second tap, sort change, manual observation or recording is required.
+No second tap or sort change is part of startup. Software endpoints can be
+recorded without observing the panel; a visible first-screen claim requires
+same-launch optical evidence, including the visible loading dwell to exclude.
+See the [first-screen A/B plan](../tools/startup-observer/portrait-notification/FIRST-SCREEN-AB.md#endpoints-and-what-is-not-measured).
 
 - **Start:** activate the stock tile through its normal touch path. For
   automation, record the device timestamp of the release event and label it
