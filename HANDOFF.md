@@ -1,17 +1,16 @@
 # Handoff: Kindle Library startup
 
-For current work, use the
-[rebound driver A/B and collector-exit record](tools/startup-observer/portrait-notification/DRIVER-AB.md#rebound-batch-interrupted-during-final-gui-proof).
-On November 29, an independent read-only visit requalified all three
-production files against the `a48d030` deployment before a new batch was
-sealed. The rebound batch returned all five visits and stopped at one of
-four measured pairs. The auxiliary read entered the final GUI proof and
-returned 137 at 12.07 seconds of total device-side collection time. An
-offline change reduces the redundant full proofs while retaining the
-initial and final checks; it has not yet been verified on Kindle. Do not
-reopen any used slot, combine the incomplete batches, or substitute an
-[untimed collection check](tools/startup-observer/portrait-notification/DRIVER-AB.md#one-shot-collection-check)
-for a measured visit.
+For current work, see the
+[completed driver A/B](tools/startup-observer/portrait-notification/DRIVER-AB.md#completed-two-proof-batch-and-the-missing-pre-draw-interval)
+and the [offline pre-draw diagnostic](tools/startup-observer/portrait-notification/PRE-DRAW.md).
+The November 29 two-proof collector completed all ten visits and returned
+at 13:34:45 Asia/Shanghai. Four measured pairs show a 40–80 ms median
+paired takeover saving, with downstream reversals and no optical result.
+In the final pair most of the extra time was already present at Library
+draw begin. The new offline trace covers the launcher boundaries and
+buffered application milestones on one clock, with no change to default
+polling. Do not reopen used slots, mix in incomplete batches, or count this
+diagnostic as a performance sample.
 Any further physical work needs fresh preparation, specific authorization,
 and exclusive handoff. The separate
 [offline first-screen plan](tools/startup-observer/portrait-notification/FIRST-SCREEN-AB.md)

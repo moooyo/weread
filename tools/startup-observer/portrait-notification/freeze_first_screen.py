@@ -26,7 +26,7 @@ from qualified_submit import PORTRAIT_DIAGNOSTIC_PURPOSE
 from run_stock_ab_visit import invocation, references
 from run_daily_render import LABEL
 from stock_ab_device import manifest
-from stock_ab_freeze import same, seed, write_bundle
+from stock_ab_freeze import same, seed, tar_mode, write_bundle
 from stock_ab_report import private_record
 from stock_ab_transaction import CLAIM_PROTOCOL
 
@@ -129,13 +129,16 @@ def arm_template(retained, seed_sizes):
     return tables, sources[0]
 
 
+def member_mode(name):
+    return 0o644 if name in REFERENCE else tar_mode(name)
+
+
 def read_item(stream, name, size):
     block = stream.read(tarfile.BLOCKSIZE)
     require(len(block) == tarfile.BLOCKSIZE and block[257:265] == b'ustar\x0000', 'invalid_trial_ustar_header')
     item = tarfile.TarInfo.frombuf(block, 'ascii', 'strict')
-    mode = 0o644 if name in REFERENCE or name in ('document-reference','launch-reference','arm-seed.tar.gz') or name.startswith('tile/models/') else 0o755
     require((item.name, item.size, item.mode, item.type, item.uid, item.gid, item.linkname, item.mtime) ==
-            (name, size, mode, tarfile.REGTYPE, 0, 0, '', 0), 'invalid_trial_member:' + name)
+            (name, size, member_mode(name), tarfile.REGTYPE, 0, 0, '', 0), 'invalid_trial_member:' + name)
     return block
 
 

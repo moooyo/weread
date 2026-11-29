@@ -262,6 +262,30 @@ and six isolated Scribe 5.20.1 Dropbear controls passed. All ten regenerated
 headers passed offline preflight; the install and closeout code compared
 byte for byte with the rebound batch. No physical visit used the new reader.
 
+## Completed two-proof batch and the missing pre-draw interval
+
+On November 29, the two-proof collector completed both warmups and all four
+prespecified `AB / BA / AB / BA` pairs on Kindle Scribe 2022 / 5.19.5. The
+warmups were excluded. All ten visits returned, with final native handback
+at 13:34:45 Asia/Shanghai and no pending cleanup. B improved takeover in all
+four pairs, with a paired median saving of 40–80 ms. Median savings were
+25–65 ms for the owned portrait command, 131.8–134.1 ms to `SEND`, and
+131.5–133.8 ms to matching `WAIT`. The final pair reversed both downstream
+savings; actual visible first screen and loading dwell were not measured.
+Do not treat interval bounds as sampling confidence or mix earlier incomplete
+batches into this result. The ordinary launcher still uses polling.
+
+The last pair's B-to-A delay at `SEND` was 315.2–317.4 ms. Of that,
+301.5–303.8 ms was already present at Library draw begin. The duration from
+`SEND` to matching `WAIT` differed by less than 0.1 ms. The earlier, coarse
+launcher trace showed 150–190 ms of B delay before the takeover despite a
+10–50 ms saving inside it. The endpoints did not locate the rest: there was
+no same-clock launcher-entry or display-ready boundary in the frame snapshot.
+
+The [offline pre-draw diagnostic](PRE-DRAW.md) supplies those missing
+boundaries and retains the application stages the trial ELF already records.
+It is separate from the completed comparison and cannot dispatch to Kindle.
+
 ## A/B execution gates
 
 Use a new private worker directory on `test-env` with the reviewed source staged
