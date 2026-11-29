@@ -151,7 +151,7 @@ Unix socket path was too long; the shorter-path rerun passed and removed its
 guest disk. The guest read checks use synthetic outcomes, not a physical
 Library launch. No device connection, lease or formal sample was made.
 
-## Latest formal batch and collector exit
+## First formal batch and collector exit
 
 On November 28–29, 2026 (Asia/Shanghai), both warmups and the first measured
 `AB` pair qualified on the Kindle Scribe 2022 / 5.19.5. The next B reached a
@@ -215,6 +215,52 @@ fixture needed integer sleeps; its unsupported fractional sleep had returned
 without exercising the watchdog. The firmware guest was removed. The offline
 preflight also accepted all ten regenerated A/B headers without starting a
 visit. These are engineering checks, not physical measurements.
+
+## Rebound batch: interrupted during final GUI proof
+
+On November 29, an independent read-only visit compared the stock entry,
+production supervisor and full ARM ELF byte for byte with the accepted
+`a48d030` deployment. All three matched and their identities stayed stable.
+The visit neither installed nor started the app and returned at 11:54:32
+Asia/Shanghai. The new seal used that independent receipt, not the failed
+warmup's observed inode values. The previous baselines and receipts remain
+unchanged.
+
+The rebound batch passed both warmups and one formal `AB` pair on Scribe 2022
+/ 5.19.5. B saved 30–70 ms at initial takeover and 110–150 ms on the owned
+portrait command but was 280.234–282.475 ms slower to `SEND` and
+279.536–281.778 ms slower to matching `WAIT`. The next B submitted a populated
+Library frame, but the collector entered `final_gui` and exited 137 after
+12.07 s on-device (12.683 s on the host). This is consistent with the
+12-second watchdog. It is not a measurement of how long the final check took:
+the device span includes all preceding collection work. The frame and both
+launcher reads had returned, but no admissible snapshot was emitted. All
+five visits passed independent stock restoration and original-file audits.
+The last return was at 12:21:17 Asia/Shanghai. This batch ended at **one of
+four** formal pairs; do not aggregate it with the older incomplete batch or
+reopen any used slot. Neither result measures ink or visible loading dwell.
+
+The driver-only collector now performs its full live GUI verification before
+opening the frame log and immediately before publishing. The same saved
+session tuple must match both; intermediate checks retain the pinned lock,
+stage identity, end-intent check, exact submission anchor, and the frame and
+trace file constraints. The normal stop and optical collector retain their
+existing full proofs. The command deadlines, required same-frame evidence,
+and qualification rules are unchanged. This adjusts the collector, not app
+startup or the production package.
+
+An isolated delay replay made the old six-proof path exceed the existing
+12-second budget after entering `final_gui`. With the same delay rule, the
+new two-proof path completed and safely returned. Regression controls reject
+a changed final GUI and a different final session. Neither the injected
+delays nor the saved device receipt attribute the exact physical runtime to
+one specific probe. A fresh physical run is still required.
+
+On `test-env`, 103 host tests, 15 driver tests each with GNU and BusyBox,
+13 related collection and ordinary-close tests, six loopback read controls,
+and six isolated Scribe 5.20.1 Dropbear controls passed. All ten regenerated
+headers passed offline preflight; the install and closeout code compared
+byte for byte with the rebound batch. No physical visit used the new reader.
 
 ## A/B execution gates
 

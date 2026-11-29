@@ -58,6 +58,12 @@ def device_program(first_screen_program):
     # The immutable optical template already has the checked anchor reader.
     # Keep its checks verbatim instead of requiring a new optical seal.
     text = text[:begin] + '\nportrait_diagnostic_load_anchor() {\n' + anchor + '}\n' + text[finish:]
+    # The driver snapshot owns both full proofs. Preserve the shared frame
+    # reader's bounded file checks and keep the optical program untouched.
+    start = text.index('\ncollect_first_screen() (', begin)
+    prefix, collector = text[:start], text[start:]
+    require(collector.count('portrait_diagnostic_identity') == 3, 'unexpected_driver_frame_proof_boundary')
+    text = prefix + collector.replace('portrait_diagnostic_identity', 'driver_frame_binding')
     dispatch = '\ncase "$mode" in\n    portrait_diagnostic) portrait_diagnostic_receipt 2>/dev/null || fail diagnostic_snapshot;;'
     text = replace(text, dispatch, '\n' + source(frame_trial.HERE/'driver-ab.sh') +
                    '\ncase "$mode" in\n    portrait_diagnostic) driver_startup_snapshot 2>/dev/null || fail diagnostic_snapshot;;')

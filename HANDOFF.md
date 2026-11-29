@@ -1,12 +1,15 @@
 # Handoff: Kindle Library startup
 
 For current work, use the
-[formal driver A/B and collector-exit record](tools/startup-observer/portrait-notification/DRIVER-AB.md#latest-formal-batch-and-collector-exit).
-The November 28–29 batch returned all five visits and stopped at one of four
-measured pairs. One auxiliary read was interrupted after collector entry; the
-original receipt cannot identify the exact stage or the source of the signal.
-The revised reader records the last entered stage and elapsed read time
-separately from native return. Do not reopen a used slot or substitute an
+[rebound driver A/B and collector-exit record](tools/startup-observer/portrait-notification/DRIVER-AB.md#rebound-batch-interrupted-during-final-gui-proof).
+On November 29, an independent read-only visit requalified all three
+production files against the `a48d030` deployment before a new batch was
+sealed. The rebound batch returned all five visits and stopped at one of
+four measured pairs. The auxiliary read entered the final GUI proof and
+returned 137 at 12.07 seconds of total device-side collection time. An
+offline change reduces the redundant full proofs while retaining the
+initial and final checks; it has not yet been verified on Kindle. Do not
+reopen any used slot, combine the incomplete batches, or substitute an
 [untimed collection check](tools/startup-observer/portrait-notification/DRIVER-AB.md#one-shot-collection-check)
 for a measured visit.
 Any further physical work needs fresh preparation, specific authorization,

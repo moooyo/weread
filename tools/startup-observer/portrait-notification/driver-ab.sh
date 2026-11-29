@@ -39,10 +39,23 @@ driver_read_envelope() {
     portrait_diagnostic_load_anchor || { driver_read_refused submit_anchor; return 1; }
 }
 
+driver_frame_binding() {
+    # The parent has already proved current. Tie the intermediate reads to
+    # that session and the same pinned launcher directory, without rescanning
+    # the process table. The full proof runs again before publishing.
+    [ "$(stat -c '%d:%i' "$stage")" = "$portrait_stage" ] && [ "$lock" -ef /proc/self/fd/6 ] &&
+        absent "$stage/term-intent" && matches "$stage/session" "$driver_session" &&
+        matches "$stage/portrait-diagnostic-submit" "$driver_session $portrait_submitted $portrait_observed"
+}
+
+driver_final_binding() {
+    portrait_diagnostic_identity && [ "$current" = "$driver_session" ] && driver_frame_binding
+}
+
 driver_startup_unavailable() {
     # Report only a fixed category, and only while this submission and GUI
     # still belong to the visit. Never export rejected records or identities.
-    portrait_diagnostic_identity || { driver_read_refused gui_recheck; return 1; }
+    driver_final_binding || { driver_read_refused gui_recheck; return 1; }
     printf 'WEREAD_DRIVER_STARTUP_SNAPSHOT %s %s %s\nWEREAD_DRIVER_UNAVAILABLE %s\n' \
         "$label" "$portrait_submitted" "$portrait_observed" "$1"
 }
@@ -55,10 +68,10 @@ driver_startup_snapshot() {
     directory "$lock" && command exec 6<"$lock" && [ "$lock" -ef /proc/self/fd/6 ] ||
         { driver_read_refused lock_identity; return 1; }
     portrait_diagnostic_identity || { driver_read_refused gui_binding; return 1; }
+    driver_session=$current
     driver_read_phase frame_snapshot || return 1
     if ! rows=$(collect_first_screen); then
         driver_read_phase frame_recheck || return 1
-        portrait_diagnostic_identity || { driver_read_refused gui_recheck; return 1; }
         if ! first_screen_direction_path $current >/dev/null; then
             driver_startup_unavailable direction_path_unavailable
         elif ! single "$stage/portrait-notice" || ! notice=$(line "$stage/portrait-notice") ||
@@ -70,7 +83,7 @@ driver_startup_snapshot() {
         return
     fi
     driver_read_phase frame_recheck || return 1
-    portrait_diagnostic_identity || { driver_read_refused gui_recheck; return 1; }
+    driver_frame_binding || { driver_read_refused gui_recheck; return 1; }
     driver_read_phase takeover_trace || return 1
     if ! handoff=$(read_driver_startup_log "$stage/startup-handoff" '^WEREAD_HANDOFF [0-9]+[.][0-9][0-9] [a-z_]+$' 1536 26); then
         driver_startup_unavailable takeover_trace_unavailable; return
@@ -80,6 +93,6 @@ driver_startup_snapshot() {
         driver_startup_unavailable portrait_trace_unavailable; return
     fi
     driver_read_phase final_gui || return 1
-    portrait_diagnostic_identity || { driver_read_refused gui_recheck; return 1; }
+    driver_final_binding || { driver_read_refused gui_recheck; return 1; }
     printf 'WEREAD_DRIVER_STARTUP_SNAPSHOT %s %s %s\n%s\n%s\n%s\n' "$label" "$portrait_submitted" "$portrait_observed" "$rows" "$handoff" "$portrait"
 }

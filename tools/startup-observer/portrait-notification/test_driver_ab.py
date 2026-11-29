@@ -245,6 +245,64 @@ class LiveShapeTests(unittest.TestCase):
             self.assertFalse(case.stage.exists()); self.assertFalse(case.token.exists()); case.assert_lock(held=False)
         self.apply(scenario)
 
+    def test_two_full_gui_proofs_fit_the_existing_read_budget(self):
+        def scenario(case):
+            case.config['lane'] = 'B'
+            hook = b'portrait_diagnostic_identity() {\n'
+            self.assertEqual(case.code.count(hook),1)
+            charge = b'    printf "." >>"$fixture/full-gui-proofs"\n    command sleep 2.15\n'
+            case.code = case.code.replace(hook,hook+charge)
+            (case.plan/'device.sh').write_bytes(case.code)
+            self.assertEqual(case.run_visit(),0)
+            report = json.loads((case.attempt/'operations.json').read_bytes())
+            journal = json.loads((case.attempt/'device-progress.json').read_bytes())
+            receipt = json.loads(case.receipt.read_bytes())
+            trial.checked_record(case.config,'fixture',case.expected_baseline,report,journal,receipt)
+            self.assertEqual((case.root/'full-gui-proofs').read_text(), '..')
+            self.assertTrue(receipt['released']); self.assertFalse(case.token.exists()); case.assert_lock(held=False)
+        self.apply(scenario)
+
+    def test_changed_gui_after_frame_and_launcher_reads_is_still_refused(self):
+        def scenario(case):
+            check = b'    driver_read_phase final_gui || return 1\n    driver_final_binding || { driver_read_refused gui_recheck; return 1; }'
+            # Restore the fixture immediately after the final check. The
+            # ordinary close path must independently prove the real chain.
+            fault = b'''    driver_read_phase final_gui || return 1
+    previous=$(line "$lock/application-birth") || return 1
+    printf '777\\n' >"$lock/application-birth"
+    failed=0
+    driver_final_binding || failed=1
+    printf '%s\\n' "$previous" >"$lock/application-birth"
+    [ "$failed" = 0 ] || { driver_read_refused gui_recheck; return 1; }'''
+            self.assertEqual(case.code.count(check),1)
+            case.code = case.code.replace(check,fault)
+            (case.plan/'device.sh').write_bytes(case.code)
+            self.assertEqual(case.run_visit(),0)
+            receipt = json.loads(case.receipt.read_bytes())
+            self.assertEqual(receipt['reason'],'diagnostic_collector_refused')
+            self.assertEqual((receipt['read_evidence']['phase'],receipt['read_evidence']['refusal']),('final_gui','gui_recheck'))
+            self.assertTrue(receipt['released']); self.assertFalse(case.stage.exists()); case.assert_lock(held=False)
+        self.apply(scenario)
+
+    def test_last_full_proof_cannot_rebind_the_submission_to_another_session(self):
+        def scenario(case):
+            hook = b'portrait_diagnostic_identity() {\n'
+            self.assertEqual(case.code.count(hook),1)
+            simulated = b'''    if [ -n "${driver_session-}" ]; then
+        # Simulate a full proof of a later session with its own valid anchor.
+        current="${driver_session% *} 1"
+        return 0
+    fi
+'''
+            case.code = case.code.replace(hook,hook+simulated)
+            (case.plan/'device.sh').write_bytes(case.code)
+            self.assertEqual(case.run_visit(),0)
+            receipt = json.loads(case.receipt.read_bytes())
+            self.assertEqual(receipt['reason'],'diagnostic_collector_refused')
+            self.assertEqual((receipt['read_evidence']['phase'],receipt['read_evidence']['refusal']),('final_gui','gui_recheck'))
+            self.assertTrue(receipt['released']); self.assertFalse(case.token.exists()); case.assert_lock(held=False)
+        self.apply(scenario)
+
     def test_driver_transport_requires_expected_original_before_any_action(self):
         def scenario(case):
             case.args.expected_installation = None
