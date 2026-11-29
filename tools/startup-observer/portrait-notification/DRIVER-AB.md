@@ -282,9 +282,13 @@ launcher trace showed 150–190 ms of B delay before the takeover despite a
 10–50 ms saving inside it. The endpoints did not locate the rest: there was
 no same-clock launcher-entry or display-ready boundary in the frame snapshot.
 
-The [offline pre-draw diagnostic](PRE-DRAW.md) supplies those missing
-boundaries and retains the application stages the trial ELF already records.
-It is separate from the completed comparison and cannot dispatch to Kindle.
+The [pre-draw diagnostic](PRE-DRAW.md) supplies those missing boundaries
+and retains the application stages the trial ELF already records. Its offline
+materials are not runnable on Kindle; the separate
+[two-visit physical result](PRE-DRAW.md#physical-diagnostic-result) is not part
+of the completed comparison. In those two launches B was already slower at
+takeover, unlike the last formal pair. The new intervals diagnose those visits
+without assigning a cause to the historical reversal.
 
 ## A/B execution gates
 

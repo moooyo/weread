@@ -20,7 +20,8 @@ import time
 
 from load_progress import DIAGNOSTIC_INSTALL_SECONDS, DIAGNOSTIC_RECEIVE_SECONDS, HEADER_RECEIVED, checked_progress
 import portrait_read_wire
-from qualified_submit import PORTRAIT_COLLECTION_CHECK_PURPOSE, PORTRAIT_DRIVER_PURPOSES, PORTRAIT_OBSERVATION_PURPOSES
+from qualified_submit import (PORTRAIT_COLLECTION_CHECK_PURPOSE, PORTRAIT_DRIVER_PURPOSES,
+                              PORTRAIT_OBSERVATION_PURPOSES, PORTRAIT_PRE_DRAW_PURPOSE)
 from run_daily_render import LABEL, SHARED, Refused, now, public_reason
 from stock_ab_transaction import (LOAD_CLOSE_RECEIPTS, METADATA, WireRefusal, bind_syscall_refusal, checkpoint,
                                   drive, fresh_journal, initial, valid_installation_receipt, valid_journal)
@@ -69,20 +70,26 @@ def invocation(body, mode, label):
     return command, header
 
 
-def staged_wire(archive, header, destination):
+def staged_wire(archive, header, destination, *, expected_identity=None):
     if archive.is_symlink() or not archive.is_file():
         raise Refused('unsafe_install_archive')
-    size = archive.stat().st_size
-    if not 0 < size <= 512 * 1024**2:
-        raise Refused('invalid_install_archive_size')
-    with archive.open('rb') as source, destination.open('xb') as wire:
-        wire.write(header)
-        while chunk := source.read(1024 * 1024):
-            wire.write(chunk)
-        if wire.tell() != len(header) + size:
+    with os.fdopen(os.open(archive, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as source:
+        def identity():
+            info = os.fstat(source.fileno())
+            return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+        before = identity()
+        size = before[2]
+        if not 0 < size <= 512 * 1024**2:
+            raise Refused('invalid_install_archive_size')
+        if expected_identity is not None and before != expected_identity:
             raise Refused('install_archive_changed')
-        if os.fstat(source.fileno()).st_size != size:
-            raise Refused('install_archive_changed')
+        with destination.open('xb') as wire:
+            wire.write(header)
+            while chunk := source.read(1024 * 1024):
+                wire.write(chunk)
+            if wire.tell() != len(header) + size or identity() != before:
+                raise Refused('install_archive_changed')
     return destination
 
 
@@ -383,6 +390,11 @@ def execute(args, *, diagnostic_verifier=None, collect_diagnostic=None):
     if collection_check and (config['lane'] != 'A' or config['role'] != 'collection_check' or
                              any(type(config[key]) is not int or config[key] != 0 for key in ('slot','pair'))):
         raise Refused('invalid_collection_check_scope')
+    if config['purpose'] == PORTRAIT_PRE_DRAW_PURPOSE:
+        slot = config['slot']
+        if (type(slot) is not int or slot not in (0, 1) or config['lane'] != 'AB'[slot] or
+                config['role'] != 'pre_draw_check' or type(config['pair']) is not int or config['pair'] != 0):
+            raise Refused('invalid_pre_draw_check_scope')
     expected = {key:config[key] for key in METADATA}
     if observe:
         budgets = dict(receive_deadline_s=DIAGNOSTIC_RECEIVE_SECONDS, host_install_deadline_s=DIAGNOSTIC_INSTALL_SECONDS)
@@ -464,7 +476,8 @@ def execute(args, *, diagnostic_verifier=None, collect_diagnostic=None):
             askpass.chmod(0o700)
             env = dict(os.environ, SSH_ASKPASS=str(askpass), SSH_ASKPASS_REQUIRE='force', DISPLAY='unused',
                        WEREAD_TRANSIENT_PASSWORD=password)
-            wire = None if args.recover else staged_wire(archive,install_header,Path(private)/'install.stream')
+            wire = None if args.recover else staged_wire(archive, install_header, Path(private)/'install.stream',
+                                                          expected_identity=getattr(args, 'expected_archive_identity', None))
             transport = Transport(ssh, body, label, archive, originals, env, owned, wire=wire, diagnostic=observe, driver=driver)
             signal.signal(signal.SIGTERM, interrupt)
             if args.recover:
@@ -482,6 +495,11 @@ def execute(args, *, diagnostic_verifier=None, collect_diagnostic=None):
             else:
                 persist()
                 save()
+                stop_before_acquire = getattr(args, 'stop_before_acquire', None)
+                if stop_before_acquire is not None and os.path.lexists(stop_before_acquire):
+                    report.update(acquisition='stopped', refused='stop_requested')
+                    save()
+                    return 1
                 try:
                     operation.enter_context(physical_operation())
                     acquired = lease.acquire(request)

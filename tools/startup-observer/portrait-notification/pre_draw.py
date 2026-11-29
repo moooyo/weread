@@ -18,7 +18,9 @@ if __name__ == '__main__':
 import driver_ab as driver
 import first_screen as frame
 import freeze_first_screen as frozen
+from portrait_read_wire import PortraitReadRefusal
 from prepare import replace, source
+from run_daily_render import Refused
 from run_driver_ab import checked_material
 from run_stock_ab_visit import MAX_HEADER, PORTRAIT_READ, invocation
 from stock_ab_freeze import same
@@ -28,6 +30,7 @@ APP_STAGES = ('main_enter', 'backend_ready', 'application_attach_begin', 'store_
               'application_attach_end', 'startup_feedback_finished', 'software_ready', 'backend_event_loop_enter',
               'touch_opened', 'portrait_opened')
 SHELL_STAGES = ('selector_enter', 'launcher_entry', 'display_ready')
+MISSING = driver.MISSING | {b'predraw_trace_unavailable'}
 SHELL = re.compile(rb'WEREAD_SHELL ([1-9][0-9]{0,18}) ([a-z_]+)')
 SNAPSHOT = b'WEREAD_PRE_DRAW_SNAPSHOT'
 WIRE_LIMIT = driver.WIRE_LIMIT + (len(APP_STAGES) + len(SHELL_STAGES)) * 101
@@ -51,9 +54,9 @@ def launcher(text):
     return text
 
 
-def device_program(first_screen_program):
-    """Reuse the two GUI proofs and bounded reads, then fence all dispatch."""
-    text = driver.device_program(first_screen_program).decode('ascii')
+def collector_program(driver_program):
+    """Add the fixed pre-draw rows without changing stage, install or close."""
+    text = driver_program.decode('ascii')
     # The existing ELF writes these rows with the qualified frame, after WAIT.
     # Read the file once; never poll separately for the pre-draw records.
     draw = 'rotation_0|rotation_180|library_draw_begin|library_draw_end|framebuffer_write_end|library_send_accepted|library_wait_complete'
@@ -79,7 +82,14 @@ read_predraw_shell() (
                    '''\\n%s\\n%s\\n%s\\n%s\\n' "$label" "$portrait_submitted" "$portrait_observed" "$rows" "$handoff" "$portrait" "$early"''')
     frame.require(text.count(driver.SNAPSHOT.decode('ascii')) == 2, 'unrecognized_predraw_envelope')
     text = text.replace(driver.SNAPSHOT.decode('ascii'), SNAPSHOT.decode('ascii'))
-    text = replace(text, frozen.FENCE, FENCE)
+    frame.require(text.startswith(SHEBANG) and len(text) <= MAX_HEADER, 'invalid_predraw_program')
+    return text.encode('ascii')
+
+
+def device_program(first_screen_program):
+    """Use the same collector with an unconditional offline dispatch fence."""
+    code = collector_program(driver.device_program(first_screen_program)).decode('ascii')
+    text = replace(code, frozen.FENCE, FENCE)
     frame.require(text.startswith(SHEBANG + FENCE) and len(text) <= MAX_HEADER, 'invalid_predraw_program')
     return text.encode('ascii')
 
@@ -128,6 +138,34 @@ def snapshot(raw, submission, lane):
             'main_enter_to_library_draw_ns': draw - main, 'release_to_library_draw_ns': since_release(draw),
             'application_spans_ns': {f'{a}_to_{b}': app[b] - app[a] for a,b in zip(app, tuple(app)[1:])},
             'existing_driver_observation': observed, 'optical_completion_measured': False, 'performance_sample': False}
+
+
+def collect(transport, submission):
+    try:
+        raw = transport.read_portrait_diagnostic(WIRE_LIMIT)
+        header = SNAPSHOT + f" {submission['label']} {submission['submitted_ns']} {submission['observed_ns']}\n".encode('ascii')
+        refusal = header + b'WEREAD_DRIVER_UNAVAILABLE '
+        if raw.startswith(refusal) and raw.endswith(b'\n'):
+            reason = raw[len(refusal):-1]
+            frame.require(reason in MISSING, 'unrecognized_predraw_refusal')
+            return {'status': 'unavailable', 'reason': reason.decode('ascii')}
+        # The device forwards only fixed rows. Validate their wire shape here
+        # without calculating durations during the physical operation.
+        frame.require(len(raw) <= WIRE_LIMIT and raw.startswith(header) and raw.endswith(b'\n'), 'unbound_predraw_capture')
+        rows = raw[:-1].split(b'\n')
+        for row in rows[1:]:
+            handoff = row.removeprefix(b'WEREAD_HANDOFF ') if row.startswith(b'WEREAD_HANDOFF ') else None
+            portrait = row.removeprefix(b'WEREAD_PORTRAIT_SHELL ') if row.startswith(b'WEREAD_PORTRAIT_SHELL ') else None
+            frame.require(len(row) <= 100 and (row == frame.PATH or frame.NOTICE.fullmatch(row) or frame.APP.fullmatch(row)
+                          or SHELL.fullmatch(row) or (handoff is not None and driver.STAMP.fullmatch(handoff))
+                          or (portrait is not None and driver.STAMP.fullmatch(portrait))), 'unexpected_predraw_wire_record')
+    except PortraitReadRefusal as problem:
+        return {'status': 'unavailable', 'reason': str(problem), 'read_evidence': problem.evidence}
+    except Refused as problem:
+        return {'status': 'unavailable', 'reason': str(problem)}
+    except (ValueError, KeyError, TypeError):
+        return {'status': 'unavailable', 'reason': 'invalid_same_launch_predraw_snapshot'}
+    return {'status': 'collected', 'submission': submission, 'records': raw.decode('ascii').splitlines()}
 
 
 def members(text):

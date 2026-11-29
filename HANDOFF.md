@@ -2,15 +2,19 @@
 
 For current work, see the
 [completed driver A/B](tools/startup-observer/portrait-notification/DRIVER-AB.md#completed-two-proof-batch-and-the-missing-pre-draw-interval)
-and the [offline pre-draw diagnostic](tools/startup-observer/portrait-notification/PRE-DRAW.md).
+and the [pre-draw diagnostic](tools/startup-observer/portrait-notification/PRE-DRAW.md).
 The November 29 two-proof collector completed all ten visits and returned
 at 13:34:45 Asia/Shanghai. Four measured pairs show a 40–80 ms median
 paired takeover saving, with downstream reversals and no optical result.
-In the final pair most of the extra time was already present at Library
-draw begin. The new offline trace covers the launcher boundaries and
-buffered application milestones on one clock, with no change to default
-polling. Do not reopen used slots, mix in incomplete batches, or count this
-diagnostic as a performance sample.
+In the final formal pair most of the extra time was already present at
+Library draw begin. The later [physical pre-draw diagnostic](tools/startup-observer/portrait-notification/PRE-DRAW.md#physical-diagnostic-result)
+collected complete A and B traces on Scribe 2022 / 5.19.5 and returned at
+20:54:28 Asia/Shanghai. In those two launches B entered the launcher
+397–400 ms earlier, took 444 ms longer to display-ready from that entry,
+and reached matching `WAIT` 164–166 ms later. The downstream slowdown had a
+different shape from the historical reversal. This is diagnostic evidence,
+not another formal pair or an explanation of the old reversal. Continue
+to use default polling. Do not reopen used slots or mix batches.
 Any further physical work needs fresh preparation, specific authorization,
 and exclusive handoff. The separate
 [offline first-screen plan](tools/startup-observer/portrait-notification/FIRST-SCREEN-AB.md)

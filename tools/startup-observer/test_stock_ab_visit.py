@@ -486,6 +486,39 @@ if IFS= read -r line; then exit 1; fi; printf '{"result":1}\\n' '''
         self.assertFalse(result['device_accessed'])
         self.assertEqual(result['label'], config['label'])
 
+    def test_a_stop_during_staging_prevents_acquisition(self):
+        events, _, args = self.host_visit_fixture()
+        stop = args.work/'stop'
+        args.stop_before_acquire = stop
+
+        def stage(*_, **unused):
+            events.append('wire_prepared')
+            stop.touch()
+            return None
+
+        with patch('run_stock_ab_visit.staged_wire', new=stage), \
+                patch('run_stock_ab_visit.physical_operation', side_effect=AssertionError('attempted device lock')):
+            self.assertEqual(execute(args), 1)
+        self.assertEqual(events, ['wire_prepared'])
+        result = json.loads((args.plan/'attempt/operations.json').read_bytes())
+        self.assertEqual(result['acquisition'], 'stopped')
+        self.assertFalse(result['device_accessed'] or result['recovery_required'])
+
+    def test_pinned_upload_rejects_a_same_size_replacement(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            archive, old = root/'inputs.tgz', root/'retired.tgz'
+            archive.write_bytes(b'original')
+            st = archive.stat()
+            identity = [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+            wire = staged_wire(archive, b'program', root/'wire', expected_identity=identity)
+            self.assertEqual(wire.read_bytes(), b'programoriginal')
+            archive.rename(old)
+            archive.write_bytes(b'changed!')
+            with self.assertRaisesRegex(Refused, 'install_archive_changed'):
+                staged_wire(archive, b'program', root/'refused', expected_identity=identity)
+            self.assertFalse((root/'refused').exists())
+
     def test_shared_lock_spans_transport_and_handback_but_not_qualification(self):
         events, _, args = self.host_visit_fixture()
 
@@ -558,7 +591,7 @@ if IFS= read -r line; then exit 1; fi; printf '{"result":1}\\n' '''
                         only_owned_owner_json_removed_then_rmdir=True, lease_directory_absent_after_release=True,
                         released_at_utc='2026-11-28T00:01:00+00:00')
 
-        def wire(*args):
+        def wire(*args, **kwargs):
             events.append('wire_prepared')
             return None
 
