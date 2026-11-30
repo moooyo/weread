@@ -10,6 +10,7 @@ use std::{
     thread::JoinHandle,
 };
 
+pub(super) const COVER_THUMBNAIL_BOUNDS: (u32, u32) = (400, 560);
 const MAX_SLEEP_COVER_WIDTH: u32 = 1536;
 const MAX_SLEEP_COVER_HEIGHT: u32 = 2048;
 const MAX_SLEEP_COVER_URL_BYTES: usize = 8192;
@@ -298,7 +299,9 @@ fn prepare_cover_work(
 ) -> Result<PreparedCover> {
     match input {
         CoverInput::Thumbnail(source) => {
-            let png = FileCache::prepare_cover_png_cancellable(&source.bytes, 400, 560, cancelled)?;
+            let (width, height) = COVER_THUMBNAIL_BOUNDS;
+            let png =
+                FileCache::prepare_cover_png_cancellable(&source.bytes, width, height, cancelled)?;
             let pixels = rgb_pixels(png.gray(), cancelled)?;
             Ok(PreparedCover::Thumbnail { png, pixels })
         }

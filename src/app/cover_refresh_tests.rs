@@ -342,6 +342,86 @@ fn published_library_reuses_its_cover_checks() -> Result<()> {
     Ok(())
 }
 
+fn cached_thumbnail_projection_preserves_pixels_and_rejects_replaced_bytes() -> Result<()> {
+    use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+
+    let fixture = Fixture::new()?;
+    let state = fixture.ui.global::<LibraryModel>();
+    let mut app = fixture.application.borrow_mut();
+    let rows = state.get_books();
+    let (width, height) = super::sleep_screen::COVER_THUMBNAIL_BOUNDS;
+    let source: Vec<u8> = (0..width * height).map(|i| i as u8).collect();
+    let encode = |pixels: &[u8]| -> Result<Vec<u8>> {
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png).write_image(pixels, width, height, ExtendedColorType::L8)?;
+        Ok(png)
+    };
+    let mut png = encode(&source)?;
+    let replacement: Vec<_> = source.iter().map(|&v| 255 - v).collect();
+    let mut other_png = encode(&replacement)?;
+    // Pad past IEND so the distinct, valid images have the same encoded length.
+    let size = png.len().max(other_png.len());
+    png.resize(size, 0);
+    other_png.resize(size, 0);
+    assert_eq!(
+        image::load_from_memory(&other_png)?.into_luma8().into_raw(),
+        replacement
+    );
+    let paths = rows
+        .iter()
+        .take(3)
+        .map(|tile| {
+            let key = super::sleep_screen::thumbnail_key(tile.id.as_str(), "").unwrap();
+            app.cache.put_png(&key, &png)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(paths.len(), 3);
+
+    app.cache.reset_inventory_read_stats();
+    app.render_library()?;
+    let updated = state.get_books();
+    assert_eq!(updated.row_count(), rows.row_count());
+    for (index, (current, previous)) in updated.iter().zip(rows.iter()).enumerate() {
+        assert_eq!(current.id, previous.id);
+        assert_eq!(current.title, previous.title);
+        assert_eq!(
+            (current.row, current.column),
+            (previous.row, previous.column)
+        );
+        assert_eq!(current.has_cover, index < paths.len());
+        if let Some(path) = paths.get(index) {
+            assert_eq!(current.cover.path(), Some(path.as_path()));
+            let pixels = current.cover.to_rgb8().unwrap();
+            assert_eq!((pixels.width(), pixels.height()), (width, height));
+            assert_eq!(pixels.as_bytes().len(), source.len() * 3);
+            assert!(
+                pixels
+                    .as_bytes()
+                    .chunks_exact(3)
+                    .zip(&source)
+                    .all(|(rgb, &v)| rgb == [v; 3])
+            );
+        }
+    }
+    assert_eq!(app.cache.inventory_read_stats().inspections, 1);
+
+    std::fs::write(&paths[1], &other_png)?;
+    app.render_library()?;
+    let updated = state.get_books();
+    assert!(updated.row_data(0).unwrap().has_cover);
+    assert!(!updated.row_data(1).unwrap().has_cover);
+    assert!(updated.row_data(2).unwrap().has_cover);
+    Ok(())
+}
+
+#[test]
+fn library_loads_verified_gray_thumbnails_without_changing_pixels() -> Result<()> {
+    isolated(
+        "app::cover_refresh_tests::library_loads_verified_gray_thumbnails_without_changing_pixels",
+        cached_thumbnail_projection_preserves_pixels_and_rejects_replaced_bytes,
+    )
+}
+
 #[test]
 fn library_projection_reuses_the_visible_thumbnail_batch_for_scheduling() -> Result<()> {
     isolated(

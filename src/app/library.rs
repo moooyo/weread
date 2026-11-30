@@ -846,10 +846,13 @@ impl App {
                     Err(_) => self.cache.get(key),
                 });
                 cache_hits.push(path.as_ref().ok().map(Option::is_some));
-                let cover = path
+                let cover = path.ok().flatten().and_then(|path| {
+                    slint::Image::load_from_gray8_thumbnail(
+                        &path,
+                        sleep_screen::COVER_THUMBNAIL_BOUNDS,
+                    )
                     .ok()
-                    .flatten()
-                    .and_then(|path| slint::Image::load_from_path(&path).ok());
+                });
                 self.book_tile_with_cover(
                     book.tile_metadata(),
                     i / self.profile.cover_columns(),

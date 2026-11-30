@@ -606,6 +606,32 @@ impl ImageInner {
     }
 }
 
+// In the locked image crate, sRGB Luma8 to RGB8 preserves all 256 sample
+// values. Fill the final shared storage with an exact-size iterator instead
+// of creating and copying a temporary RGB image.
+#[cfg(all(feature = "image-decoders", not(target_arch = "wasm32")))]
+fn gray8_thumbnail_rgb(
+    image: &image::DynamicImage,
+    bounds: (u32, u32),
+) -> Option<SharedPixelBuffer<Rgb8Pixel>> {
+    let image::DynamicImage::ImageLuma8(gray) = image else {
+        return None;
+    };
+    let (width, height) = gray.dimensions();
+    if !(1..=bounds.0).contains(&width)
+        || !(1..=bounds.1).contains(&height)
+        || gray.color_space() != image::metadata::Cicp::SRGB
+        || usize::try_from(u64::from(width) * u64::from(height)).ok()? != gray.as_raw().len()
+    {
+        return None;
+    }
+    Some(SharedPixelBuffer {
+        width,
+        height,
+        data: gray.as_raw().iter().map(|&v| Rgb8Pixel::new(v, v, v)).collect(),
+    })
+}
+
 /// Convert `image::DynamicImage` to `SharedImageBuffer`
 #[cfg(feature = "image-decoders")]
 fn dynamic_image_to_shared_image_buffer(dynamic_image: image::DynamicImage) -> SharedImageBuffer {
@@ -783,9 +809,34 @@ impl Image {
     /// AVIF, BMP, DDS, Farbfeld, GIF, HDR, ICO, JPEG, EXR, PNG, PNM, QOI, TGA, TIFF, WebP)
     /// by enabling the `image-default-formats` cargo feature.
     pub fn load_from_path(path: &std::path::Path) -> Result<Self, LoadImageError> {
+        Self::load_cached_path(path, None)
+    }
+
+    /// Load a verified, application-generated PNG thumbnail. On a decoded
+    /// cache miss, sRGB Gray8 within `bounds` is expanded directly into RGB.
+    /// Other inputs use the normal converter. The path, decoder, and
+    /// decoded-image cache are unchanged.
+    #[doc(hidden)]
+    #[cfg(feature = "image-decoders")]
+    pub fn load_from_gray8_thumbnail(
+        path: &std::path::Path,
+        bounds: (u32, u32),
+    ) -> Result<Self, LoadImageError> {
+        let bounds = (path.extension().is_some_and(|ext| ext == "png")).then_some(bounds);
+        Self::load_cached_path(path, bounds)
+    }
+
+    #[cfg(feature = "image-decoders")]
+    fn load_cached_path(
+        path: &std::path::Path,
+        gray8_bounds: Option<(u32, u32)>,
+    ) -> Result<Self, LoadImageError> {
         self::cache::IMAGE_CACHE.with(|global_cache| {
             let path: SharedString = path.to_str().ok_or(LoadImageError(()))?.into();
-            global_cache.borrow_mut().load_image_from_path(&path).ok_or(LoadImageError(()))
+            global_cache
+                .borrow_mut()
+                .load_image_from_path(&path, gray8_bounds)
+                .ok_or(LoadImageError(()))
         })
     }
 
@@ -1567,6 +1618,49 @@ mod tests {
     use crate::graphics::Rgba8Pixel;
 
     use super::Image;
+
+    #[cfg(all(feature = "image-decoders", not(target_arch = "wasm32")))]
+    #[test]
+    fn gray8_thumbnail_rgb_matches_the_general_converter_for_all_sample_values() {
+        use super::{SharedImageBuffer, dynamic_image_to_shared_image_buffer, gray8_thumbnail_rgb};
+        use image::{DynamicImage, GrayImage};
+
+        for (width, height) in [(1, 1), (7, 37), (256, 1), (377, 557), (400, 560)] {
+            let values = (0..width * height).map(|i| i as u8).collect();
+            let gray = GrayImage::from_raw(width, height, values).unwrap();
+            let image = DynamicImage::ImageLuma8(gray);
+            let direct = gray8_thumbnail_rgb(&image, (400, 560)).unwrap();
+            let SharedImageBuffer::RGB8(general) = dynamic_image_to_shared_image_buffer(image)
+            else {
+                panic!("expected a general RGB8 buffer");
+            };
+            assert_eq!(direct.size(), general.size());
+            assert_eq!(direct.as_bytes(), general.as_bytes());
+        }
+    }
+
+    #[cfg(all(feature = "image-decoders", not(target_arch = "wasm32")))]
+    #[test]
+    fn gray8_thumbnail_rgb_declines_unsupported_layout_geometry_and_color() {
+        use super::gray8_thumbnail_rgb;
+        use image::{DynamicImage, GrayImage, metadata::Cicp};
+
+        let mut linear = DynamicImage::new_luma8(2, 2);
+        linear.set_color_space(Cicp::SRGB_LINEAR).unwrap();
+        for image in [
+            DynamicImage::new_luma8(401, 2),
+            DynamicImage::new_luma8(2, 561),
+            DynamicImage::new_luma8(0, 0),
+            DynamicImage::ImageLuma8(GrayImage::from_raw(1, 1, alloc::vec![0, 255]).unwrap()),
+            DynamicImage::new_luma16(2, 2),
+            DynamicImage::new_luma_a8(2, 2),
+            DynamicImage::new_rgb8(2, 2),
+            DynamicImage::new_rgba8(2, 2),
+            linear,
+        ] {
+            assert!(gray8_thumbnail_rgb(&image, (400, 560)).is_none());
+        }
+    }
 
     #[test]
     fn test_premultiplied_to_rgb_zero_alpha() {

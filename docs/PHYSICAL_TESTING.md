@@ -21,6 +21,47 @@ The [November 22 Reader pilot](review/performance-opportunities-20261122/physica
 
 ## Library first-frame startup
 
+### Cached thumbnail conversion
+
+A December 1 controlled comparison on Kindle Scribe 2022 / firmware 5.19.5
+measured a disposable, populated 15-book shelf. Both arms used the same trial
+executable and default polling. A used the general Gray8-to-RGB conversion and
+copy; B expanded eligible grayscale samples directly into the final shared
+pixel buffer. A and B each had one excluded warmup before two measured pairs.
+
+| Order | Cover loads and tile construction, A → B | RGB preparation, A → B |
+| --- | ---: | ---: |
+| AB | 728.255 → 209.921 ms | 568.393 → 42.415 ms |
+| BA | 683.740 → 88.849 ms | 460.276 → 25.763 ms |
+
+The median paired savings were **556.612 ms** for the whole interval and
+**480.246 ms** for the nested RGB work. The whole interval begins after cache
+verification and ends before publishing the shelf model. All six launches
+matched the expected shelf order, layout and cover pixels, then restored native
+state and released their leases. Neither the trial nor its follow-up cleanup
+replaced the daily installation or its data.
+
+The median paired advances from synthetic release were 1,127.4–1,129.8 ms to
+accepted driver `SEND` and 1,127.7–1,130.1 ms to matching driver `WAIT`. These
+bounds account for release timestamp uncertainty, not sampling uncertainty.
+No optical endpoint or loading-page dwell was observed. This is evidence for
+the conversion in the temporary comparison, not a timing result for the
+uninstrumented development package or other models. The
+[production implementation](../vendor/i-slint-core/PATCHES.md#direct-rgb-preparation-for-cached-library-thumbnails)
+keeps normal cache checks, retains the same prepared pixels, and uses the
+existing loader for ineligible formats or layouts.
+
+The production candidate passed 1,727 application-library tests (seven
+existing cases ignored), 57 entry tests, and four image-conversion and
+cache cases with the project's locked dependencies on `test-env`. The public
+shelf body matched its reference in both desktop profiles. The standard ARM
+build also opened the populated Library, accepted native touch navigation,
+matched its reference scanout below the status row, and restored the stock UI
+in an isolated Scribe 5.20.1 firmware guest. These are correctness checks, not
+physical timings of the production package.
+
+### Earlier startup comparisons
+
 The [November 26 four-pair comparison](STARTUP_PERFORMANCE_20261126.md#four-pair-results)
 used the ordinary stock card on Scribe 2022 / firmware 5.19.5 and a disposable
 15-book shelf with cached thumbnails. From synthetic release to matching driver

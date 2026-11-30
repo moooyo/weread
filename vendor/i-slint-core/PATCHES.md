@@ -41,3 +41,14 @@ with system fonts enabled and sets the same generic-family chain from the primar
 font followed by `SLINT_FONT_PATH` entries. The other backends still call the
 upstream `create_collection`. `SOURCE_PROVENANCE.json` continues to describe the
 historical source snapshot; it is not an identity record for this addition.
+
+## Direct RGB preparation for cached Library thumbnails
+
+The application opts in only when projecting cache-verified Library thumbnails.
+For a PNG whose decoded pixels are nonempty sRGB Gray8 within the application's
+thumbnail bounds, the loader expands each sample into the final shared RGB
+buffer. The general color conversion and separate copy are not needed for
+these pixels. Other inputs use the existing conversion. The decoder, path and
+modification-time cache key, LRU weight, and retained pixels are unchanged.
+Other callers continue using the general loader. No storage format or
+dependency revision changes.

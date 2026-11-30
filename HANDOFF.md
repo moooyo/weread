@@ -1,6 +1,14 @@
 # Handoff: Kindle Library startup
 
-For current work, see the
+The December 1 [cached thumbnail comparison](docs/PHYSICAL_TESTING.md#cached-thumbnail-conversion)
+completed two matched AB/BA pairs on Scribe 2022 / 5.19.5. Direct Gray8-to-RGB
+preparation saved a paired median of 556.612 ms across cover loading and tile
+construction. The application now opts into the equivalent conversion only
+for cache-verified Library thumbnails. Decode limits, cache checks, shelf
+contents and launcher polling are unchanged. Trial timings are not timings of
+the daily package or visible first-screen evidence.
+
+For the earlier launcher study, see the
 [completed driver A/B](tools/startup-observer/portrait-notification/DRIVER-AB.md#completed-two-proof-batch-and-the-missing-pre-draw-interval)
 and the [pre-draw diagnostic](tools/startup-observer/portrait-notification/PRE-DRAW.md).
 The November 29 two-proof collector completed all ten visits and returned

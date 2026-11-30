@@ -72,7 +72,11 @@ impl ImageCache {
         }))
     }
 
-    pub(crate) fn load_image_from_path(&mut self, path: &SharedString) -> Option<Image> {
+    pub(crate) fn load_image_from_path(
+        &mut self,
+        path: &SharedString,
+        _gray8_bounds: Option<(u32, u32)>,
+    ) -> Option<Image> {
         if path.is_empty() {
             return None;
         }
@@ -103,10 +107,11 @@ impl ImageCache {
                     None
                 },
                 |image| {
-                    Some(ImageInner::EmbeddedImage {
-                        cache_key,
-                        buffer: super::dynamic_image_to_shared_image_buffer(image),
-                    })
+                    let buffer = _gray8_bounds
+                        .and_then(|bounds| super::gray8_thumbnail_rgb(&image, bounds))
+                        .map(SharedImageBuffer::RGB8)
+                        .unwrap_or_else(|| super::dynamic_image_to_shared_image_buffer(image));
+                    Some(ImageInner::EmbeddedImage { cache_key, buffer })
                 },
             )
         });
@@ -136,6 +141,57 @@ pub fn replace_cached_image(key: ImageCacheKey, value: ImageInner) {
 #[cfg(all(test, feature = "std"))]
 mod tests {
     use crate::graphics::Rgba8Pixel;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn thumbnail_loader_preserves_the_path_cache() {
+        let directory = tempfile::tempdir().unwrap();
+        for fast_first in [true, false] {
+            let name = if fast_first { "fast.png" } else { "normal.png" };
+            let path = directory.path().join(name);
+            let gray = image::GrayImage::from_raw(256, 1, (0..=255).collect()).unwrap();
+            gray.save(&path).unwrap();
+            let (fast, normal) = if fast_first {
+                (
+                    Image::load_from_gray8_thumbnail(&path, (400, 560)).unwrap(),
+                    Image::load_from_path(&path).unwrap(),
+                )
+            } else {
+                let normal = Image::load_from_path(&path).unwrap();
+                (Image::load_from_gray8_thumbnail(&path, (400, 560)).unwrap(), normal)
+            };
+            // Image equality checks shared buffer identity, not just pixels.
+            assert_eq!(fast, normal);
+            assert_eq!(fast.path(), Some(path.as_path()));
+            let rgb = fast.to_rgb8().unwrap();
+            assert_eq!((rgb.width(), rgb.height()), (256, 1));
+            for (value, pixel) in (0..=255u8).zip(rgb.as_bytes().chunks_exact(3)) {
+                assert_eq!(pixel, [value; 3]);
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn thumbnail_loader_keeps_general_png_and_decode_failure_behavior() {
+        let directory = tempfile::tempdir().unwrap();
+        let rgba = image::RgbaImage::from_pixel(2, 3, image::Rgba([86, 20, 191, 55]));
+        let fast = directory.path().join("alpha.png");
+        let general = directory.path().join("general.png");
+        rgba.save(&fast).unwrap();
+        rgba.save(&general).unwrap();
+        let fast = Image::load_from_gray8_thumbnail(&fast, (400, 560)).unwrap();
+        let general = Image::load_from_path(&general).unwrap();
+        let fast = fast.to_rgba8_premultiplied().unwrap();
+        let general = general.to_rgba8_premultiplied().unwrap();
+        assert_eq!(fast.size(), general.size());
+        assert_eq!(fast.as_bytes(), general.as_bytes());
+
+        let invalid = directory.path().join("invalid.png");
+        std::fs::write(&invalid, b"not a PNG").unwrap();
+        assert!(Image::load_from_gray8_thumbnail(&invalid, (400, 560)).is_err());
+        assert!(Image::load_from_path(&invalid).is_err());
+    }
 
     #[test]
     fn test_path_cache_invalidation() {
