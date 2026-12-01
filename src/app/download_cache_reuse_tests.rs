@@ -39,7 +39,7 @@ fn seed_complete(
     } else {
         None
     };
-    let manifest = state.book_assets.commit_chapter(
+    let manifest = state.book_assets()?.commit_chapter(
         &state.store,
         BOOK,
         &chapter.id,
@@ -51,7 +51,7 @@ fn seed_complete(
     manifest
         .images
         .first()
-        .map(|image| state.book_assets.image_path(image))
+        .map(|image| state.book_assets()?.image_path(image))
         .transpose()
         .map(Option::flatten)
 }

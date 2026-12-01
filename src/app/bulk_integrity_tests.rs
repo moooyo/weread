@@ -68,7 +68,7 @@ fn seed(state: &mut App, publish_second: bool) -> Result<String> {
         })?;
         if index == 0 || publish_second {
             state
-                .book_assets
+                .book_assets()?
                 .commit_chapter(&state.store, BOOK, uid, HTML, TEXT, Some(&packet))?;
         }
     }
@@ -113,7 +113,7 @@ fn shared_enqueue() -> Result<()> {
         let session = state.jobs.session();
         let body = state.reader.body.clone();
         state.enqueue_download_options(BOOK, vec![0, 1], true)?;
-        let work = state.book_assets.bulk_verification_stats();
+        let work = state.book_assets()?.bulk_verification_stats();
         assert_eq!(work.scope_count, 1);
         assert_eq!(work.unique_chapters, 2);
         assert_eq!(work.manifest_reads, 2);
@@ -173,7 +173,7 @@ fn enqueue_failure() -> Result<()> {
         );
         assert!(state.downloads.is_empty() && state.current_download.is_none());
         assert!(state.store.pending_tasks()?.is_empty());
-        assert_eq!(state.book_assets.bulk_verification_stats().hashes, 0);
+        assert_eq!(state.book_assets()?.bulk_verification_stats().hashes, 0);
         assert_retained(&state, &session, &body)?;
     }
     fixture.finish()
@@ -223,8 +223,8 @@ fn prefix_failure() -> Result<()> {
         assert_eq!(state.downloads.front(), Some(&original));
         assert_eq!(state.store.task(&original.id)?, Some(original.clone()));
         assert!(state.current_download.is_none());
-        assert_eq!(state.book_assets.bulk_verification_stats().scope_count, 1);
-        assert_eq!(state.book_assets.bulk_verification_stats().hashes, 0);
+        assert_eq!(state.book_assets()?.bulk_verification_stats().scope_count, 1);
+        assert_eq!(state.book_assets()?.bulk_verification_stats().hashes, 0);
         assert_eq!(
             state
                 .store
@@ -239,7 +239,7 @@ fn prefix_failure() -> Result<()> {
         assert_eq!(state.downloads.front(), Some(&original));
         assert_eq!(state.store.task(&original.id)?, Some(original.clone()));
         assert!(state.current_download.is_none());
-        assert_eq!(state.book_assets.bulk_verification_stats().hashes, 0);
+        assert_eq!(state.book_assets()?.bulk_verification_stats().hashes, 0);
         assert!(state.reload_pending_downloads(true)?);
         assert!(!state.download_inventory_unavailable);
         // The fully proved prefix has no remaining network chapter. The
@@ -247,7 +247,7 @@ fn prefix_failure() -> Result<()> {
         state.start_next_download()?;
         assert!(state.downloads.is_empty());
         assert_eq!(state.current_download.as_ref().unwrap().next_index, 2);
-        let work = state.book_assets.bulk_verification_stats();
+        let work = state.book_assets()?.bulk_verification_stats();
         assert_eq!(work.scope_count, 1);
         assert_eq!(work.unique_chapters, 2);
         assert_eq!(work.hashes, 1);
@@ -293,8 +293,8 @@ fn missing_manifest() -> Result<()> {
         assert_eq!(queued.next_index, 0);
         assert!(queued.include_images);
         assert_eq!(queued.status, DownloadStatus::Pending);
-        assert_eq!(state.book_assets.bulk_verification_stats().scope_count, 1);
-        assert_eq!(state.book_assets.bulk_verification_stats().hashes, 1);
+        assert_eq!(state.book_assets()?.bulk_verification_stats().scope_count, 1);
+        assert_eq!(state.book_assets()?.bulk_verification_stats().hashes, 1);
         assert_retained(&state, &session, &body)?;
         state.current_download = None;
     }

@@ -34,7 +34,8 @@ impl App {
         let Some(uid) = self.store.chapter_uid(book_id, chapter_index)? else {
             return Ok(None);
         };
-        let manifest = match self.book_assets.chapter(&self.store, book_id, &uid) {
+        let book_assets = self.book_assets()?;
+        let manifest = match book_assets.chapter(&self.store, book_id, &uid) {
             Ok(Some(manifest)) => manifest,
             Ok(None) => return Ok(None),
             Err(error) if reader_image_capacity(&error) => return Err(error),
@@ -53,7 +54,7 @@ impl App {
                 limit: crate::reader::layout_budget::DEFAULT_LAYOUT_METADATA_BYTES,
             })?;
         let layout = budget.copy_storage(path_bytes)?;
-        let (paths, verified) = match self.book_assets.image_paths(&manifest.images) {
+        let (paths, verified) = match book_assets.image_paths(&manifest.images) {
             Ok(paths) if paths.len() == manifest.images.len() => (paths, true),
             Ok(_) => (vec![None; manifest.images.len()], false),
             Err(error) if reader_image_capacity(&error) => return Err(error),

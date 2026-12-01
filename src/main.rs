@@ -716,11 +716,9 @@ fn run(arguments: Arguments) -> Result<()> {
         // The normal backend opens and writes the panel only after this join.
         #[cfg(all(feature = "kindle", target_os = "linux"))]
         {
-            if let (Some(sensor), Some(backend)) = (
-                startup.finish().context("Finish native startup feedback")?,
-                _kindle_backend.as_ref(),
-            ) {
-                backend.attach_startup_portrait_sensor(sensor);
+            let handoff = startup.finish().context("Finish native startup feedback")?;
+            if let Some(backend) = _kindle_backend.as_ref() {
+                backend.attach_startup_handoff(handoff);
             }
         }
         #[cfg(not(all(feature = "kindle", target_os = "linux")))]

@@ -826,6 +826,17 @@ impl Image {
         Self::load_cached_path(path, bounds)
     }
 
+    /// Batch-load verified PNG thumbnails, decoding cache misses in parallel
+    /// across up to two threads before inserting them into the UI image cache.
+    #[doc(hidden)]
+    #[cfg(feature = "image-decoders")]
+    pub fn load_from_gray8_thumbnails_batch(
+        paths: &[Option<&std::path::Path>],
+        bounds: (u32, u32),
+    ) -> alloc::vec::Vec<Option<Self>> {
+        self::cache::load_images_from_paths_batch(paths, bounds)
+    }
+
     #[cfg(feature = "image-decoders")]
     fn load_cached_path(
         path: &std::path::Path,

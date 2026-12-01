@@ -16,6 +16,20 @@ use crate::render_control::GrayMode;
 /// handed off to the event loop to avoid an intermediate close/reopen cycle.
 pub struct StartupPortraitSensor(pub(crate) GyroObserver);
 
+/// Single-use framebuffer mapping opened during startup and handed off to the
+/// event loop to avoid closing, reopening, and re-mapping `/dev/fb0`.
+pub struct StartupFramebuffer(pub(crate) Framebuffer);
+
+/// Resources prepared before the event loop that can be reused directly.
+#[derive(Default)]
+pub struct StartupHandoff {
+    pub framebuffer: Option<StartupFramebuffer>,
+    pub portrait_sensor: Option<StartupPortraitSensor>,
+}
+
+/// Only paint and refresh the splash screen when startup takes longer than
+/// this threshold, preventing fast launches from contending with the EPDC.
+const INITIAL_SPLASH_DELAY: Duration = Duration::from_millis(800);
 const UPDATE_INTERVAL: Duration = Duration::from_millis(1_250);
 
 /// A pre-rasterized, tightly packed 8-bit grayscale image.
@@ -80,6 +94,8 @@ struct Renderer {
     stage_height: usize,
     dynamic_pixels: Vec<u8>,
     pulse: usize,
+    drawn: bool,
+    started_at: Instant,
     last_update: Instant,
 }
 
@@ -116,6 +132,7 @@ impl Renderer {
         let starting_y = title_y + images.title.height + 56;
         let dynamic_y = starting_y + images.starting.height + 24;
         let dark_mode = framebuffer.software_inversion(dark_mode);
+        let now = Instant::now();
         Ok(Self {
             framebuffer,
             images,
@@ -130,7 +147,9 @@ impl Renderer {
             stage_height,
             dynamic_pixels: vec![255; dynamic_width * dynamic_height],
             pulse: 0,
-            last_update: Instant::now(),
+            drawn: false,
+            started_at: now,
+            last_update: now,
         })
     }
 
@@ -166,6 +185,7 @@ impl Renderer {
         );
         self.draw_dynamic(stage);
         self.framebuffer.refresh_full();
+        self.drawn = true;
         self.last_update = Instant::now();
     }
 
@@ -314,14 +334,18 @@ pub struct StartupSplash {
 }
 
 impl StartupSplash {
-    /// Show startup text on a display whose dimensions the application approved.
+    /// Prepare startup feedback on a display whose dimensions the application approved.
+    /// The splash screen is only painted if startup exceeds `INITIAL_SPLASH_DELAY`,
+    /// avoiding unnecessary EPDC refreshes on fast launches while preserving the
+    /// opened framebuffer and portrait sensor for direct event-loop handoff.
     pub fn show(
         images: StartupImages,
         approved_size: (u32, u32),
         dark_mode: bool,
+        allow_hardware_inversion: bool,
         portrait: Option<(NativePortraitOrientation, u32)>,
     ) -> io::Result<Self> {
-        let framebuffer = Framebuffer::open()?;
+        let framebuffer = Framebuffer::open_with_hardware_inversion(allow_hardware_inversion)?;
         if (framebuffer.width, framebuffer.height) != approved_size {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -331,8 +355,7 @@ impl StartupSplash {
         let (offset, portrait_sensor) =
             crate::platform::splash_render_offset(&framebuffer, portrait);
         let flipped = offset == 180;
-        let mut renderer = Renderer::new(framebuffer, images, flipped, dark_mode)?;
-        renderer.draw_initial(0);
+        let renderer = Renderer::new(framebuffer, images, flipped, dark_mode)?;
         let mut splash = Self {
             renderer: Some(renderer),
             portrait_sensor,
@@ -379,6 +402,16 @@ impl StartupSplash {
         let worker = std::thread::Builder::new()
             .name("weread-startup".into())
             .spawn(move || {
+                if !renderer.drawn {
+                    let remaining =
+                        INITIAL_SPLASH_DELAY.saturating_sub(renderer.started_at.elapsed());
+                    match receiver.recv_timeout(remaining) {
+                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return renderer,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            renderer.draw_initial(stage.load(Ordering::Relaxed));
+                        }
+                    }
+                }
                 loop {
                     let remaining = UPDATE_INTERVAL.saturating_sub(renderer.last_update.elapsed());
                     match receiver.recv_timeout(remaining) {
@@ -397,12 +430,19 @@ impl StartupSplash {
         Ok(())
     }
 
-    /// Join and release the framebuffer before the event loop takes ownership.
-    /// Returns any verified portrait sensor descriptor retained for one-shot handoff.
-    pub fn finish(mut self) -> io::Result<Option<StartupPortraitSensor>> {
+    /// Join and hand off the opened framebuffer and any verified portrait sensor
+    /// descriptor so the event loop can reuse them without reopening devices.
+    pub fn finish(mut self) -> io::Result<StartupHandoff> {
         self.pause()?;
-        drop(self.renderer.take());
-        Ok(self.portrait_sensor.take().map(StartupPortraitSensor))
+        let framebuffer = self
+            .renderer
+            .take()
+            .map(|renderer| StartupFramebuffer(renderer.framebuffer));
+        let portrait_sensor = self.portrait_sensor.take().map(StartupPortraitSensor);
+        Ok(StartupHandoff {
+            framebuffer,
+            portrait_sensor,
+        })
     }
 }
 

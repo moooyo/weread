@@ -332,7 +332,7 @@ impl ContentSnapshot {
             epoch: state.jobs.account_epoch(),
             stored_articles: state.store.setting("mp.articles")?.unwrap(),
             cache_bytes: state.cache.usage()?,
-            asset_bytes: state.book_assets.usage()?,
+            asset_bytes: state.book_assets()?.usage()?,
         })
     }
 
@@ -382,7 +382,7 @@ impl ContentSnapshot {
             Some(ARTICLE_HTML),
         );
         assert_eq!(state.cache.usage()?, self.cache_bytes);
-        assert_eq!(state.book_assets.usage()?, self.asset_bytes);
+        assert_eq!(state.book_assets()?.usage()?, self.asset_bytes);
         assert!(state.jobs.configured());
         assert!(state.force_offline && !state.online);
         assert!(state.pending_articles.is_empty());

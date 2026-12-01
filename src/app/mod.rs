@@ -372,7 +372,7 @@ pub struct App {
     lighting: lighting::LightingState,
     store: Store,
     cache: FileCache,
-    book_assets: crate::book_assets::BookAssetStore,
+    book_assets: LazyBookAssets,
     session_file: SessionFile,
     persisted_session: Option<source::AuthSession>,
     jobs: Jobs,
@@ -473,6 +473,41 @@ pub fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
     Rc::new(VecModel::from(items)).into()
 }
 
+/// Defers opening and recovering the reader chapter-image store until a reader,
+/// download, or storage path actually touches it, keeping Library startup free
+/// of a second SQLite open and `images/` directory scan.
+pub(super) struct LazyBookAssets {
+    root: PathBuf,
+    maximum_bytes: u64,
+    inner: std::cell::OnceCell<crate::book_assets::BookAssetStore>,
+}
+
+impl LazyBookAssets {
+    pub(super) fn new(root: PathBuf, maximum_bytes: u64) -> Self {
+        Self {
+            root,
+            maximum_bytes,
+            inner: std::cell::OnceCell::new(),
+        }
+    }
+
+    pub(super) fn get(&self, store: &Store) -> Result<&crate::book_assets::BookAssetStore> {
+        if let Some(assets) = self.inner.get() {
+            return Ok(assets);
+        }
+        let assets = crate::book_assets::BookAssetStore::open(&self.root, self.maximum_bytes)?;
+        assets.recover(store)?;
+        let _ = self.inner.set(assets);
+        Ok(self.inner.get().expect("book assets just initialized"))
+    }
+}
+
+impl App {
+    pub(super) fn book_assets(&self) -> Result<&crate::book_assets::BookAssetStore> {
+        self.book_assets.get(&self.store)
+    }
+}
+
 impl App {
     pub fn attach(
         ui: &AppWindow,
@@ -493,11 +528,9 @@ impl App {
             crate::demo::seed(&store)?;
         }
         let cache = FileCache::open(data_dir.join("covers"), 96 * 1024 * 1024)?;
-        let book_assets =
-            crate::book_assets::BookAssetStore::open(data_dir.join("images"), 512 * 1024 * 1024)?;
-        book_assets.recover(&store)?;
+        let book_assets = LazyBookAssets::new(data_dir.join("images"), 512 * 1024 * 1024);
         if options.demo {
-            crate::demo::seed_images(&store, &book_assets)?;
+            crate::demo::seed_images(&store, book_assets.get(&store)?)?;
         }
         let session_file = SessionFile::new(&data_dir);
         let mut session = if options.demo {

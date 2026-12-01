@@ -88,6 +88,7 @@ pub(crate) struct Framebuffer {
     y4_metadata_supported: bool,
     /// Outer Some means delivery is uncertain; the inner value preserves errno.
     dithering_delivery_failure: Cell<Option<Option<i32>>>,
+    requested_hardware_inversion: bool,
     night_mode: NightModeState,
 }
 
@@ -176,8 +177,13 @@ impl Framebuffer {
             last_completed_marker: Cell::new(None),
             y4_metadata_supported: hardware_y4_metadata_supported(snapshot),
             dithering_delivery_failure: Cell::new(None),
+            requested_hardware_inversion: enabled,
             night_mode: NightModeState::new(snapshot, enabled),
         })
+    }
+
+    pub(crate) fn matches_hardware_inversion(&self, enabled: bool) -> bool {
+        self.requested_hardware_inversion == enabled
     }
 
     pub(crate) fn apply_night_mode(&mut self, desired: bool) -> std::io::Result<NightModeApplied> {
@@ -459,6 +465,31 @@ impl Framebuffer {
                 }
             }
         }
+    }
+
+    /// Provide direct mutable access to rows `y_range` of an 8bpp framebuffer
+    /// mmap so callers can convert RGB directly into the panel buffer without
+    /// an intermediate scanline copy. Returns `false` for 32bpp framebuffers
+    /// or after a latched delivery failure.
+    pub(crate) fn with_8bpp_rows<F>(&mut self, y_range: Range<usize>, f: F) -> bool
+    where
+        F: FnOnce(&mut [u8], usize),
+    {
+        if self.dithering_delivery_failure.get().is_some() || self.bytes_per_pixel != 1 {
+            return false;
+        }
+        if y_range.start >= y_range.end || y_range.end > self.height as usize {
+            return true;
+        }
+        let rows = y_range.end - y_range.start;
+        let byte_len = rows * self.stride;
+        // SAFETY: `self.map` covers `self.height * self.stride` bytes and
+        // `y_range.end <= self.height`; `&mut self` guarantees exclusive access.
+        let slice = unsafe {
+            std::slice::from_raw_parts_mut(self.map.add(y_range.start * self.stride), byte_len)
+        };
+        f(slice, self.stride);
+        true
     }
 
     /// Fill the entire visible area with a single grayscale value (0x00 = black, 0xff = white).
@@ -1066,6 +1097,7 @@ mod tests {
             last_completed_marker: Cell::new(None),
             y4_metadata_supported: true,
             dithering_delivery_failure: Cell::new(None),
+            requested_hardware_inversion: false,
             night_mode,
         }
     }

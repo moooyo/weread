@@ -597,16 +597,17 @@ impl App {
         if uids.is_empty() {
             return Ok(Vec::new());
         }
+        let book_assets = self.book_assets()?;
         #[cfg(test)]
         if let Some(work) = BULK_IMAGE_TEST_WORK.with(Cell::get) {
-            return self.book_assets.complete_many_with_verification_budget(
+            return book_assets.complete_many_with_verification_budget(
                 &self.store,
                 book,
                 uids,
                 work,
             );
         }
-        self.book_assets.complete_many(&self.store, book, uids)
+        book_assets.complete_many(&self.store, book, uids)
     }
 
     fn verify_download_images(
@@ -614,14 +615,17 @@ impl App {
         book: &str,
         uids: &[&str],
     ) -> Result<crate::book_assets::VerifiedBookImages> {
+        let book_assets = self.book_assets()?;
         #[cfg(test)]
         if let Some(work) = BULK_IMAGE_TEST_WORK.with(Cell::get) {
-            return self
-                .book_assets
-                .verify_complete_book_with_verification_budget(&self.store, book, uids, work);
+            return book_assets.verify_complete_book_with_verification_budget(
+                &self.store,
+                book,
+                uids,
+                work,
+            );
         }
-        self.book_assets
-            .verify_complete_book(&self.store, book, uids)
+        book_assets.verify_complete_book(&self.store, book, uids)
     }
 
     pub(super) fn reconcile_download_chapters(
@@ -834,25 +838,28 @@ impl App {
         let lookup: Vec<_> = keys.iter().filter_map(Option::as_deref).collect();
         let thumbnails = self.cache.get_many(&lookup);
         let mut cache_hits = Vec::with_capacity(page.len());
+        let mut paths = Vec::with_capacity(page.len());
+        for key in &keys {
+            let path = key.as_deref().map_or(Ok(None), |key| match &thumbnails {
+                Ok(paths) => Ok(paths.get(key).cloned()),
+                // A broken index entry or a batch admission failure must
+                // not hide other usable covers on the same shelf.
+                Err(_) => self.cache.get(key),
+            });
+            cache_hits.push(path.as_ref().ok().map(Option::is_some));
+            paths.push(path.ok().flatten());
+        }
+        let path_refs: Vec<Option<&std::path::Path>> =
+            paths.iter().map(|path| path.as_deref()).collect();
+        let covers = slint::Image::load_from_gray8_thumbnails_batch(
+            &path_refs,
+            sleep_screen::COVER_THUMBNAIL_BOUNDS,
+        );
         let rows = page
             .iter()
-            .zip(&keys)
+            .zip(covers)
             .enumerate()
-            .map(|(i, (book, key))| {
-                let path = key.as_deref().map_or(Ok(None), |key| match &thumbnails {
-                    Ok(paths) => Ok(paths.get(key).cloned()),
-                    // A broken index entry or a batch admission failure must
-                    // not hide other usable covers on the same shelf.
-                    Err(_) => self.cache.get(key),
-                });
-                cache_hits.push(path.as_ref().ok().map(Option::is_some));
-                let cover = path.ok().flatten().and_then(|path| {
-                    slint::Image::load_from_gray8_thumbnail(
-                        &path,
-                        sleep_screen::COVER_THUMBNAIL_BOUNDS,
-                    )
-                    .ok()
-                });
+            .map(|(i, (book, cover))| {
                 self.book_tile_with_cover(
                     book.tile_metadata(),
                     i / self.profile.cover_columns(),
@@ -2486,7 +2493,7 @@ impl App {
                         let id = self.detail_id.clone();
                         let book = self.store.book_metadata_by_id(&id)?;
                         if book.as_ref().is_some_and(|b| b.source == "weread") {
-                            self.book_assets.clear_book(&self.store, &id)?;
+                            self.book_assets()?.clear_book(&self.store, &id)?;
                             self.store.clear_book_cache(&id)?;
                         } else {
                             self.show_toast("local_cache_preserved");
@@ -2518,7 +2525,7 @@ impl App {
                         };
                         for book in books {
                             if matches!(book.source.as_str(), "weread" | "article") {
-                                self.book_assets.clear_book(&self.store, &book.id)?;
+                                self.book_assets()?.clear_book(&self.store, &book.id)?;
                                 self.store.clear_book_cache(&book.id)?;
                                 if let Some(id) = book.id.strip_prefix("article:") {
                                     self.store.delete_setting(&format!("article.html:{id}"))?;
@@ -2628,12 +2635,8 @@ impl App {
         self.store = Store::open(self.data_dir.join("library.sqlite"))?;
         crate::demo::seed(&self.store)?;
         self.cache = FileCache::open(self.data_dir.join("covers"), 96 * 1024 * 1024)?;
-        self.book_assets = crate::book_assets::BookAssetStore::open(
-            self.data_dir.join("images"),
-            512 * 1024 * 1024,
-        )?;
-        self.book_assets.recover(&self.store)?;
-        crate::demo::seed_images(&self.store, &self.book_assets)?;
+        self.book_assets = LazyBookAssets::new(self.data_dir.join("images"), 512 * 1024 * 1024);
+        crate::demo::seed_images(&self.store, self.book_assets()?)?;
         self.session_file = SessionFile::new(&self.data_dir);
         self.mp_accounts = self.store.setting("mp.accounts")?.unwrap_or_default();
         self.mp_articles = self.store.setting("mp.articles")?.unwrap_or_default();

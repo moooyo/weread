@@ -53,7 +53,13 @@ impl StartupScreen {
                     None
                 };
                 // The framebuffer owner applies native-polarity compensation.
-                Some(StartupSplash::show(images, viewport, dark_mode, portrait)?)
+                Some(StartupSplash::show(
+                    images,
+                    viewport,
+                    dark_mode,
+                    platform.allows_framebuffer_night_mode(),
+                    portrait,
+                )?)
             } else {
                 None
             };
@@ -80,11 +86,11 @@ impl StartupScreen {
     }
 
     #[cfg(all(feature = "kindle", target_os = "linux"))]
-    pub fn finish(self) -> Result<Option<slint_backend_kindle::StartupPortraitSensor>, PlatformError> {
+    pub fn finish(self) -> Result<slint_backend_kindle::StartupHandoff, PlatformError> {
         if let Some(display) = self.display {
             return Ok(display.finish()?);
         }
-        Ok(None)
+        Ok(slint_backend_kindle::StartupHandoff::default())
     }
 
     #[cfg(not(all(feature = "kindle", target_os = "linux")))]

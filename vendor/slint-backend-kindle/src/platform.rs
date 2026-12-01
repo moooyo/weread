@@ -61,6 +61,7 @@ pub(crate) struct KindlePlatform {
     dithering_identity_supported: bool,
     rotation: Arc<AtomicU32>,
     native_orientation: Arc<Mutex<OrientationRequest>>,
+    startup_framebuffer: Arc<Mutex<Option<Framebuffer>>>,
     startup_portrait_sensor: Arc<Mutex<Option<GyroObserver>>>,
     initialized: Arc<AtomicBool>,
     refresh_pending: Arc<Mutex<PendingRefresh>>,
@@ -94,11 +95,16 @@ impl KindlePlatform {
             dithering_identity_supported,
             rotation,
             native_orientation: Arc::new(Mutex::new(OrientationRequest::default())),
+            startup_framebuffer: Arc::new(Mutex::new(None)),
             startup_portrait_sensor: Arc::new(Mutex::new(None)),
             initialized: Arc::new(AtomicBool::new(false)),
             refresh_pending: Arc::new(Mutex::new(PendingRefresh::default())),
             clipboard: RefCell::new(ClipboardStore::default()),
         })
+    }
+
+    pub(crate) fn startup_framebuffer_slot(&self) -> Arc<Mutex<Option<Framebuffer>>> {
+        self.startup_framebuffer.clone()
     }
 
     pub(crate) fn startup_portrait_sensor_slot(&self) -> Arc<Mutex<Option<GyroObserver>>> {
@@ -286,10 +292,18 @@ impl Platform for KindlePlatform {
         self.initialized.store(true, Ordering::Release);
         crate::startup_timing::mark("backend_event_loop_enter");
         let night_mode_config = self.night_mode.lock_configuration();
-        let mut frame_buffer = Framebuffer::open_with_hardware_inversion(
-            night_mode_config == NightModeConfig::HardwareIfSupported,
-        )
-        .map_err(|e| PlatformError::Other(format!("failed to open /dev/fb0: {e}")))?;
+        let hardware_inversion = night_mode_config == NightModeConfig::HardwareIfSupported;
+        let handed_off_fb = self
+            .startup_framebuffer
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+            .filter(|fb| fb.matches_hardware_inversion(hardware_inversion));
+        let mut frame_buffer = match handed_off_fb {
+            Some(fb) => fb,
+            None => Framebuffer::open_with_hardware_inversion(hardware_inversion)
+                .map_err(|e| PlatformError::Other(format!("failed to open /dev/fb0: {e}")))?,
+        };
         self.night_mode
             .observe_native_baseline(frame_buffer.native_output_inverted());
 
@@ -312,16 +326,11 @@ impl Platform for KindlePlatform {
         self.synchronize_dithering_eligibility(&frame_buffer);
 
         let width = frame_buffer.width as usize;
-        // The retained buffer still needs a defined paper fallback if managed
-        // sleep arrives before Slint has produced its first application frame.
-        let mut rgb_buffer = vec![
-            Rgb8Pixel {
-                r: 255,
-                g: 255,
-                b: 255,
-            };
-            width * frame_buffer.height as usize
-        ];
+        // Allocate zeroed pages lazily so startup avoids a 13.8 MB pre-fill
+        // before Slint's full-frame NewBuffer render overwrites every pixel.
+        // If managed sleep arrives while `initial_scene_pending` is still true,
+        // `prepare_native_display` fills the panel with paper directly.
+        let mut rgb_buffer = vec![Rgb8Pixel::default(); width * frame_buffer.height as usize];
         let mut gray_renderer = GrayRenderer::new(width, initial_mode);
         let mut rendered_image_scene = RenderedImageScene::default();
 
@@ -365,6 +374,7 @@ impl Platform for KindlePlatform {
                         &mut gray_renderer,
                         &rgb_buffer,
                         &rendered_image_scene.regions,
+                        initial_scene_pending,
                     )
                 },
             )? {
@@ -511,6 +521,7 @@ impl Platform for KindlePlatform {
                         &mut gray_renderer,
                         &rgb_buffer,
                         &rendered_image_scene.regions,
+                        initial_scene_pending,
                     )
                 },
             )? {
@@ -627,6 +638,7 @@ impl Platform for KindlePlatform {
                         &mut gray_renderer,
                         &rgb_buffer,
                         &rendered_image_scene.regions,
+                        initial_scene_pending,
                     )
                 },
             )? {
@@ -778,14 +790,13 @@ impl Platform for KindlePlatform {
             } else {
                 &[]
             };
-            let written = gray_renderer.write_frame_with_image_regions(
+            let written = gray_renderer.write_frame_to_framebuffer(
+                &mut frame_buffer,
                 &rgb_buffer,
-                (panel_width, panel_height),
                 dirty_region,
                 output_mode,
                 force_full || mode_changed || observed_frame.is_some(),
                 software_regions,
-                |row, columns, pixels| frame_buffer.write_line(row, columns, pixels),
             );
             if force_full || observed_frame.is_some() {
                 if has_raw_images {
@@ -1407,6 +1418,7 @@ fn prepare_native_display(
     renderer: &mut GrayRenderer,
     rgb: &[Rgb8Pixel],
     raw_image_regions: &[PhysicalImageRegion],
+    initial_scene_pending: bool,
 ) -> Result<(), PlatformError> {
     framebuffer
         .require_known_dithering_delivery()
@@ -1427,15 +1439,19 @@ fn prepare_native_display(
         dark_mode: software_inverse,
         ..renderer.mode()
     };
-    renderer.write_frame_with_image_regions(
-        rgb,
-        (framebuffer.width, framebuffer.height),
-        None,
-        mode,
-        true,
-        raw_image_regions,
-        |row, columns, pixels| framebuffer.write_line(row, columns, pixels),
-    );
+    if initial_scene_pending {
+        framebuffer.fill(mode.paper());
+        renderer.set_applied_mode(mode);
+    } else {
+        renderer.write_frame_to_framebuffer(
+            framebuffer,
+            rgb,
+            None,
+            mode,
+            true,
+            raw_image_regions,
+        );
+    }
     framebuffer.yield_native_display();
     // Baseline metadata and raw pixels now describe the same physical frame.
     // The guard captures after Suspended; no extra panel refresh is necessary.

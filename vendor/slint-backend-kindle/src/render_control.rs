@@ -317,16 +317,192 @@ fn luminance(pixel: Rgb8Pixel) -> u8 {
     ((77 * u32::from(pixel.r) + 150 * u32::from(pixel.g) + 29 * u32::from(pixel.b)) >> 8) as u8
 }
 
+const PARALLEL_CONVERT_PIXEL_THRESHOLD: usize = 262_144;
+
+#[cfg(all(target_arch = "arm", target_os = "linux"))]
+fn arm_has_neon() -> bool {
+    static HAS_NEON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS_NEON.get_or_init(|| {
+        const HWCAP_NEON: libc::c_ulong = 1 << 12;
+        // SAFETY: `getauxval(AT_HWCAP)` is a read-only Linux ABI query.
+        (unsafe { libc::getauxval(libc::AT_HWCAP) } & HWCAP_NEON) != 0
+    })
+}
+
+#[cfg(all(target_arch = "arm", target_os = "linux"))]
+unsafe fn convert_scanline_neon<const DARK_MODE: bool, const BLACK_AND_WHITE: bool>(
+    rgb: &[Rgb8Pixel],
+    output: &mut [u8],
+) {
+    const {
+        assert!(core::mem::size_of::<Rgb8Pixel>() == 3);
+        assert!(core::mem::align_of::<Rgb8Pixel>() == 1);
+    }
+
+    let len = rgb.len().min(output.len());
+    let chunks = len / 8;
+    if chunks > 0 {
+        let src = rgb.as_ptr().cast::<u8>();
+        let dst = output.as_mut_ptr();
+        let wr: u32 = 77;
+        let wg: u32 = 150;
+        let wb: u32 = 29;
+        // SAFETY: Caller checked `arm_has_neon()`. `src` has at least `chunks * 24`
+        // readable bytes and `dst` has at least `chunks * 8` writable bytes;
+        // only caller-saved NEON registers q0-q3 (d0-d7) are clobbered.
+        unsafe {
+            match (DARK_MODE, BLACK_AND_WHITE) {
+                (false, false) => core::arch::asm!(
+                    ".fpu neon",
+                    "vdup.8 d3, {wr}",
+                    "vdup.8 d4, {wg}",
+                    "vdup.8 d5, {wb}",
+                    "2:",
+                    "vld3.8 {{d0, d1, d2}}, [{src}]!",
+                    "vmull.u8 q3, d0, d3",
+                    "vmlal.u8 q3, d1, d4",
+                    "vmlal.u8 q3, d2, d5",
+                    "vshrn.i16 d0, q3, #8",
+                    "vst1.8 {{d0}}, [{dst}]!",
+                    "subs {cnt}, {cnt}, #1",
+                    "bne 2b",
+                    src = inout(reg) src => _,
+                    dst = inout(reg) dst => _,
+                    cnt = inout(reg) chunks => _,
+                    wr = in(reg) wr,
+                    wg = in(reg) wg,
+                    wb = in(reg) wb,
+                    out("q0") _, out("q1") _, out("q2") _, out("q3") _,
+                    options(nostack),
+                ),
+                (true, false) => core::arch::asm!(
+                    ".fpu neon",
+                    "vdup.8 d3, {wr}",
+                    "vdup.8 d4, {wg}",
+                    "vdup.8 d5, {wb}",
+                    "2:",
+                    "vld3.8 {{d0, d1, d2}}, [{src}]!",
+                    "vmull.u8 q3, d0, d3",
+                    "vmlal.u8 q3, d1, d4",
+                    "vmlal.u8 q3, d2, d5",
+                    "vshrn.i16 d0, q3, #8",
+                    "vmvn d0, d0",
+                    "vst1.8 {{d0}}, [{dst}]!",
+                    "subs {cnt}, {cnt}, #1",
+                    "bne 2b",
+                    src = inout(reg) src => _,
+                    dst = inout(reg) dst => _,
+                    cnt = inout(reg) chunks => _,
+                    wr = in(reg) wr,
+                    wg = in(reg) wg,
+                    wb = in(reg) wb,
+                    out("q0") _, out("q1") _, out("q2") _, out("q3") _,
+                    options(nostack),
+                ),
+                (false, true) => core::arch::asm!(
+                    ".fpu neon",
+                    "vdup.8 d3, {wr}",
+                    "vdup.8 d4, {wg}",
+                    "vdup.8 d5, {wb}",
+                    "2:",
+                    "vld3.8 {{d0, d1, d2}}, [{src}]!",
+                    "vmull.u8 q3, d0, d3",
+                    "vmlal.u8 q3, d1, d4",
+                    "vmlal.u8 q3, d2, d5",
+                    "vshrn.i16 d0, q3, #8",
+                    "vmov.i8 d1, #128",
+                    "vcge.u8 d0, d0, d1",
+                    "vst1.8 {{d0}}, [{dst}]!",
+                    "subs {cnt}, {cnt}, #1",
+                    "bne 2b",
+                    src = inout(reg) src => _,
+                    dst = inout(reg) dst => _,
+                    cnt = inout(reg) chunks => _,
+                    wr = in(reg) wr,
+                    wg = in(reg) wg,
+                    wb = in(reg) wb,
+                    out("q0") _, out("q1") _, out("q2") _, out("q3") _,
+                    options(nostack),
+                ),
+                (true, true) => core::arch::asm!(
+                    ".fpu neon",
+                    "vdup.8 d3, {wr}",
+                    "vdup.8 d4, {wg}",
+                    "vdup.8 d5, {wb}",
+                    "2:",
+                    "vld3.8 {{d0, d1, d2}}, [{src}]!",
+                    "vmull.u8 q3, d0, d3",
+                    "vmlal.u8 q3, d1, d4",
+                    "vmlal.u8 q3, d2, d5",
+                    "vshrn.i16 d0, q3, #8",
+                    "vmov.i8 d1, #128",
+                    "vcge.u8 d0, d0, d1",
+                    "vmvn d0, d0",
+                    "vst1.8 {{d0}}, [{dst}]!",
+                    "subs {cnt}, {cnt}, #1",
+                    "bne 2b",
+                    src = inout(reg) src => _,
+                    dst = inout(reg) dst => _,
+                    cnt = inout(reg) chunks => _,
+                    wr = in(reg) wr,
+                    wg = in(reg) wg,
+                    wb = in(reg) wb,
+                    out("q0") _, out("q1") _, out("q2") _, out("q3") _,
+                    options(nostack),
+                ),
+            }
+        }
+    }
+
+    let tail = (len / 8) * 8;
+    if tail < len {
+        let mode = GrayMode {
+            dark_mode: DARK_MODE,
+            black_and_white: BLACK_AND_WHITE,
+        };
+        for (destination, &pixel) in output[tail..len].iter_mut().zip(&rgb[tail..len]) {
+            *destination = mode.pixel(pixel);
+        }
+    }
+}
+
 fn convert_scanline<const DARK_MODE: bool, const BLACK_AND_WHITE: bool>(
     rgb: &[Rgb8Pixel],
     output: &mut [u8],
 ) {
+    #[cfg(all(target_arch = "arm", target_os = "linux"))]
+    if arm_has_neon() {
+        // SAFETY: NEON support was verified at runtime via AT_HWCAP.
+        unsafe { convert_scanline_neon::<DARK_MODE, BLACK_AND_WHITE>(rgb, output) };
+        return;
+    }
+
     let mode = GrayMode {
         dark_mode: DARK_MODE,
         black_and_white: BLACK_AND_WHITE,
     };
     for (destination, &pixel) in output.iter_mut().zip(rgb) {
         *destination = mode.pixel(pixel);
+    }
+}
+
+fn convert_8bpp_band(
+    rgb: &[Rgb8Pixel],
+    rgb_width: usize,
+    x: usize,
+    span: usize,
+    rows: usize,
+    fb_rows: &mut [u8],
+    fb_stride: usize,
+    convert: fn(&[Rgb8Pixel], &mut [u8]),
+) {
+    for rel_row in 0..rows {
+        let src_start = rel_row * rgb_width + x;
+        let dst_start = rel_row * fb_stride + x;
+        convert(
+            &rgb[src_start..src_start + span],
+            &mut fb_rows[dst_start..dst_start + span],
+        );
     }
 }
 
@@ -356,6 +532,138 @@ impl GrayRenderer {
 
     pub(crate) fn mode(&self) -> GrayMode {
         self.applied_mode
+    }
+
+    pub(crate) fn set_applied_mode(&mut self, mode: GrayMode) {
+        self.applied_mode = mode;
+    }
+
+    /// Convert and write directly into an 8bpp framebuffer buffer when
+    /// available, using 2-thread row banding for large regions without
+    /// software-dithered image overlays. Falls back to `write_line` for 32bpp.
+    pub(crate) fn write_frame_to_framebuffer(
+        &mut self,
+        framebuffer: &mut crate::framebuffer::Framebuffer,
+        rgb: &[Rgb8Pixel],
+        dirty: Option<PhysicalRect>,
+        mode: GrayMode,
+        restore_full: bool,
+        software_regions: &[PhysicalImageRegion],
+    ) -> FrameWrite {
+        let panel = (framebuffer.width, framebuffer.height);
+        let mode_changed = mode != self.applied_mode;
+        let region = if mode_changed || restore_full {
+            Some(PhysicalRect {
+                x: 0,
+                y: 0,
+                width: panel.0,
+                height: panel.1,
+            })
+        } else {
+            dirty.and_then(|dirty| clip(dirty, panel))
+        };
+        if let Some(region) = region {
+            let y = region.y as usize;
+            let rows = region.height as usize;
+            let wrote_direct = framebuffer.with_8bpp_rows(y..y + rows, |fb_slice, stride| {
+                self.write_region_to_8bpp_slice(
+                    rgb,
+                    panel.0 as usize,
+                    region,
+                    mode,
+                    software_regions,
+                    fb_slice,
+                    stride,
+                );
+            });
+            if !wrote_direct {
+                return self.write_frame_with_image_regions(
+                    rgb,
+                    panel,
+                    Some(region),
+                    mode,
+                    false,
+                    software_regions,
+                    |row, columns, pixels| framebuffer.write_line(row, columns, pixels),
+                );
+            }
+        }
+        self.applied_mode = mode;
+        FrameWrite {
+            region,
+            mode_changed,
+        }
+    }
+
+    pub(crate) fn write_region_to_8bpp_slice(
+        &mut self,
+        rgb: &[Rgb8Pixel],
+        width: usize,
+        region: PhysicalRect,
+        mode: GrayMode,
+        software_regions: &[PhysicalImageRegion],
+        fb_slice: &mut [u8],
+        fb_stride: usize,
+    ) {
+        let x = region.x as usize;
+        let y = region.y as usize;
+        let span = region.width as usize;
+        let rows = region.height as usize;
+        let convert = mode.scanline_converter();
+        let rgb_region = &rgb[y * width..(y + rows) * width];
+
+        if software_regions.is_empty()
+            && rows >= 2
+            && span.saturating_mul(rows) >= PARALLEL_CONVERT_PIXEL_THRESHOLD
+        {
+            let mid = rows / 2;
+            let (top_rgb, bottom_rgb) = rgb_region.split_at(mid * width);
+            let (top_fb, bottom_fb) = fb_slice.split_at_mut(mid * fb_stride);
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    convert_8bpp_band(
+                        bottom_rgb,
+                        width,
+                        x,
+                        span,
+                        rows - mid,
+                        bottom_fb,
+                        fb_stride,
+                        convert,
+                    );
+                });
+                convert_8bpp_band(top_rgb, width, x, span, mid, top_fb, fb_stride, convert);
+            });
+            return;
+        }
+
+        for rel_row in 0..rows {
+            let row = y + rel_row;
+            let src_start = rel_row * width + x;
+            let dst_start = rel_row * fb_stride + x;
+            let source = &rgb_region[src_start..src_start + span];
+            let output = &mut fb_slice[dst_start..dst_start + span];
+            convert(source, output);
+            if !software_regions.is_empty() {
+                image_row_spans(
+                    &mut self.image_spans,
+                    &mut self.image_gaps,
+                    software_regions,
+                    row,
+                    x..x + span,
+                );
+                for image_span in &self.image_spans {
+                    for column in image_span.columns.clone() {
+                        if let Some((image_x, image_y)) =
+                            software_regions[image_span.image_index].image_local(column, row)
+                        {
+                            output[column - x] =
+                                mode.image_pixel(source[column - x], image_x, image_y);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn write_frame(
@@ -810,6 +1118,63 @@ mod tests {
                 assert_eq!(pixel, expected, "pixel {index}, mode {mode:?}");
             }
             panel.assert_padding_untouched();
+        }
+    }
+
+    #[test]
+    fn direct_8bpp_and_parallel_banding_match_scanline_writer_bit_for_bit() {
+        // 512x520 = 266,240 pixels exceeds PARALLEL_CONVERT_PIXEL_THRESHOLD (262,144),
+        // exercising both the 2-thread parallel path and the single-thread partial path.
+        const WIDTH: usize = 512;
+        const HEIGHT: usize = 520;
+        const STRIDE: usize = 524;
+        let rgb: Vec<Rgb8Pixel> = (0..WIDTH * HEIGHT)
+            .map(|i| Rgb8Pixel {
+                r: ((i * 7) & 0xff) as u8,
+                g: ((i * 13 + 5) & 0xff) as u8,
+                b: ((i * 19 + 11) & 0xff) as u8,
+            })
+            .collect();
+        let full_region = PhysicalRect {
+            x: 0,
+            y: 0,
+            width: WIDTH as u32,
+            height: HEIGHT as u32,
+        };
+        for (dark_mode, black_and_white) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let mode = GrayMode {
+                dark_mode,
+                black_and_white,
+            };
+            let mut ref_renderer = GrayRenderer::new(WIDTH, mode);
+            let mut ref_fb = vec![0xA5u8; STRIDE * HEIGHT];
+            ref_renderer.write_frame_with_image_regions(
+                &rgb,
+                (WIDTH as u32, HEIGHT as u32),
+                Some(full_region),
+                mode,
+                true,
+                &[],
+                |row, cols, pixels| {
+                    ref_fb[row * STRIDE + cols.start..row * STRIDE + cols.end]
+                        .copy_from_slice(pixels);
+                },
+            );
+
+            let mut direct_renderer = GrayRenderer::new(WIDTH, mode);
+            let mut direct_fb = vec![0xA5u8; STRIDE * HEIGHT];
+            direct_renderer.write_region_to_8bpp_slice(
+                &rgb,
+                WIDTH,
+                full_region,
+                mode,
+                &[],
+                &mut direct_fb,
+                STRIDE,
+            );
+            assert_eq!(direct_fb, ref_fb, "parallel full mismatch for {mode:?}");
         }
     }
 

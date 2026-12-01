@@ -399,7 +399,7 @@ fn run_reader_image_complement(
     seed(&mut state, 1)?;
     let text = "Before the fixture image.\nAfter the fixture image.";
     let html = "<p>Before the fixture image.</p><img src=\"images/fixture.png\"><p>After the fixture image.</p>";
-    state.book_assets.commit_chapter(
+    state.book_assets()?.commit_chapter(
         &state.store,
         "fixture-book",
         "fixture-chapter-0",
@@ -460,7 +460,7 @@ fn run_reader_image_complement(
     assert!(image.loaded || image.preparing);
     assert!(
         state
-            .book_assets
+            .book_assets()?
             .complete(&state.store, "fixture-book", "fixture-chapter-0")?
     );
     assert_eq!(
@@ -507,7 +507,7 @@ fn run_incomplete_images_keep_text(
     assert_eq!(state.store.task(&task.id)?.unwrap().completed_count, 0);
     assert!(
         !state
-            .book_assets
+            .book_assets()?
             .chapter(&state.store, "fixture-book", &body.id)?
             .unwrap()
             .complete
@@ -709,7 +709,7 @@ fn run_old_account_checkpoint(
     );
     assert!(
         state
-            .book_assets
+            .book_assets()?
             .chapter(&state.store, "fixture-book", "fixture-chapter-0")?
             .is_none()
     );
@@ -1138,7 +1138,7 @@ fn run_unlocked_prefix_upgrade(
     );
     assert_eq!(state.store.task(&task.id)?.unwrap().next_index, 1);
     let manifest = state
-        .book_assets
+        .book_assets()?
         .chapter(&state.store, "fixture-book", "fixture-chapter-0")?
         .unwrap();
     assert_eq!(manifest.html, full_html);
@@ -1184,7 +1184,7 @@ fn run_changed_content_preservation(
     assert!(matches!(reply.try_recv(), Ok(Ok(()))));
     let (note, bookmark, position) = fixture_personal_records(&state)?;
     let original = state
-        .book_assets
+        .book_assets()?
         .chapter(&state.store, "fixture-book", "fixture-chapter-0")?
         .unwrap();
     let task = state.current_download.as_ref().unwrap().clone();
@@ -1210,7 +1210,7 @@ fn run_changed_content_preservation(
     );
     assert_eq!(
         state
-            .book_assets
+            .book_assets()?
             .chapter(&state.store, "fixture-book", "fixture-chapter-0")?,
         Some(original)
     );

@@ -108,7 +108,7 @@ fn html_manifest_reader() -> Result<()> {
     {
         let mut state = fixture.app();
         let prepared = crate::book_assets::prepare_chapter_metadata(&html, &body)?;
-        let manifest = state.book_assets.commit_prepared_chapter_metadata(
+        let manifest = state.book_assets()?.commit_prepared_chapter_metadata(
             &state.store,
             BOOK,
             CHAPTER,

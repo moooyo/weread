@@ -549,7 +549,7 @@ fn actual_reader_reuses_pixels_and_rejects_a_changed_current_source() -> Result<
             }],
             source_to_asset: BTreeMap::from([("picture.png".into(), id)]),
         };
-        let manifest = app.book_assets.commit_chapter(
+        let manifest = app.book_assets()?.commit_chapter(
             &app.store,
             BOOK,
             CHAPTER,
@@ -559,7 +559,7 @@ fn actual_reader_reuses_pixels_and_rejects_a_changed_current_source() -> Result<
         )?;
         assert_eq!(manifest.images.len(), 1);
         assert!(manifest.images[0].anchor.is_some());
-        let path = app.book_assets.image_path(&manifest.images[0])?.unwrap();
+        let path = app.book_assets()?.image_path(&manifest.images[0])?.unwrap();
         app.prefs.image_dithering = ImageDithering::Software;
         app.reflow_reader()?;
         app.render_reader()?;

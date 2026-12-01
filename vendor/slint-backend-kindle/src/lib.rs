@@ -41,7 +41,10 @@ pub use refresh::{
     PhysicalRect, RefreshArea, RefreshError, RefreshHandle, RefreshRequest, RefreshWaveform,
 };
 pub use render_control::{NightModeConfig, RenderError, RenderHandle};
-pub use splash::{StartupImage, StartupImages, StartupPortraitSensor, StartupSplash};
+pub use splash::{
+    StartupFramebuffer, StartupHandoff, StartupImage, StartupImages, StartupPortraitSensor,
+    StartupSplash,
+};
 pub use startup_timing::{STARTUP_DRAW_TRACE_POLICY, mark as record_startup_stage};
 
 use platform::KindlePlatform;
@@ -108,6 +111,7 @@ pub struct KindleBackend<State = NoSchedule> {
     refresh_handle: RefreshHandle,
     render_handle: RenderHandle,
     native_orientation_handle: NativeOrientationHandle,
+    startup_framebuffer: Arc<Mutex<Option<framebuffer::Framebuffer>>>,
     startup_portrait_sensor: Arc<Mutex<Option<gyro::GyroObserver>>>,
     _state: PhantomData<State>,
 }
@@ -117,10 +121,17 @@ impl<State> KindleBackend<State> {
         self.callbacks.borrow_mut().startup_frame = Some(Box::new(observer));
     }
 
-    /// Hand off a verified portrait sensor descriptor from the startup splash
-    /// for one-shot reuse when the event loop starts.
-    pub fn attach_startup_portrait_sensor(&self, sensor: StartupPortraitSensor) {
-        if let Ok(mut slot) = self.startup_portrait_sensor.lock() {
+    /// Hand off startup resources (opened framebuffer and verified portrait
+    /// sensor descriptor) for one-shot reuse when the event loop starts.
+    pub fn attach_startup_handoff(&self, handoff: StartupHandoff) {
+        if let Some(framebuffer) = handoff.framebuffer
+            && let Ok(mut slot) = self.startup_framebuffer.lock()
+        {
+            *slot = Some(framebuffer.0);
+        }
+        if let Some(sensor) = handoff.portrait_sensor
+            && let Ok(mut slot) = self.startup_portrait_sensor.lock()
+        {
             *slot = Some(sensor.0);
         }
     }
@@ -186,6 +197,7 @@ impl<State> KindleBackend<State> {
             refresh_handle: self.refresh_handle,
             render_handle: self.render_handle,
             native_orientation_handle: self.native_orientation_handle,
+            startup_framebuffer: self.startup_framebuffer,
             startup_portrait_sensor: self.startup_portrait_sensor,
             _state: PhantomData,
         }
@@ -269,6 +281,7 @@ pub fn install(font_data: &'static [u8]) -> Result<KindleBackend, slint::Platfor
     let refresh_handle = platform.refresh_handle();
     let render_handle = platform.render_handle();
     let native_orientation_handle = platform.native_orientation_handle();
+    let startup_framebuffer = platform.startup_framebuffer_slot();
     let startup_portrait_sensor = platform.startup_portrait_sensor_slot();
     slint::platform::set_platform(Box::new(platform))
         .map_err(|e| slint::PlatformError::Other(format!("{e}")))?;
@@ -281,6 +294,7 @@ pub fn install(font_data: &'static [u8]) -> Result<KindleBackend, slint::Platfor
         refresh_handle,
         render_handle,
         native_orientation_handle,
+        startup_framebuffer,
         startup_portrait_sensor,
         _state: PhantomData,
     })

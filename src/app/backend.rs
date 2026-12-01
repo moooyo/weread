@@ -634,7 +634,7 @@ impl App {
                             let text = chapter.body.as_deref().ok_or_else(|| {
                                 anyhow::anyhow!("A completed chapter packet has no body")
                             })?;
-                            self.book_assets.commit_prepared_download_chapter_metadata(
+                            self.book_assets()?.commit_prepared_download_chapter_metadata(
                                 &self.store,
                                 &chapter.book_id,
                                 &chapter.id,
@@ -2084,7 +2084,7 @@ impl App {
         let task = self.current_download.as_ref().unwrap();
         let progress = if task.include_images {
             let proof = self
-                .book_assets
+                .book_assets()?
                 .verify_complete_checkpoint(&self.store, &task.book_id, chapter_id)?
                 .ok_or(source::SourceError::ContentChanged)?;
             self.store.commit_verified_cached_image_download_chapter(

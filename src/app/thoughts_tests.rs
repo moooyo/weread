@@ -368,7 +368,7 @@ fn aligned_reader_images() -> Result<()> {
             }],
             source_to_asset: BTreeMap::from([("shared.png".into(), id)]),
         };
-        let manifest = state.book_assets.commit_chapter(
+        let manifest = state.book_assets()?.commit_chapter(
             &state.store,
             BOOK,
             CHAPTER,

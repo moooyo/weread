@@ -101,19 +101,8 @@ impl ImageCache {
                 )));
             }
 
-            image::open(std::path::Path::new(&path.as_str())).map_or_else(
-                |decode_err| {
-                    crate::debug_log!("Error loading image from {}: {}", &path, decode_err);
-                    None
-                },
-                |image| {
-                    let buffer = _gray8_bounds
-                        .and_then(|bounds| super::gray8_thumbnail_rgb(&image, bounds))
-                        .map(SharedImageBuffer::RGB8)
-                        .unwrap_or_else(|| super::dynamic_image_to_shared_image_buffer(image));
-                    Some(ImageInner::EmbeddedImage { cache_key, buffer })
-                },
-            )
+            decode_raster_path(path.as_str(), _gray8_bounds)
+                .map(|buffer| ImageInner::EmbeddedImage { cache_key, buffer })
         });
     }
 
@@ -129,6 +118,147 @@ impl ImageCache {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_raster_path(path: &str, gray8_bounds: Option<(u32, u32)>) -> Option<SharedImageBuffer> {
+    let decoded = if gray8_bounds.is_some() {
+        // Read verified bounded cover thumbnails in a single pass to minimize
+        // FUSE read round-trips on Kindle user storage before decoding.
+        std::fs::read(path)
+            .map_err(image::ImageError::IoError)
+            .and_then(|bytes| image::load_from_memory(&bytes))
+    } else {
+        image::open(std::path::Path::new(path))
+    };
+    decoded.map_or_else(
+        |decode_err| {
+            crate::debug_log!("Error loading image from {}: {}", path, decode_err);
+            None
+        },
+        |image| {
+            let buffer = gray8_bounds
+                .and_then(|bounds| super::gray8_thumbnail_rgb(&image, bounds))
+                .map(SharedImageBuffer::RGB8)
+                .unwrap_or_else(|| super::dynamic_image_to_shared_image_buffer(image));
+            Some(buffer)
+        },
+    )
+}
+
+#[cfg(feature = "image-decoders")]
+pub(crate) fn load_images_from_paths_batch(
+    paths: &[Option<&std::path::Path>],
+    bounds: (u32, u32),
+) -> alloc::vec::Vec<Option<Image>> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        return paths
+            .iter()
+            .map(|path| path.and_then(|p| Image::load_from_gray8_thumbnail(p, bounds).ok()))
+            .collect();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut results: alloc::vec::Vec<Option<Image>> = alloc::vec![None; paths.len()];
+        let mut misses: alloc::vec::Vec<(alloc::vec::Vec<usize>, SharedString, Option<(u32, u32)>)> =
+            alloc::vec::Vec::new();
+        let mut miss_index_by_path: std::collections::HashMap<SharedString, usize> =
+            std::collections::HashMap::new();
+        let mut fallback_indices: alloc::vec::Vec<(usize, &std::path::Path)> = alloc::vec::Vec::new();
+
+        IMAGE_CACHE.with(|global_cache| {
+            let mut cache = global_cache.borrow_mut();
+            for (index, maybe_path) in paths.iter().enumerate() {
+                let Some(path) = maybe_path else {
+                    continue;
+                };
+                let Some(path_str) = path.to_str() else {
+                    continue;
+                };
+                if path_str.is_empty() {
+                    continue;
+                }
+                if cfg!(feature = "svg")
+                    && (path_str.ends_with(".svg") || path_str.ends_with(".svgz"))
+                {
+                    fallback_indices.push((index, path));
+                    continue;
+                }
+                let shared: SharedString = path_str.into();
+                let cache_key = ImageCacheKey::Path(CachedPath::new(shared.as_str()));
+                if let Some(entry) = cache.0.get(&cache_key) {
+                    results[index] = Some(Image(entry.clone()));
+                } else if let Some(&miss_slot) = miss_index_by_path.get(&shared) {
+                    misses[miss_slot].0.push(index);
+                } else {
+                    let gray8_bounds =
+                        (path.extension().is_some_and(|ext| ext == "png")).then_some(bounds);
+                    let slot = misses.len();
+                    miss_index_by_path.insert(shared.clone(), slot);
+                    misses.push((alloc::vec![index], shared, gray8_bounds));
+                }
+            }
+        });
+
+        for (index, path) in fallback_indices {
+            results[index] = Image::load_from_gray8_thumbnail(path, bounds).ok();
+        }
+
+        if misses.is_empty() {
+            return results;
+        }
+
+        let decoded: alloc::vec::Vec<Option<SharedImageBuffer>> = if misses.len() >= 2 {
+            let mid = misses.len() / 2;
+            let (left, right) = misses.split_at(mid);
+            std::thread::scope(|scope| {
+                let right_handle = scope.spawn(move || {
+                    right
+                        .iter()
+                        .map(|(_, path, gbounds)| decode_raster_path(path.as_str(), *gbounds))
+                        .collect::<alloc::vec::Vec<_>>()
+                });
+                let mut left_decoded = left
+                    .iter()
+                    .map(|(_, path, gbounds)| decode_raster_path(path.as_str(), *gbounds))
+                    .collect::<alloc::vec::Vec<_>>();
+                let right_decoded = right_handle.join().unwrap_or_else(|_| {
+                    right
+                        .iter()
+                        .map(|(_, path, gbounds)| decode_raster_path(path.as_str(), *gbounds))
+                        .collect()
+                });
+                left_decoded.extend(right_decoded);
+                left_decoded
+            })
+        } else {
+            misses
+                .iter()
+                .map(|(_, path, gbounds)| decode_raster_path(path.as_str(), *gbounds))
+                .collect()
+        };
+
+        IMAGE_CACHE.with(|global_cache| {
+            let mut cache = global_cache.borrow_mut();
+            for ((indices, path, _), buffer) in misses.into_iter().zip(decoded) {
+                let Some(buffer) = buffer else {
+                    continue;
+                };
+                let cache_key = ImageCacheKey::Path(CachedPath::new(path.as_str()));
+                let inner = ImageInner::EmbeddedImage {
+                    cache_key: cache_key.clone(),
+                    buffer,
+                };
+                let _ = cache.0.put_with_weight(cache_key, inner.clone());
+                for index in indices {
+                    results[index] = Some(Image(inner.clone()));
+                }
+            }
+        });
+
+        results
+    }
+}
+
 /// Replace the cached image key with the given value
 pub fn replace_cached_image(key: ImageCacheKey, value: ImageInner) {
     if key == ImageCacheKey::Invalid {
@@ -140,6 +270,7 @@ pub fn replace_cached_image(key: ImageCacheKey, value: ImageInner) {
 
 #[cfg(all(test, feature = "std"))]
 mod tests {
+    use super::Image;
     use crate::graphics::Rgba8Pixel;
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -168,6 +299,45 @@ mod tests {
             for (value, pixel) in (0..=255u8).zip(rgb.as_bytes().chunks_exact(3)) {
                 assert_eq!(pixel, [value; 3]);
             }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn batch_thumbnail_loader_decodes_in_parallel_and_populates_cache() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut paths = alloc::vec::Vec::new();
+        for i in 0..6u8 {
+            let path = directory.path().join(alloc::format!("batch-{i}.png"));
+            let gray = image::GrayImage::from_fn(32, 48, |x, y| {
+                image::Luma([((x + y) as u8).wrapping_add(i * 19)])
+            });
+            gray.save(&path).unwrap();
+            paths.push(path);
+        }
+        let missing = directory.path().join("missing.png");
+        let query: alloc::vec::Vec<Option<&std::path::Path>> = alloc::vec![
+            Some(paths[0].as_path()),
+            None,
+            Some(paths[1].as_path()),
+            Some(paths[0].as_path()), // duplicate path in same batch
+            Some(missing.as_path()),
+            Some(paths[2].as_path()),
+            Some(paths[3].as_path()),
+            Some(paths[4].as_path()),
+            Some(paths[5].as_path()),
+        ];
+        let loaded = Image::load_from_gray8_thumbnails_batch(&query, (400, 560));
+        assert_eq!(loaded.len(), query.len());
+        assert!(loaded[1].is_none());
+        assert!(loaded[4].is_none());
+        assert_eq!(loaded[0], loaded[3]);
+        // Subsequent single-image lookup hits the same cached entry.
+        for (idx, path) in [(0, &paths[0]), (2, &paths[1]), (5, &paths[2]), (8, &paths[5])] {
+            let image = loaded[idx].as_ref().unwrap();
+            assert_eq!(image, &Image::load_from_gray8_thumbnail(path, (400, 560)).unwrap());
+            let rgb = image.to_rgb8().unwrap();
+            assert_eq!((rgb.width(), rgb.height()), (32, 48));
         }
     }
 

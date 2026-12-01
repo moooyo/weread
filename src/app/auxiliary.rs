@@ -1819,7 +1819,7 @@ impl App {
         Ok(storage
             .body_bytes
             .saturating_add(self.cache.usage()?)
-            .saturating_add(self.book_assets.usage()?))
+            .saturating_add(self.book_assets()?.usage()?))
     }
 
     /// Rows for one Settings tab, or the four tabs themselves for `""`.
