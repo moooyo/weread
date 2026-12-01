@@ -1769,25 +1769,36 @@ class LauncherLifecycleTests(unittest.TestCase):
 
     def native_portrait_helper_fixture(self, status=0, payload="D:1\n"):
         awesome = self.native_portrait_fixture()
-        self.script(self.home / "app" / "weread-native-query", "exit 0")
         result = self.root / "native-query-result.json"
         result.write_text(json.dumps({"status": status, "payload": payload}))
         self.env["TEST_NATIVE_QUERY_RESULT"] = str(result)
-        app = self.home / "app" / "weread"
-        source = app.read_text()
-        anchor = "probe_arguments = ["
-        self.assertEqual(source.count(anchor), 1)
-        prefix = textwrap.dedent(r'''
-            if "--probe-native-portrait-calibration" in sys.argv[1:]:
-                expected = ["--kindle", "--probe-native-portrait-calibration", "--device", "scribe"]
-                if sys.argv[1:] != expected:
-                    raise SystemExit(74)
-                result = json.loads(Path(os.environ["TEST_NATIVE_QUERY_RESULT"]).read_text())
-                portrait_command("helper", result["payload"])
-                sys.stdout.write(result["payload"])
-                raise SystemExit(result["status"])
-        ''').lstrip()
-        app.write_text(source.replace(anchor, prefix + anchor, 1))
+        helper = self.home / "app" / "weread-native-query"
+        helper.write_text(textwrap.dedent(r'''
+            #!/usr/bin/env python3
+            import json
+            import os
+            from pathlib import Path
+            import sys
+
+            expected = ["--calibrate-portrait", "--device", os.environ["TEST_NATIVE_PORTRAIT_PROFILE"]]
+            if sys.argv[1:] != expected:
+                raise SystemExit(74)
+            result = json.loads(Path(os.environ["TEST_NATIVE_QUERY_RESULT"]).read_text())
+            group = os.getpgrp()
+            group_fields = Path("/proc/" + str(group) + "/stat").read_text().rsplit(")", 1)[1].split()
+            wm_fields = Path("/proc/" + os.environ["TEST_AWESOME_PID"] + "/stat").read_text().rsplit(")", 1)[1].split()
+            context = Path(os.environ["WEREAD_HOME"]).parent / "lock"
+            event = {
+                "kind": "helper", "value": result["payload"], "arguments": sys.argv[1:],
+                "group": group, "group_birth": group_fields[19],
+                "wm_state": wm_fields[0], "master": int((context / "pid").read_text()),
+            }
+            with Path(os.environ["TEST_NATIVE_PORTRAIT_TRACE"]).open("a") as output:
+                output.write(json.dumps(event) + "\n")
+            sys.stdout.write(result["payload"])
+            raise SystemExit(result["status"])
+        ''').lstrip())
+        helper.chmod(0o755)
         return awesome
 
     def test_native_portrait_helper_publishes_only_the_completed_owned_pair(self):

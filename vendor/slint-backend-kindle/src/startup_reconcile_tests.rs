@@ -149,3 +149,47 @@ fn a_failed_witness_discards_its_observer_and_runs_the_legacy_query_once() {
         );
     }
 }
+
+#[test]
+fn handed_off_startup_sensor_is_reused_when_still_valid_and_dropped_before_reopen_on_drift() {
+    let valid_token = Rc::new(1u8);
+    let reopened = Cell::new(false);
+    let selected = acquire_launch_observer(
+        Some(valid_token.clone()),
+        |observer| Rc::ptr_eq(observer, &valid_token),
+        || {
+            reopened.set(true);
+            Some(Rc::new(2u8))
+        },
+    )
+    .unwrap();
+    assert!(Rc::ptr_eq(&selected, &valid_token));
+    assert!(!reopened.get());
+
+    // When topology verification rejects the handed-off handle, it must be
+    // dropped BEFORE opening a fresh descriptor.
+    let stale_token = Rc::new(3u8);
+    let fresh_token = Rc::new(4u8);
+    let stale_dropped_before_open = Cell::new(false);
+    let fallback = acquire_launch_observer(
+        Some(stale_token.clone()),
+        |_| false,
+        || {
+            stale_dropped_before_open.set(Rc::strong_count(&stale_token) == 1);
+            Some(fresh_token.clone())
+        },
+    )
+    .unwrap();
+    assert!(stale_dropped_before_open.get());
+    assert!(Rc::ptr_eq(&fallback, &fresh_token));
+
+    // With no handed-off handle, fresh open runs directly.
+    let direct = acquire_launch_observer(
+        None::<Rc<u8>>,
+        |_| panic!("validator must not run without a handed-off sensor"),
+        || Some(fresh_token.clone()),
+    )
+    .unwrap();
+    assert!(Rc::ptr_eq(&direct, &fresh_token));
+}
+

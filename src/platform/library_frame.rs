@@ -414,7 +414,7 @@ mod tests {
                 "--offline",
                 "--capture",
                 "--actions",
-                "--probe-native-portrait-calibration",
+                "--probe-native-portrait-framebuffer",
                 "--exit-after-ms",
             ] {
                 assert!(!installed_arguments(

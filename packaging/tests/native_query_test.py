@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Exercise the firmware query bridge against a private host-only mock library."""
+"""Exercise the single-process portrait calibration helper against host mocks."""
 
 from pathlib import Path
 import os
-import struct
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -14,9 +14,32 @@ MOCK = r'''
 #include <stdlib.h>
 #include <string.h>
 static int handle;
+static int power_call = 0;
+static int accel_call = 0;
 static void record(const char *text) {
-    FILE *file = fopen(getenv("WEREAD_TEST_TRACE"), "a");
+    const char *path = getenv("WEREAD_TEST_TRACE");
+    if (!path || !*path) return;
+    FILE *file = fopen(path, "a");
     if (file) { fprintf(file, "%s\n", text); fclose(file); }
+}
+static const char *nth_token(const char *spec, int idx, char *buf, size_t cap) {
+    if (!spec || !*spec) return NULL;
+    int cur = 0;
+    const char *p = spec;
+    while (*p) {
+        const char *comma = strchr(p, ',');
+        size_t len = comma ? (size_t)(comma - p) : strlen(p);
+        if (cur == idx) {
+            if (len >= cap) len = cap - 1;
+            memcpy(buf, p, len);
+            buf[len] = '\0';
+            return buf;
+        }
+        if (!comma) break;
+        p = comma + 1;
+        ++cur;
+    }
+    return NULL;
 }
 void *LipcOpenNoName(void) {
     record("open");
@@ -30,12 +53,27 @@ int LipcGetStringProperty(void *value, const char *service, const char *name, ch
     if (mode && !strcmp(mode, "null")) { *output = NULL; return 0; }
     if (mode && !strcmp(mode, "long")) {
         *output = malloc(130); memset(*output, 'x', 129); (*output)[129] = 0;
-    } else if (mode && !strcmp(mode, "limit")) {
-        *output = malloc(129); memset(*output, 'x', 128); (*output)[128] = 0;
-    } else {
-        *output = strdup(!strcmp(name, "state") ? "active" : "U");
+        return 0;
     }
-    return mode && !strcmp(mode, "reject") ? 1 : 0;
+    if (mode && !strcmp(mode, "reject")) {
+        *output = strdup("ignored");
+        return 1;
+    }
+    /* Optional hook: mutate sysfs between first and second accelerometer read. */
+    const char *mutate = getenv("WEREAD_TEST_MUTATE_ON_ACCEL1");
+    if (mutate && !strcmp(name, "accelerometer") && accel_call == 0) {
+        FILE *f = fopen(mutate, "w");
+        if (f) { fprintf(f, "mutated_device\n"); fclose(f); }
+    }
+    char buf[128];
+    if (!strcmp(name, "state")) {
+        const char *tok = nth_token(getenv("WEREAD_TEST_POWER_SEQ"), power_call++, buf, sizeof(buf));
+        *output = strdup(tok ? tok : "active");
+        return 0;
+    }
+    const char *tok = nth_token(getenv("WEREAD_TEST_ACCEL_SEQ"), accel_call++, buf, sizeof(buf));
+    *output = strdup(tok ? tok : "U");
+    return 0;
 }
 void LipcFreeString(char *value) { record("free"); free(value); }
 '''
@@ -50,70 +88,189 @@ class NativeQueryTests(unittest.TestCase):
         source = cls.root / "library.c"
         source.write_text(MOCK)
         cls.library = cls.root / "libquery-fixture.so"
-        subprocess.run(["cc", "-std=c11", "-D_GNU_SOURCE", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", str(source), "-o", str(cls.library)], check=True)
+        subprocess.run(
+            ["cc", "-std=c11", "-D_GNU_SOURCE", "-O2", "-Wall", "-Wextra", "-Werror",
+             "-shared", "-fPIC", str(source), "-o", str(cls.library)],
+            check=True,
+        )
         cls.worker = cls.root / "worker"
         cls.missing = cls.root / "missing-library-worker"
         for output, library in [(cls.worker, cls.library), (cls.missing, cls.root / "absent.so")]:
-            subprocess.run(["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", f'-DWEREAD_QUERY_TEST_LIBRARY="{library}"', str(SOURCE), "-ldl", "-o", str(output)], check=True)
+            subprocess.run(
+                ["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                 "-DWEREAD_QUERY_TEST_FIXTURE=1",
+                 f'-DWEREAD_QUERY_TEST_LIBRARY="{library}"',
+                 str(SOURCE), "-ldl", "-o", str(output)],
+                check=True,
+            )
 
     def setUp(self):
-        self.trace = self.root / (self.id().split(".")[-1] + ".log")
+        self.case_dir = self.root / self.id().split(".")[-1]
+        if self.case_dir.exists():
+            shutil.rmtree(self.case_dir)
+        self.case_dir.mkdir()
+        self.dev_dir = self.case_dir / "dev_input"
+        self.sys_dir = self.case_dir / "sys_input"
+        self.dev_dir.mkdir()
+        self.sys_dir.mkdir()
+        self.trace = self.case_dir / "lipc.log"
+        self.sensor_trace = self.case_dir / "sensor.log"
+        self.fb_seq = self.case_dir / "fb_rotate.txt"
+        self.fb_seq.write_text("3\n3\n")
         self.env = {key: value for key, value in os.environ.items() if not key.startswith("WEREAD_TEST_")}
-        self.env["WEREAD_TEST_TRACE"] = str(self.trace)
+        self.env.update(
+            WEREAD_TEST_TRACE=str(self.trace),
+            WEREAD_TEST_SENSOR_TRACE=str(self.sensor_trace),
+            WEREAD_TEST_DEV_INPUT=str(self.dev_dir),
+            WEREAD_TEST_SYSFS_INPUT=str(self.sys_dir),
+            WEREAD_TEST_EVDEV_MOCK="1",
+            WEREAD_TEST_FB_ROTATE_FILE=str(self.fb_seq),
+        )
 
-    def run_worker(self, request, **environment):
-        return subprocess.run([str(self.worker), "--session"], input=request,
-                              capture_output=True, env=self.env | environment, timeout=7)
+    def add_event(self, index, ev_hex, abs_hex, name, sysfs_name=None, sysfs_dev=None, with_sysfs=True):
+        dev_node = self.dev_dir / f"event{index}"
+        dev_node.write_text(f"{ev_hex} {abs_hex} {name}\n")
+        if with_sysfs:
+            sdir = self.sys_dir / f"event{index}"
+            (sdir / "device").mkdir(parents=True, exist_ok=True)
+            (sdir / "dev").write_text(sysfs_dev if sysfs_dev is not None else f"13:{64 + index}\n")
+            (sdir / "device" / "name").write_text(f"{sysfs_name if sysfs_name is not None else name}\n")
 
-    def records(self):
+    def run_calibrator(self, args=None, binary=None, **extra_env):
+        cmd = [str(binary or self.worker)] + (["--calibrate-portrait", "--device", "scribe"] if args is None else args)
+        return subprocess.run(cmd, capture_output=True, env=self.env | extra_env, timeout=7)
+
+    def lipc_records(self):
         return self.trace.read_text().splitlines() if self.trace.exists() else []
 
-    def test_one_connection_and_only_two_fixed_read_only_properties(self):
-        result = self.run_worker(bytes([1, 2, 2, 1]))
-        self.assertEqual(result.returncode, 0)
-        frames = b"".join(bytes([operation, 0]) + struct.pack(">H", len(value)) + value
-                          for operation, value in [(1,b"active"),(2,b"U"),(2,b"U"),(1,b"active")])
-        self.assertEqual(result.stdout, b"WQ1\n" + frames)
-        self.assertEqual(self.records().count("open"), 1)
-        self.assertEqual(self.records().count("close"), 1)
-        self.assertEqual(self.records().count("free"), 4)
-        self.assertEqual([row for row in self.records() if row.startswith("com.")],
-                         ["com.lab126.powerd:state", "com.lab126.winmgr:accelerometer",
-                          "com.lab126.winmgr:accelerometer", "com.lab126.powerd:state"])
+    def sensor_records(self):
+        return self.sensor_trace.read_text().splitlines() if self.sensor_trace.exists() else []
 
-    def test_unknown_opcode_and_fifth_query_are_refused(self):
-        for request in [b"\0", b"\3", b"\xff", b"\1"*5]:
-            with self.subTest(request=request):
-                result = self.run_worker(request)
-                self.assertEqual(result.returncode, 64)
-                self.assertTrue(result.stdout.startswith(b"WQ1\n"))
+    def test_scribe_fast_path_opens_and_closes_sensor_only_once(self):
+        self.add_event(0, "3", "0", "gpio-keys")
+        self.add_event(3, "8", "1000000", "bma4xy_feature")
+        result = self.run_calibrator(WEREAD_TEST_ACCEL_SEQ="L,L")
+        self.assertEqual((result.returncode, result.stdout), (0, b"U:3\n"))
+        # Single LIPC connection, 4 exact read-only queries, 4 frees, 1 close.
+        self.assertEqual(self.lipc_records().count("open"), 1)
+        self.assertEqual(self.lipc_records().count("close"), 1)
+        self.assertEqual(self.lipc_records().count("free"), 4)
+        self.assertEqual(
+            [row for row in self.lipc_records() if row.startswith("com.")],
+            ["com.lab126.powerd:state", "com.lab126.winmgr:accelerometer",
+             "com.lab126.winmgr:accelerometer", "com.lab126.powerd:state"],
+        )
+        # Sensor opened ONCE, reverified without closing, closed ONCE at exit.
+        self.assertEqual(self.sensor_records(), [
+            "open_event",
+            "fast_path_accepted",
+            "reverify_fast_path_ok",
+            "close_event",
+        ])
 
-    def test_oversized_null_and_rejected_replies_have_no_payload(self):
-        for mode, status in [("long",2),("null",2),("reject",1)]:
-            with self.subTest(mode=mode):
-                result = self.run_worker(b"\1", WEREAD_TEST_MODE=mode)
-                self.assertEqual(result.returncode, 0)
-                self.assertEqual(result.stdout, b"WQ1\n" + bytes([1,status,0,0]))
-        self.assertEqual(self.records().count("free"), 2)
+    def test_scribe_and_non_scribe_direction_mapping(self):
+        self.add_event(1, "8", "1000000", "KX132 accelerometer")
+        for device, accel, expected in [
+            ("scribe", "U,U", (0, b"U:3\n")),
+            ("scribe", "D,D", (0, b"D:3\n")),
+            ("scribe", "L,L", (0, b"U:3\n")),
+            ("scribe", "R,R", (0, b"D:3\n")),
+            ("pw6", "U,U", (0, b"U:3\n")),
+            ("pw6", "D,D", (0, b"D:3\n")),
+            ("pw6", "L,L", (1, b"")),
+            ("pw6", "R,R", (1, b"")),
+            ("pw5", "L,L", (1, b"")),
+            ("scribe2025", "R,R", (1, b"")),
+        ]:
+            with self.subTest(device=device, accel=accel):
+                result = self.run_calibrator(
+                    ["--calibrate-portrait", "--device", device],
+                    WEREAD_TEST_ACCEL_SEQ=accel,
+                )
+                self.assertEqual((result.returncode, result.stdout), expected)
 
-    def test_value_limit_is_exact(self):
-        result = self.run_worker(b"\1", WEREAD_TEST_MODE="limit")
-        self.assertEqual(result.returncode, 0)
-        self.assertEqual(result.stdout, b"WQ1\n\1\0\0\x80" + b"x"*128)
+    def test_fixed_device_without_sensor_skips_accelerometer_queries(self):
+        self.add_event(0, "3", "0", "gpio-keys")
+        self.fb_seq.write_text("1\n1\n")
+        result = self.run_calibrator(["--calibrate-portrait", "--device", "pw6"])
+        self.assertEqual((result.returncode, result.stdout), (0, b"FIXED:1\n"))
+        self.assertEqual(
+            [row for row in self.lipc_records() if row.startswith("com.")],
+            ["com.lab126.powerd:state", "com.lab126.powerd:state"],
+        )
+        self.assertEqual(self.lipc_records().count("free"), 2)
 
-    def test_unavailable_library_or_initial_connection_has_no_handshake(self):
-        missing = subprocess.run([str(self.missing), "--session"], input=b"", capture_output=True, env=self.env, timeout=7)
-        denied = self.run_worker(b"", WEREAD_TEST_NO_CONNECTION="1")
+    def test_topology_change_between_samples_is_rejected_and_closes_sensor(self):
+        self.add_event(0, "3", "0", "gpio-keys")
+        self.add_event(2, "8", "1000000", "bma4xy_feature")
+        target = self.sys_dir / "event0" / "device" / "name"
+        result = self.run_calibrator(
+            WEREAD_TEST_ACCEL_SEQ="U,U",
+            WEREAD_TEST_MUTATE_ON_ACCEL1=str(target),
+        )
+        self.assertEqual((result.returncode, result.stdout), (1, b""))
+        self.assertEqual(self.sensor_records().count("open_event"), 1)
+        self.assertEqual(self.sensor_records().count("close_event"), 1)
+
+    def test_missing_sysfs_falls_back_to_descriptor_scan_and_still_reuses_sensor(self):
+        self.add_event(0, "3", "0", "gpio-keys", with_sysfs=False)
+        self.add_event(4, "8", "1000000", "bma4xy_feature", with_sysfs=False)
+        result = self.run_calibrator(WEREAD_TEST_ACCEL_SEQ="D,D")
+        self.assertEqual((result.returncode, result.stdout), (0, b"D:3\n"))
+        self.assertIn("descriptor_fallback", self.sensor_records())
+        self.assertEqual(
+            self.sensor_records().count("open_event"),
+            self.sensor_records().count("close_event"),
+        )
+
+    def test_multiple_trusted_sensors_are_rejected_as_ambiguous(self):
+        self.add_event(1, "8", "1000000", "bma4xy_feature")
+        self.add_event(2, "8", "1000000", "KX132 sensor")
+        result = self.run_calibrator(WEREAD_TEST_ACCEL_SEQ="U,U")
+        self.assertEqual((result.returncode, result.stdout), (1, b""))
+        self.assertEqual(
+            self.sensor_records().count("open_event"),
+            self.sensor_records().count("close_event"),
+        )
+
+    def test_mismatched_direction_rotation_or_inactive_power_is_rejected(self):
+        self.add_event(1, "8", "1000000", "bma4xy_feature")
+        cases = [
+            ("direction_drift", {"WEREAD_TEST_ACCEL_SEQ": "U,D"}, "3\n3\n"),
+            ("rotation_drift", {"WEREAD_TEST_ACCEL_SEQ": "U,U"}, "3\n1\n"),
+            ("rotation_oob", {"WEREAD_TEST_ACCEL_SEQ": "U,U"}, "4\n4\n"),
+            ("power_before", {"WEREAD_TEST_POWER_SEQ": "screenSaver,active"}, "3\n3\n"),
+            ("power_after", {"WEREAD_TEST_POWER_SEQ": "active,readyToSuspend"}, "3\n3\n"),
+            ("lipc_null", {"WEREAD_TEST_MODE": "null"}, "3\n3\n"),
+            ("lipc_long", {"WEREAD_TEST_MODE": "long"}, "3\n3\n"),
+            ("lipc_reject", {"WEREAD_TEST_MODE": "reject"}, "3\n3\n"),
+        ]
+        for label, extra, fb_text in cases:
+            with self.subTest(label=label):
+                self.fb_seq.write_text(fb_text)
+                result = self.run_calibrator(**extra)
+                self.assertEqual((result.returncode, result.stdout), (1, b""))
+
+    def test_unavailable_library_or_initial_connection_exits_69_silently(self):
+        missing = self.run_calibrator(binary=self.missing)
+        denied = self.run_calibrator(WEREAD_TEST_NO_CONNECTION="1")
         for result in [missing, denied]:
             self.assertEqual((result.returncode, result.stdout), (69, b""))
 
-    def test_arguments_and_extra_data_are_not_commands(self):
-        result = subprocess.run([str(self.worker), "com.lab126.powerd", "state"], capture_output=True, env=self.env, timeout=7)
-        self.assertEqual((result.returncode, result.stdout), (64, b""))
-        self.assertEqual(self.records(), [])
-        result = self.run_worker(b"state; echo injected\n")
-        self.assertEqual(result.returncode, 64)
-        self.assertEqual([row for row in self.records() if row.startswith("com.")], [])
+    def test_invalid_arguments_exit_64_without_touching_lipc_or_sensors(self):
+        for bad_args in [
+            [],
+            ["--session"],
+            ["--calibrate-portrait"],
+            ["--calibrate-portrait", "--device", "unknown"],
+            ["com.lab126.powerd", "state"],
+            ["--calibrate-portrait", "--device", "scribe", "--extra"],
+        ]:
+            with self.subTest(args=bad_args):
+                result = self.run_calibrator(args=bad_args)
+                self.assertEqual((result.returncode, result.stdout), (64, b""))
+                self.assertEqual(self.lipc_records(), [])
+                self.assertEqual(self.sensor_records(), [])
 
 
 if __name__ == "__main__":

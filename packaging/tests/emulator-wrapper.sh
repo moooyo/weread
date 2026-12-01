@@ -14,7 +14,7 @@ esac
 # Launcher calibration calls must run the actual probe, not the configured UI case.
 for argument do
     case "$argument" in
-        --probe-native-portrait-framebuffer|--probe-native-portrait-calibration)
+        --probe-native-portrait-framebuffer)
             exec "$run_root/app/$binary" "$@"
             ;;
     esac

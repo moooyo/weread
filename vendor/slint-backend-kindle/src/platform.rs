@@ -61,6 +61,7 @@ pub(crate) struct KindlePlatform {
     dithering_identity_supported: bool,
     rotation: Arc<AtomicU32>,
     native_orientation: Arc<Mutex<OrientationRequest>>,
+    startup_portrait_sensor: Arc<Mutex<Option<GyroObserver>>>,
     initialized: Arc<AtomicBool>,
     refresh_pending: Arc<Mutex<PendingRefresh>>,
     clipboard: RefCell<ClipboardStore>,
@@ -93,10 +94,15 @@ impl KindlePlatform {
             dithering_identity_supported,
             rotation,
             native_orientation: Arc::new(Mutex::new(OrientationRequest::default())),
+            startup_portrait_sensor: Arc::new(Mutex::new(None)),
             initialized: Arc::new(AtomicBool::new(false)),
             refresh_pending: Arc::new(Mutex::new(PendingRefresh::default())),
             clipboard: RefCell::new(ClipboardStore::default()),
         })
+    }
+
+    pub(crate) fn startup_portrait_sensor_slot(&self) -> Arc<Mutex<Option<GyroObserver>>> {
+        self.startup_portrait_sensor.clone()
     }
 
     pub(crate) fn with_default_font(mut self, data: &'static [u8]) -> Self {
@@ -320,7 +326,13 @@ impl Platform for KindlePlatform {
         let mut rendered_image_scene = RenderedImageScene::default();
 
         let (panel_width, panel_height) = (frame_buffer.width, frame_buffer.height);
-        let mut portrait = PortraitRuntime::at_launch(&self.native_orientation, &frame_buffer);
+        let startup_sensor = self
+            .startup_portrait_sensor
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let mut portrait =
+            PortraitRuntime::at_launch(&self.native_orientation, &frame_buffer, startup_sensor);
         let mut input_generation = 1u64;
         portrait.ensure_active(&self.native_orientation, &frame_buffer)?;
         crate::startup_timing::mark("portrait_opened");
@@ -1133,9 +1145,14 @@ struct PortraitRuntime {
 }
 
 impl PortraitRuntime {
-    fn at_launch(request: &Mutex<OrientationRequest>, framebuffer: &Framebuffer) -> Self {
+    fn at_launch(
+        request: &Mutex<OrientationRequest>,
+        framebuffer: &Framebuffer,
+        startup_sensor: Option<GyroObserver>,
+    ) -> Self {
         #[cfg(feature = "startup-orientation-reuse")]
         let reuse = || {
+            let mut handed_off = startup_sensor;
             let current = || Some(*request.lock().ok()?);
             let launch = current()?;
             let (controller, observer, path) = confirmed_event_loop_launch(
@@ -1143,7 +1160,11 @@ impl PortraitRuntime {
                 current,
                 || framebuffer.portrait_rotation(),
                 || {
-                    let mut observer = GyroObserver::open().ok()??;
+                    let mut observer = acquire_launch_observer(
+                        handed_off.take(),
+                        |observer| observer.is_still_unique_trusted_sensor(),
+                        || GyroObserver::open().ok().flatten(),
+                    )?;
                     let pose = observer.snapshot().ok()??;
                     Some((pose.into(), observer))
                 },
@@ -1159,7 +1180,7 @@ impl PortraitRuntime {
         };
         #[cfg(not(feature = "startup-orientation-reuse"))]
         let reuse = || {
-            let _ = (request, framebuffer);
+            let _ = (request, framebuffer, startup_sensor);
             None
         };
         resolve_launch_orientation_path("event_loop", reuse, legacy_render_offset, Self::new)
@@ -1531,27 +1552,43 @@ impl Drop for KindlePlatform {
 pub(crate) fn splash_render_offset(
     framebuffer: &Framebuffer,
     launch: Option<(NativePortraitOrientation, u32)>,
-) -> u32 {
+) -> (u32, Option<GyroObserver>) {
     #[cfg(feature = "startup-orientation-reuse")]
     let reuse = || {
-        let (mapping, ()) = confirmed_launch_mapping(
+        let (mapping, observer) = confirmed_launch_mapping(
             launch,
             || framebuffer.portrait_rotation(),
-            || Some((crate::probe_native_portrait_pose().ok()??, ())),
+            || {
+                let observer = GyroObserver::open().ok()??;
+                let pose = observer.current_pose().ok()??;
+                Some((pose.into(), observer))
+            },
         )?;
-        Some(mapping.render_offset())
+        Some((mapping.render_offset(), Some(observer)))
     };
     #[cfg(not(feature = "startup-orientation-reuse"))]
     let reuse = || {
         let _ = (framebuffer, launch);
         None
     };
-    resolve_launch_orientation(
-        "splash",
-        reuse,
-        legacy_render_offset,
-        std::convert::identity,
-    )
+    resolve_launch_orientation("splash", reuse, legacy_render_offset, |offset| {
+        (offset, None)
+    })
+}
+
+#[cfg(feature = "startup-orientation-reuse")]
+fn acquire_launch_observer<Observer>(
+    handed_off: Option<Observer>,
+    still_valid: impl FnOnce(&Observer) -> bool,
+    open_fresh: impl FnOnce() -> Option<Observer>,
+) -> Option<Observer> {
+    if let Some(observer) = handed_off {
+        if still_valid(&observer) {
+            return Some(observer);
+        }
+        drop(observer);
+    }
+    open_fresh()
 }
 
 #[cfg(feature = "startup-orientation-reuse")]

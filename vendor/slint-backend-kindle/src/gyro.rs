@@ -390,6 +390,24 @@ impl GyroObserver {
         self.file.as_raw_fd()
     }
 
+    #[cfg(any(feature = "startup-orientation-reuse", test))]
+    pub(crate) fn current_pose(&self) -> io::Result<Option<NativePortrait>> {
+        current_pose(&self.file)
+    }
+
+    /// Re-verify that this already-validated descriptor is still the sole
+    /// trusted portrait sensor in the bounded evdev roster. Any topology drift
+    /// or unreadable sysfs metadata rejects reuse and triggers a fresh open.
+    #[cfg(any(feature = "startup-orientation-reuse", test))]
+    pub(crate) fn is_still_unique_trusted_sensor(&self) -> bool {
+        let Some(snapshot) = EventSnapshot::capture(MetadataKind::Name, 31) else {
+            return false;
+        };
+        unique_trusted_candidate_matches(&snapshot, |candidate| {
+            candidate.matches_file(&self.file).unwrap_or(false)
+        })
+    }
+
     /// The caller must defer touch while an older direction report is queued.
     pub(crate) fn has_backlog(&self) -> bool {
         self.backlog || self.filled != 0
@@ -499,6 +517,23 @@ fn descriptor_is_quiet(descriptor: RawFd) -> bool {
     count == 0 && entry.revents == 0
 }
 
+#[cfg(any(feature = "startup-orientation-reuse", test))]
+fn unique_trusted_candidate_matches(
+    snapshot: &EventSnapshot,
+    matches_pinned: impl FnOnce(&crate::input_discovery::EventCandidate) -> bool,
+) -> bool {
+    let mut trusted = snapshot
+        .entries()
+        .filter(|entry| entry.name().is_some_and(trusted_name));
+    let Some(sole) = trusted.next() else {
+        return false;
+    };
+    if trusted.next().is_some() {
+        return false;
+    }
+    matches_pinned(sole)
+}
+
 fn snapshot_backlog() -> io::Error {
     io::Error::new(
         io::ErrorKind::WouldBlock,
@@ -598,6 +633,27 @@ mod tests {
             observer.state.current = None;
             rejected(&observer);
         }
+    }
+
+    #[test]
+    fn unique_trusted_recheck_requires_single_matching_candidate() {
+        let single = EventSnapshot::from_test_names(&[
+            (0, b"gpio-keys"),
+            (3, b"bma4xy_feature"),
+        ]);
+        assert!(unique_trusted_candidate_matches(&single, |candidate| {
+            candidate.name() == Some(b"bma4xy_feature".as_slice())
+        }));
+        assert!(!unique_trusted_candidate_matches(&single, |_| false));
+
+        let absent = EventSnapshot::from_test_names(&[(0, b"gpio-keys")]);
+        assert!(!unique_trusted_candidate_matches(&absent, |_| true));
+
+        let ambiguous = EventSnapshot::from_test_names(&[
+            (1, b"bma4xy_feature"),
+            (2, b"KX132 accelerometer"),
+        ]);
+        assert!(!unique_trusted_candidate_matches(&ambiguous, |_| true));
     }
 
     #[test]

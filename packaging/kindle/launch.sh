@@ -1129,7 +1129,7 @@ capture_native_portrait_calibration() {
     NATIVE_PORTRAIT_CALIBRATION=''
     native_portrait_helper_complete=0
     if [ -x "$APP_DIR/weread-native-query" ]; then
-        if native_theme_command "$APP_DIR/weread" --kindle --probe-native-portrait-calibration --device "$PROFILE"; then
+        if native_theme_command "$APP_DIR/weread-native-query" --calibrate-portrait --device "$PROFILE"; then
             native_portrait_helper_complete=1
         elif [ "${NATIVE_COMMAND_EXIT_STATUS:-}" != 69 ] || [ "${NATIVE_COMMAND_FAILURE:-}" != command-exit ]; then
             # A connected or unconfirmed query cannot be mixed with a legacy sample.

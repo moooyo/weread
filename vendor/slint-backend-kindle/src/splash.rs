@@ -8,8 +8,13 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::framebuffer::Framebuffer;
+use crate::gyro::GyroObserver;
 use crate::orientation::NativePortraitOrientation;
 use crate::render_control::GrayMode;
+
+/// Single-use portrait sensor descriptor opened during startup splash and
+/// handed off to the event loop to avoid an intermediate close/reopen cycle.
+pub struct StartupPortraitSensor(pub(crate) GyroObserver);
 
 const UPDATE_INTERVAL: Duration = Duration::from_millis(1_250);
 
@@ -302,6 +307,7 @@ fn for_each_image_row(
 /// `finish` before the normal backend takes ownership of the framebuffer.
 pub struct StartupSplash {
     renderer: Option<Renderer>,
+    portrait_sensor: Option<GyroObserver>,
     stage: Arc<AtomicUsize>,
     stop: Option<mpsc::Sender<()>>,
     worker: Option<JoinHandle<Renderer>>,
@@ -322,11 +328,14 @@ impl StartupSplash {
                 "framebuffer dimensions changed after launch approval",
             ));
         }
-        let flipped = crate::platform::splash_render_offset(&framebuffer, portrait) == 180;
+        let (offset, portrait_sensor) =
+            crate::platform::splash_render_offset(&framebuffer, portrait);
+        let flipped = offset == 180;
         let mut renderer = Renderer::new(framebuffer, images, flipped, dark_mode)?;
         renderer.draw_initial(0);
         let mut splash = Self {
             renderer: Some(renderer),
+            portrait_sensor,
             stage: Arc::new(AtomicUsize::new(0)),
             stop: None,
             worker: None,
@@ -389,10 +398,11 @@ impl StartupSplash {
     }
 
     /// Join and release the framebuffer before the event loop takes ownership.
-    pub fn finish(mut self) -> io::Result<()> {
+    /// Returns any verified portrait sensor descriptor retained for one-shot handoff.
+    pub fn finish(mut self) -> io::Result<Option<StartupPortraitSensor>> {
         self.pause()?;
         drop(self.renderer.take());
-        Ok(())
+        Ok(self.portrait_sensor.take().map(StartupPortraitSensor))
     }
 }
 

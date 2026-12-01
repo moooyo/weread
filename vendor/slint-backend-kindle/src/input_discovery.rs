@@ -74,6 +74,12 @@ impl EventCandidate {
         let observed = DeviceIdentity::from_metadata(&file.metadata()?)?;
         Ok((observed == self.identity).then_some(file))
     }
+
+    #[cfg(any(feature = "startup-orientation-reuse", test))]
+    pub(crate) fn matches_file(&self, file: &File) -> io::Result<bool> {
+        let observed = DeviceIdentity::from_metadata(&file.metadata()?)?;
+        Ok(observed == self.identity)
+    }
 }
 
 pub(crate) struct EventSnapshot {
@@ -161,6 +167,29 @@ impl EventSnapshot {
             device_identity,
         )
         .is_ok_and(|current| current.entries == self.entries)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_test_names(nodes: &[(usize, &[u8])]) -> Self {
+        let entries = nodes
+            .iter()
+            .map(|&(index, name)| EventCandidate {
+                path: PathBuf::from(format!("/fixture/dev/input/event{index}")),
+                identity: DeviceIdentity {
+                    filesystem: 7,
+                    inode: index as u64 + 100,
+                    device: libc::makedev(13, 64 + index as u32) as u64,
+                },
+                hint: Hint::Name(name.to_vec()),
+            })
+            .collect();
+        Self {
+            device_root: PathBuf::from("/fixture/dev/input"),
+            sysfs_root: PathBuf::from("/fixture/sys/class/input"),
+            kind: MetadataKind::Name,
+            maximum: 31,
+            entries,
+        }
     }
 }
 

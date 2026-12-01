@@ -79,11 +79,16 @@ impl StartupScreen {
         let _ = stage;
     }
 
-    pub fn finish(self) -> Result<(), PlatformError> {
-        #[cfg(all(feature = "kindle", target_os = "linux"))]
+    #[cfg(all(feature = "kindle", target_os = "linux"))]
+    pub fn finish(self) -> Result<Option<slint_backend_kindle::StartupPortraitSensor>, PlatformError> {
         if let Some(display) = self.display {
-            display.finish()?;
+            return Ok(display.finish()?);
         }
+        Ok(None)
+    }
+
+    #[cfg(not(all(feature = "kindle", target_os = "linux")))]
+    pub fn finish(self) -> Result<(), PlatformError> {
         Ok(())
     }
 }

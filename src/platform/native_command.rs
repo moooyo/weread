@@ -198,16 +198,6 @@ pub(super) fn run_command(program: &Path, arguments: &[&str]) -> Result<String, 
         .run_with_timeout(Command::new(program).args(arguments), OPERATION_TIMEOUT)
 }
 
-/// A framed helper shares the existing slot admission, deadline, and retirement.
-pub(super) fn run_transaction<T>(
-    command: &mut Command,
-    operation: impl FnOnce(&mut Child, Instant) -> Result<T, PlatformError>,
-) -> Result<T, PlatformError> {
-    COMMANDS
-        .get_or_init(CommandRunner::default)
-        .run_transaction(command, Stdio::piped(), OPERATION_TIMEOUT, operation)
-}
-
 pub(super) fn quiesce_commands(timeout: Duration) -> Result<(), PlatformError> {
     match COMMANDS.get() {
         Some(commands) => commands.quiesce(timeout),
