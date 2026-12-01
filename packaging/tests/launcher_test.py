@@ -1781,6 +1781,8 @@ class LauncherLifecycleTests(unittest.TestCase):
             import sys
 
             expected = ["--calibrate-portrait", "--device", os.environ["TEST_NATIVE_PORTRAIT_PROFILE"]]
+            if len(sys.argv) >= 2 and sys.argv[1] == "--startup-snapshot":
+                raise SystemExit(64)
             if sys.argv[1:] != expected:
                 raise SystemExit(74)
             result = json.loads(Path(os.environ["TEST_NATIVE_QUERY_RESULT"]).read_text())
@@ -1894,6 +1896,70 @@ class LauncherLifecycleTests(unittest.TestCase):
         self.assertEqual(self.starts(), ["0"])
         self.assert_native_theme_helpers_finished()
         self.assert_native_theme_restored(awesome)
+
+    def test_startup_snapshot_helper_consolidates_startup_queries_and_overlaps_frame_guard(self):
+        awesome = self.native_portrait_fixture()
+        self.frame_guard_fixture(TEST_FRAME_GUARD_SHARED_TRACE="1")
+        snapshot_trace = self.root / "snapshot-calls"
+        self.env["TEST_SNAPSHOT_TRACE"] = str(snapshot_trace)
+        helper = self.home / "app" / "weread-native-query"
+        helper.write_text(textwrap.dedent(r'''
+            #!/usr/bin/env python3
+            import os
+            from pathlib import Path
+            import sys
+
+            with Path(os.environ["TEST_SNAPSHOT_TRACE"]).open("a") as out:
+                out.write(" ".join(sys.argv[1:]) + "\n")
+            if sys.argv[1:] == ["--startup-snapshot", "--device", "scribe", "--with-cover-sleep", "--with-native-theme"]:
+                pid = os.environ["TEST_AWESOME_PID"]
+                sys.stdout.write(
+                    f"wm_state=running\nwm_pids={pid}\ncover_sleep=1\nepdc=Y8INV\nportrait=D:1\n"
+                )
+                raise SystemExit(0)
+            raise SystemExit(64)
+        ''').lstrip())
+        helper.chmod(0o755)
+        # Ensure legacy pidof and blanket lipc-get-prop are not called when snapshot succeeds.
+        self.script(self.bin / "pidof", 'echo "unexpected-pidof" >>"$TEST_TRACE"; exit 97')
+
+        def drive(supervisor):
+            pid = self.wait_for_managed_application()
+            self.wait_for_frame_guard(supervisor)
+            directory = self.root / "lock"
+            base = (directory / "generation").read_text().strip()
+            self.assertEqual((directory / "native-epdc-mode").read_text().strip(), base + ":Y8INV")
+            self.assertEqual((directory / "native-portrait-calibration").read_text().strip(), base + ":D:1")
+            self.assertEqual(self.process_state(awesome.pid), "T")
+            self.assertNotIn("unexpected-pidof", self.trace())
+            self.assertEqual(
+                snapshot_trace.read_text().splitlines(),
+                ["--startup-snapshot --device scribe --with-cover-sleep --with-native-theme"],
+            )
+            self.assertEqual(self.native_portrait_commands(), [])
+            supervisor.send_signal(signal.SIGTERM)
+
+        status, _, error = self.run_launcher(drive)
+        self.assertEqual(status, 143, error)
+        self.assert_frame_guards_reaped(1)
+        self.assert_native_theme_restored(awesome)
+
+    def test_startup_snapshot_failure_reaps_early_frame_guard_without_starting_app(self):
+        awesome = self.native_portrait_fixture()
+        self.frame_guard_fixture(TEST_FRAME_GUARD_SHARED_TRACE="1")
+        helper = self.home / "app" / "weread-native-query"
+        helper.write_text("#!/bin/sh\nexit 1\n")
+        helper.chmod(0o755)
+
+        status, _, error = self.run_launcher()
+        self.assertEqual(status, 1, error)
+        self.assertIn("startup snapshot is unavailable", error)
+        self.assertEqual(self.starts(), [])
+        self.assertNotIn("stop:statusbar", self.trace())
+        self.assert_frame_guards_reaped(1)
+        self.assertFalse((self.root / "lock").exists())
+        self.assertIsNone(awesome.poll())
+        self.assertNotEqual(self.process_state(awesome.pid), "T")
 
     def native_portrait_capture_groups(self):
         groups = []
@@ -4725,10 +4791,13 @@ class LauncherLifecycleTests(unittest.TestCase):
         # token, sequence and PID. No valid permission reaches the wrapper.
         publisher = textwrap.dedent(r'''
             fixture_publish_native_permission() {
-                if [ "${1:-}:${2:-}" != status:statusbar ]; then
-                    mv -f "$LOCK_DIR/native-theme-go.pending" "$LOCK_DIR/native-theme-go"
-                    return $?
-                fi
+                case "${1:-}:${2:-}:${5:-}" in
+                    status:statusbar:*|sh:-c:*/native-statusbar-seen) ;;
+                    *)
+                        mv -f "$LOCK_DIR/native-theme-go.pending" "$LOCK_DIR/native-theme-go"
+                        return $?
+                        ;;
+                esac
                 IFS= read -r fixture_permission <"$LOCK_DIR/native-theme-go.pending" || return 1
                 case "$TEST_NATIVE_BAD_PERMISSION" in
                     unterminated) printf '%s' "$fixture_permission" ;;

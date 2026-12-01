@@ -1,6 +1,7 @@
-/* Single-process, read-only firmware-ABI portrait calibration helper. */
+/* Single-process, read-only firmware-ABI native startup and portrait helper. */
 #define _GNU_SOURCE
 #include <ctype.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -18,8 +19,10 @@
 #include <unistd.h>
 
 #define MAX_EVENTS 32
+#define MAX_WM_PIDS 32
 #define NAME_BYTES 128
 #define MAX_LIPC_REPLY 128
+#define MAX_BLANKET_REPLY 1024
 #define EVENT_KEY 1U
 #define EVENT_RELATIVE 2U
 #define EVENT_ABSOLUTE 3U
@@ -148,19 +151,25 @@ static void *load_lipc(struct LipcApi *api) {
     return NULL;
 }
 
-static int query_lipc(const struct LipcApi *api, Connection *connection,
-                      const char *service, const char *property,
-                      char out[MAX_LIPC_REPLY + 1]) {
+static int query_lipc_bounded(const struct LipcApi *api, Connection *connection,
+                              const char *service, const char *property,
+                              char *out, size_t max_len) {
     char *value = NULL;
     int status = api->get(connection, service, property, &value);
-    size_t length = value ? strnlen(value, MAX_LIPC_REPLY + 1) : 0;
-    int ok = (status == 0 && value != NULL && length > 0 && length <= MAX_LIPC_REPLY);
+    size_t length = value ? strnlen(value, max_len + 1) : 0;
+    int ok = (status == 0 && value != NULL && length > 0 && length <= max_len);
     if (ok) {
         memcpy(out, value, length);
         out[length] = '\0';
     }
     if (value) api->free_value(value);
     return ok ? 0 : -1;
+}
+
+static int query_lipc(const struct LipcApi *api, Connection *connection,
+                      const char *service, const char *property,
+                      char out[MAX_LIPC_REPLY + 1]) {
+    return query_lipc_bounded(api, connection, service, property, out, MAX_LIPC_REPLY);
 }
 
 static int read_bounded_file(const char *path, char *buffer, size_t max_bytes, size_t *out_len) {
@@ -665,27 +674,98 @@ static int parse_device_profile(const char *arg, int *is_scribe) {
     return -1;
 }
 
-int main(int argc, char **argv) {
-    int is_scribe = 0;
-    if (argc != 4 ||
-        strcmp(argv[1], "--calibrate-portrait") != 0 ||
-        strcmp(argv[2], "--device") != 0 ||
-        parse_device_profile(argv[3], &is_scribe) != 0) {
-        return 64;
-    }
-    signal(SIGPIPE, SIG_IGN);
-    alarm(5);
+static const char *proc_root(void) {
+#ifdef WEREAD_QUERY_TEST_FIXTURE
+    const char *override = getenv("WEREAD_TEST_PROC_ROOT");
+    if (override && *override) return override;
+#endif
+    return "/proc";
+}
 
-    struct LipcApi api = {0};
-    void *library = load_lipc(&api);
-    if (!library) return 69;
-    Connection *connection = api.open();
-    if (!connection) {
-        dlclose(library);
-        return 69;
-    }
+struct WmSnapshot {
+    int any_running;
+    int any_stopped;
+    size_t count;
+    unsigned long pids[MAX_WM_PIDS];
+};
 
-    int exit_code = 1;
+static int scan_awesome_processes(struct WmSnapshot *out) {
+    memset(out, 0, sizeof(*out));
+    const char *root = proc_root();
+    DIR *dir = opendir(root);
+    if (!dir) return -1;
+
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        const char *name = entry->d_name;
+        if (name[0] < '1' || name[0] > '9') continue;
+        uint64_t pid_val = 0;
+        if (parse_u64_strict(name, strlen(name), &pid_val) != 0 || pid_val > ULONG_MAX) {
+            continue;
+        }
+        char path[256];
+        if (snprintf(path, sizeof(path), "%s/%s/stat", root, name) >= (int)sizeof(path)) {
+            continue;
+        }
+        char buf[4096];
+        size_t len = 0;
+        if (read_bounded_file(path, buf, sizeof(buf) - 1, &len) != 0 || len == 0) {
+            continue;
+        }
+        buf[len] = '\0';
+        char *open_paren = strchr(buf, '(');
+        char *close_paren = strrchr(buf, ')');
+        if (!open_paren || !close_paren || close_paren <= open_paren + 1) continue;
+        size_t comm_len = (size_t)(close_paren - (open_paren + 1));
+        if (comm_len != 7 || memcmp(open_paren + 1, "awesome", 7) != 0) continue;
+        if (close_paren[1] != ' ' || close_paren[2] == '\0') continue;
+        char state = close_paren[2];
+        if (out->count >= MAX_WM_PIDS) {
+            closedir(dir);
+            return -1;
+        }
+        out->pids[out->count++] = (unsigned long)pid_val;
+        if (state == 'T' || state == 't') {
+            out->any_stopped = 1;
+        } else if (state != 'Z' && state != 'X' && state != 'x') {
+            out->any_running = 1;
+        }
+    }
+    closedir(dir);
+    return 0;
+}
+
+static int query_cover_sleep(const struct LipcApi *api, Connection *connection) {
+    char reply[MAX_BLANKET_REPLY + 1];
+    if (query_lipc_bounded(api, connection, "com.lab126.blanket", "load", reply, MAX_BLANKET_REPLY) != 0) {
+        return 0;
+    }
+    if (strstr(reply, "ad_screensaver") != NULL) {
+        return 0;
+    }
+    for (const char *cursor = reply; *cursor; ++cursor) {
+        if (!isspace((unsigned char)*cursor)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static const char *query_epdc_mode(const struct LipcApi *api, Connection *connection) {
+    char reply[MAX_LIPC_REPLY + 1];
+    if (query_lipc(api, connection, "com.lab126.winmgr", "epdcMode", reply) != 0) {
+        return "unavailable";
+    }
+    if (strcmp(reply, "Y8") == 0) return "Y8";
+    if (strcmp(reply, "Y8INV") == 0) return "Y8INV";
+    return "unknown";
+}
+
+static int calibrate_portrait_with_connection(const struct LipcApi *api,
+                                              Connection *connection,
+                                              int is_scribe,
+                                              char out[16]) {
+    int ok = 0;
     struct SensorHandle sensor;
     memset(&sensor, 0, sizeof(sensor));
     sensor.fd = -1;
@@ -696,7 +776,7 @@ int main(int argc, char **argv) {
     const char *second_dir = NULL;
 
     /* 1. Require active power before sampling. */
-    if (query_lipc(&api, connection, "com.lab126.powerd", "state", reply) != 0 ||
+    if (query_lipc(api, connection, "com.lab126.powerd", "state", reply) != 0 ||
         strcmp(reply, "active") != 0) {
         goto cleanup;
     }
@@ -708,7 +788,7 @@ int main(int argc, char **argv) {
 
     /* 3. First native direction read when a trusted sensor exists. */
     if (sensor.has_sensor) {
-        if (query_lipc(&api, connection, "com.lab126.winmgr", "accelerometer", reply) != 0) {
+        if (query_lipc(api, connection, "com.lab126.winmgr", "accelerometer", reply) != 0) {
             goto cleanup;
         }
         first_dir = map_direction(reply, is_scribe);
@@ -726,7 +806,7 @@ int main(int argc, char **argv) {
 
     /* 5. Second native direction read when applicable. */
     if (sensor.has_sensor) {
-        if (query_lipc(&api, connection, "com.lab126.winmgr", "accelerometer", reply) != 0) {
+        if (query_lipc(api, connection, "com.lab126.winmgr", "accelerometer", reply) != 0) {
             goto cleanup;
         }
         second_dir = map_direction(reply, is_scribe);
@@ -734,21 +814,123 @@ int main(int argc, char **argv) {
     }
 
     /* 6. Require active power after sampling. */
-    if (query_lipc(&api, connection, "com.lab126.powerd", "state", reply) != 0 ||
+    if (query_lipc(api, connection, "com.lab126.powerd", "state", reply) != 0 ||
         strcmp(reply, "active") != 0) {
         goto cleanup;
     }
 
-    char output[16];
-    int n = snprintf(output, sizeof(output), "%s:%u\n", first_dir, (unsigned int)rot_before);
-    if (n > 0 && (size_t)n < sizeof(output) && write_all(output, (size_t)n) == 0) {
-        exit_code = 0;
-    } else {
-        exit_code = 74;
+    int n = snprintf(out, 16, "%s:%u", first_dir, (unsigned int)rot_before);
+    if (n > 0 && n < 16) {
+        ok = 1;
     }
 
 cleanup:
     release_sensor(&sensor);
+    return ok ? 0 : -1;
+}
+
+static int run_startup_snapshot(const struct LipcApi *api, Connection *connection,
+                                int is_scribe, int with_cover_sleep, int with_native_theme) {
+    struct WmSnapshot wm;
+    if (scan_awesome_processes(&wm) != 0) {
+        return 1;
+    }
+    const char *wm_state = wm.any_stopped ? "stopped" : (wm.any_running ? "running" : "none");
+
+    char pids_buf[MAX_WM_PIDS * 12 + 8];
+    if (wm.count == 0) {
+        strcpy(pids_buf, "none");
+    } else {
+        size_t pos = 0;
+        for (size_t i = 0; i < wm.count; ++i) {
+            int written = snprintf(pids_buf + pos, sizeof(pids_buf) - pos,
+                                   "%s%lu", i ? " " : "", wm.pids[i]);
+            if (written <= 0 || (size_t)written >= sizeof(pids_buf) - pos) return 1;
+            pos += (size_t)written;
+        }
+    }
+
+    const char *cover_sleep = "skipped";
+    if (with_cover_sleep) {
+        cover_sleep = query_cover_sleep(api, connection) ? "1" : "0";
+    }
+
+    const char *epdc = "skipped";
+    char portrait[16];
+    strcpy(portrait, "skipped");
+    if (with_native_theme && strcmp(wm_state, "running") == 0) {
+        epdc = query_epdc_mode(api, connection);
+        if (calibrate_portrait_with_connection(api, connection, is_scribe, portrait) != 0) {
+            strcpy(portrait, "unavailable");
+        }
+    }
+
+    char output[512];
+    int n = snprintf(output, sizeof(output),
+                     "wm_state=%s\nwm_pids=%s\ncover_sleep=%s\nepdc=%s\nportrait=%s\n",
+                     wm_state, pids_buf, cover_sleep, epdc, portrait);
+    if (n <= 0 || (size_t)n >= sizeof(output)) return 74;
+    return write_all(output, (size_t)n) == 0 ? 0 : 74;
+}
+
+int main(int argc, char **argv) {
+    int mode_calibrate = 0;
+    int mode_snapshot = 0;
+    int with_cover_sleep = 0;
+    int with_native_theme = 0;
+    int is_scribe = 0;
+
+    if (argc == 4 &&
+        strcmp(argv[1], "--calibrate-portrait") == 0 &&
+        strcmp(argv[2], "--device") == 0 &&
+        parse_device_profile(argv[3], &is_scribe) == 0) {
+        mode_calibrate = 1;
+    } else if (argc >= 4 && argc <= 6 &&
+               strcmp(argv[1], "--startup-snapshot") == 0 &&
+               strcmp(argv[2], "--device") == 0 &&
+               parse_device_profile(argv[3], &is_scribe) == 0) {
+        mode_snapshot = 1;
+        for (int i = 4; i < argc; ++i) {
+            if (strcmp(argv[i], "--with-cover-sleep") == 0 && !with_cover_sleep) {
+                with_cover_sleep = 1;
+            } else if (strcmp(argv[i], "--with-native-theme") == 0 && !with_native_theme) {
+                with_native_theme = 1;
+            } else {
+                return 64;
+            }
+        }
+    } else {
+        return 64;
+    }
+
+    signal(SIGPIPE, SIG_IGN);
+    alarm(5);
+
+    struct LipcApi api = {0};
+    void *library = load_lipc(&api);
+    if (!library) return 69;
+    Connection *connection = api.open();
+    if (!connection) {
+        dlclose(library);
+        return 69;
+    }
+
+    int exit_code = 1;
+    if (mode_calibrate) {
+        char portrait[16];
+        if (calibrate_portrait_with_connection(&api, connection, is_scribe, portrait) == 0) {
+            char output[20];
+            int n = snprintf(output, sizeof(output), "%s\n", portrait);
+            if (n > 0 && (size_t)n < sizeof(output) && write_all(output, (size_t)n) == 0) {
+                exit_code = 0;
+            } else {
+                exit_code = 74;
+            }
+        }
+    } else if (mode_snapshot) {
+        exit_code = run_startup_snapshot(&api, connection, is_scribe, with_cover_sleep, with_native_theme);
+    }
+
     api.close(connection);
     dlclose(library);
     return exit_code;

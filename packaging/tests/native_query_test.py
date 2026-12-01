@@ -66,6 +66,18 @@ int LipcGetStringProperty(void *value, const char *service, const char *name, ch
         if (f) { fprintf(f, "mutated_device\n"); fclose(f); }
     }
     char buf[128];
+    if (!strcmp(service, "com.lab126.blanket") && !strcmp(name, "load")) {
+        const char *val = getenv("WEREAD_TEST_BLANKET_LOAD");
+        if (val && !strcmp(val, "__FAIL__")) { *output = NULL; return 1; }
+        *output = strdup(val ? val : "splash screensaver");
+        return 0;
+    }
+    if (!strcmp(service, "com.lab126.winmgr") && !strcmp(name, "epdcMode")) {
+        const char *val = getenv("WEREAD_TEST_EPDC_MODE");
+        if (val && !strcmp(val, "__FAIL__")) { *output = NULL; return 1; }
+        *output = strdup(val ? val : "Y8");
+        return 0;
+    }
     if (!strcmp(name, "state")) {
         const char *tok = nth_token(getenv("WEREAD_TEST_POWER_SEQ"), power_call++, buf, sizeof(buf));
         *output = strdup(tok ? tok : "active");
@@ -265,12 +277,94 @@ class NativeQueryTests(unittest.TestCase):
             ["--calibrate-portrait", "--device", "unknown"],
             ["com.lab126.powerd", "state"],
             ["--calibrate-portrait", "--device", "scribe", "--extra"],
+            ["--startup-snapshot"],
+            ["--startup-snapshot", "--device", "unknown"],
+            ["--startup-snapshot", "--device", "scribe", "--with-cover-sleep", "--with-cover-sleep"],
+            ["--startup-snapshot", "--device", "scribe", "--bogus"],
         ]:
             with self.subTest(args=bad_args):
                 result = self.run_calibrator(args=bad_args)
                 self.assertEqual((result.returncode, result.stdout), (64, b""))
                 self.assertEqual(self.lipc_records(), [])
                 self.assertEqual(self.sensor_records(), [])
+
+    def add_proc(self, proc_root, pid, comm, state):
+        pdir = proc_root / str(pid)
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "stat").write_text(f"{pid} ({comm}) {state} 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 0 1 0 12345 0 0\n")
+
+    def test_startup_snapshot_collects_wm_cover_epdc_and_portrait_in_one_session(self):
+        proc_dir = self.case_dir / "proc"
+        proc_dir.mkdir()
+        self.add_proc(proc_dir, 4201, "awesome", "S")
+        self.add_proc(proc_dir, 9999, "statusbar", "S")
+        self.add_event(0, "3", "0", "gpio-keys")
+        self.add_event(2, "8", "1000000", "bma4xy_feature")
+        self.fb_seq.write_text("1\n1\n")
+        result = self.run_calibrator(
+            args=["--startup-snapshot", "--device", "scribe", "--with-cover-sleep", "--with-native-theme"],
+            WEREAD_TEST_PROC_ROOT=str(proc_dir),
+            WEREAD_TEST_BLANKET_LOAD="splash screensaver",
+            WEREAD_TEST_EPDC_MODE="Y8INV",
+            WEREAD_TEST_ACCEL_SEQ="D,D",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout.decode(),
+            "wm_state=running\nwm_pids=4201\ncover_sleep=1\nepdc=Y8INV\nportrait=D:1\n",
+        )
+        records = self.lipc_records()
+        self.assertEqual(records.count("open"), 1)
+        self.assertEqual(records.count("close"), 1)
+        self.assertEqual(
+            [row for row in records if row.startswith("com.")],
+            [
+                "com.lab126.blanket:load",
+                "com.lab126.winmgr:epdcMode",
+                "com.lab126.powerd:state",
+                "com.lab126.winmgr:accelerometer",
+                "com.lab126.winmgr:accelerometer",
+                "com.lab126.powerd:state",
+            ],
+        )
+
+    def test_startup_snapshot_skips_winmgr_when_awesome_is_stopped_and_rejects_ads(self):
+        proc_dir = self.case_dir / "proc"
+        proc_dir.mkdir()
+        self.add_proc(proc_dir, 4201, "awesome", "T")
+        result = self.run_calibrator(
+            args=["--startup-snapshot", "--device", "scribe", "--with-cover-sleep", "--with-native-theme"],
+            WEREAD_TEST_PROC_ROOT=str(proc_dir),
+            WEREAD_TEST_BLANKET_LOAD="splash ad_screensaver",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout.decode(),
+            "wm_state=stopped\nwm_pids=4201\ncover_sleep=0\nepdc=skipped\nportrait=skipped\n",
+        )
+        self.assertEqual(
+            [row for row in self.lipc_records() if row.startswith("com.")],
+            ["com.lab126.blanket:load"],
+        )
+
+    def test_startup_snapshot_for_pw6_skips_native_theme_and_reports_cover_sleep(self):
+        proc_dir = self.case_dir / "proc"
+        proc_dir.mkdir()
+        self.add_proc(proc_dir, 500, "awesome", "S")
+        result = self.run_calibrator(
+            args=["--startup-snapshot", "--device", "pw6", "--with-cover-sleep"],
+            WEREAD_TEST_PROC_ROOT=str(proc_dir),
+            WEREAD_TEST_BLANKET_LOAD="screensaver",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout.decode(),
+            "wm_state=running\nwm_pids=500\ncover_sleep=1\nepdc=skipped\nportrait=skipped\n",
+        )
+        self.assertEqual(
+            [row for row in self.lipc_records() if row.startswith("com.")],
+            ["com.lab126.blanket:load"],
+        )
 
 
 if __name__ == "__main__":

@@ -192,14 +192,20 @@ impl DitheringControl {
 
     /// Metadata or runtime policy may remove eligibility temporarily. An explicit
     /// driver rejection remains sticky and cannot be undone by this method.
+    /// When no raw image regions are active, eligibility updates take effect
+    /// without advancing the scene revision or forcing an unnecessary full redraw.
     pub(crate) fn set_available(&self, available: bool) {
         if let Ok(mut state) = self.state.lock() {
             if state.exhausted {
                 return;
             }
             let available = available && !state.rejected;
-            if state.available != available && state.advance().is_ok() {
-                state.available = available;
+            if state.available != available {
+                if state.regions.is_empty() {
+                    state.available = available;
+                } else if state.advance().is_ok() {
+                    state.available = available;
+                }
             }
         }
     }
@@ -511,6 +517,43 @@ mod tests {
         assert_eq!(latest.regions.as_ref(), &[second]);
         assert!(latest.revision > retained.revision);
         assert!(!latest.hardware_available);
+    }
+
+    #[test]
+    fn empty_scene_availability_flips_do_not_advance_revision() {
+        let control = DitheringControl::new(true);
+        let initial = control.snapshot().unwrap();
+        assert_eq!(initial.revision, 0);
+        assert!(initial.hardware_available);
+
+        // Before the first EPDC probe, eligibility drops to false with no active
+        // raw image regions, then returns to true once MTK is confirmed.
+        control.set_available(false);
+        let before_probe = control.snapshot().unwrap();
+        assert_eq!(before_probe.revision, 0);
+        assert!(!before_probe.hardware_available);
+
+        control.set_available(true);
+        let after_probe = control.snapshot().unwrap();
+        assert_eq!(after_probe.revision, 0);
+        assert!(after_probe.hardware_available);
+
+        // Once a raw image region is published, availability flips must advance
+        // the revision so the renderer rewrites the frame for hardware/software Y4.
+        let raw = region(10, 20, 30, 40);
+        control.publish(vec![raw]).unwrap();
+        let published = control.snapshot().unwrap();
+        assert_eq!(published.revision, 1);
+
+        control.set_available(false);
+        let disabled = control.snapshot().unwrap();
+        assert_eq!(disabled.revision, 2);
+        assert!(!disabled.hardware_available);
+
+        control.set_available(true);
+        let reenabled = control.snapshot().unwrap();
+        assert_eq!(reenabled.revision, 3);
+        assert!(reenabled.hardware_available);
     }
 
     #[test]

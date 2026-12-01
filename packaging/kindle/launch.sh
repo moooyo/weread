@@ -151,23 +151,56 @@ esac
 [ -r "$PROFILE_FILE" ] || fail 'Configure data/device-profile before launching.'
 [ -r "$ALLOWLIST_FILE" ] || fail 'Configure data/device-allowlist before launching.'
 
-PROFILE=$(sed -n '1{s/\r$//;p;}' "$PROFILE_FILE")
+CR=$(printf '\r')
+PROFILE=''
+IFS= read -r PROFILE <"$PROFILE_FILE" || [ -n "$PROFILE" ] || :
+PROFILE=${PROFILE%"$CR"}
 case "$PROFILE" in
     pw5|pw6|scribe|scribe2025) ;;
     *) fail 'Unknown configured device profile.' ;;
 esac
 
 [ -r /etc/prettyversion.txt ] || fail 'Kindle firmware information is unavailable.'
-FIRMWARE=$(sed -n 's/^Kindle[[:space:]]*\([0-9][0-9.]*\).*$/\1/p' /etc/prettyversion.txt | head -n 1)
+FIRMWARE=''
+while IFS= read -r fw_line || [ -n "$fw_line" ]; do
+    fw_line=${fw_line%"$CR"}
+    case "$fw_line" in
+        Kindle*)
+            fw_rest=${fw_line#Kindle}
+            while :; do
+                case "$fw_rest" in
+                    ' '*|'	'*) fw_rest=${fw_rest#?} ;;
+                    *) break ;;
+                esac
+            done
+            fw_ver=${fw_rest%%[!0-9.]*}
+            if [ -n "$fw_ver" ]; then
+                FIRMWARE=$fw_ver
+                break
+            fi
+            ;;
+    esac
+done </etc/prettyversion.txt
 [ -n "$FIRMWARE" ] || fail 'The firmware version could not be determined.'
 
 # Match two literal fields; do not evaluate configuration as shell code.
-if ! awk -v profile="$PROFILE" -v firmware="$FIRMWARE" '
-    { sub(/\r$/, "") }
-    /^[[:space:]]*#/ { next }
-    NF == 2 && $1 == profile && $2 == firmware { found = 1 }
-    END { exit !found }
-' "$ALLOWLIST_FILE"; then
+allowlist_matches() {
+    while IFS= read -r allow_line || [ -n "$allow_line" ]; do
+        allow_line=${allow_line%"$CR"}
+        set -f
+        # Intentional word splitting on literal allowlist lines with globbing disabled.
+        set -- $allow_line
+        set +f
+        case "${1:-}" in
+            ''|'#'*) continue ;;
+        esac
+        if [ "$#" -eq 2 ] && [ "$1" = "$PROFILE" ] && [ "$2" = "$FIRMWARE" ]; then
+            return 0
+        fi
+    done <"$ALLOWLIST_FILE"
+    return 1
+}
+if ! allowlist_matches; then
     fail "The configured profile/firmware combination has not been accepted: $PROFILE $FIRMWARE."
 fi
 
@@ -180,7 +213,15 @@ export WEREAD_APPROVED_PROFILE WEREAD_APPROVED_FIRMWARE
 unset WEREAD_EXPERIMENTAL_DISPLAY
 if [ -e "$EXPERIMENTAL_DISPLAY_FILE" ]; then
     [ -r "$EXPERIMENTAL_DISPLAY_FILE" ] || fail 'The experimental display configuration is unreadable.'
-    EXPERIMENTAL_DISPLAY=$(sed 's/\r$//' "$EXPERIMENTAL_DISPLAY_FILE")
+    EXPERIMENTAL_DISPLAY=''
+    experimental_extra=''
+    {
+        IFS= read -r EXPERIMENTAL_DISPLAY || [ -n "$EXPERIMENTAL_DISPLAY" ]
+        if IFS= read -r experimental_extra || [ -n "$experimental_extra" ]; then
+            EXPERIMENTAL_DISPLAY=''
+        fi
+    } <"$EXPERIMENTAL_DISPLAY_FILE"
+    EXPERIMENTAL_DISPLAY=${EXPERIMENTAL_DISPLAY%"$CR"}
     case "$EXPERIMENTAL_DISPLAY" in
         pw6-5201-emulator)
             [ "$PROFILE" = pw6 ] && [ "$FIRMWARE" = 5.20.1 ] ||
@@ -195,7 +236,9 @@ fi
 [ -c /dev/fb0 ] || fail 'The framebuffer is unavailable.'
 [ -r /dev/fb0 ] && [ -w /dev/fb0 ] || fail 'Framebuffer read/write access is required.'
 
-mkdir -p "$DATA_DIR/logs" "$DATA_DIR/fonts"
+if [ ! -d "$DATA_DIR/logs" ] || [ ! -d "$DATA_DIR/fonts" ]; then
+    mkdir -p "$DATA_DIR/logs" "$DATA_DIR/fonts"
+fi
 
 APP_RUNNER_PID=''
 APP_RUNNER_BIRTH=''
@@ -233,6 +276,7 @@ MANAGED_SLEEP_CYCLE=0
 MANAGED_FROZEN=0
 APP_SLEEP_COVER=0
 COVER_SLEEP_SUPPORTED=0
+COVER_SLEEP_DEFERRED=0
 WAKE_PENDING=0
 WAKE_PROBES_REMAINING=0
 PAUSED_WM_IDENTITIES=''
@@ -248,8 +292,11 @@ FRAME_GUARD_FD_OPEN=0
 FRAME_GUARD_LIFETIME_FD_OPEN=0
 FRAME_GUARD_RELAY_PID=''
 FRAME_GUARD_RELAY_BIRTH=''
+FRAME_GUARD_NEEDS_AWAIT=0
 NATIVE_EPDC_MODE=''
 NATIVE_PORTRAIT_CALIBRATION=''
+NATIVE_WM_QUERY_OK=0
+NATIVE_WM_PIDS=''
 NATIVE_THEME_COMMAND_PID=''
 NATIVE_THEME_COMMAND_BIRTH=''
 NATIVE_THEME_COMMAND_SEQUENCE=0
@@ -348,7 +395,12 @@ signal_owned_process() {
 # Display and input ownership always belong to an independent supervisor.
 # Only a Library document keeps its waiting entry alive until recovery ends.
 if [ "${1:-}" != '--detached' ]; then
-    SCRIPT_PATH=$(CDPATH= cd "$(dirname "$0")" && pwd)/$(basename "$0")
+    case "$0" in
+        /*) SCRIPT_DIR=${0%/*}; SCRIPT_BASE=${0##*/}; [ -n "$SCRIPT_DIR" ] || SCRIPT_DIR=/ ;;
+        */*) SCRIPT_DIR=${0%/*}; SCRIPT_BASE=${0##*/} ;;
+        *) SCRIPT_DIR=.; SCRIPT_BASE=$0 ;;
+    esac
+    SCRIPT_PATH=$(CDPATH= cd "$SCRIPT_DIR" && pwd)/$SCRIPT_BASE
     LIBRARY_WORKER_PID=''
     LIBRARY_WORKER_BIRTH=''
     LIBRARY_REGISTERING=1
@@ -506,6 +558,14 @@ write_managed_request() {
 managed_wait_tick() {
     if command -v usleep >/dev/null 2>&1; then
         usleep 20000
+    else
+        sleep 1
+    fi
+}
+
+managed_wait_fast_tick() {
+    if command -v usleep >/dev/null 2>&1; then
+        usleep 4000
     else
         sleep 1
     fi
@@ -673,7 +733,7 @@ capture_frame_guard_window() {
     FRAME_GUARD_WINDOW=$guard_window_id
 }
 
-register_frame_guard() {
+register_frame_guard_processes() {
     [ -x "$APP_DIR/weread-frame-guard" ] && [ -n "$POWER_OWNER_BIRTH" ] || return 1
     rm -f "$LOCK_DIR/frame-guard-ready" "$LOCK_DIR/frame-guard-ready.pending" "$LOCK_DIR/frame-guard-window" "$LOCK_DIR/frame-guard-window.pending" || return 1
     mkfifo "$LOCK_DIR/frame-guard-commands" || return 1
@@ -703,34 +763,74 @@ register_frame_guard() {
     FRAME_GUARD_RELAY_BIRTH=$WRAPPER_CHILD_BIRTH
     { exec 7>&-; } || return 1
     FRAME_GUARD_LIFETIME_FD_OPEN=0
+    return 0
+}
+
+launch_frame_guard() {
+    if [ -n "$FRAME_GUARD_PID" ]; then
+        FRAME_GUARD_NEEDS_AWAIT=0
+        frame_guard_is_current
+        return $?
+    fi
+    begin_owned_registration
+    guard_start_status=0
+    if register_frame_guard_processes; then
+        FRAME_GUARD_NEEDS_AWAIT=1
+    else
+        guard_start_status=$?
+        FRAME_GUARD_NEEDS_AWAIT=0
+    fi
+    finish_owned_registration
+    return "$guard_start_status"
+}
+
+await_frame_guard() {
+    if [ "$FRAME_GUARD_NEEDS_AWAIT" -eq 0 ]; then
+        frame_guard_is_current
+        return $?
+    fi
+    [ -n "$FRAME_GUARD_PID" ] || return 1
     managed_wait_budget 5
     guard_start_checks=$MANAGED_WAIT_BUDGET
+    guard_fast_checks=50
     while [ "$guard_start_checks" -gt 0 ]; do
         owned_child_is_running "$FRAME_GUARD_PID" "$FRAME_GUARD_BIRTH" "$$" || return 1
         if ! frame_guard_command_matches "$FRAME_GUARD_PID"; then
-            managed_wait_tick || return 1
-            guard_start_checks=$((guard_start_checks - 1))
+            if [ "$guard_fast_checks" -gt 0 ] && command -v usleep >/dev/null 2>&1; then
+                guard_fast_checks=$((guard_fast_checks - 1))
+                if [ $((guard_fast_checks % 5)) -eq 0 ]; then
+                    guard_start_checks=$((guard_start_checks - 1))
+                fi
+                usleep 4000 || return 1
+            else
+                managed_wait_tick || return 1
+                guard_start_checks=$((guard_start_checks - 1))
+            fi
             continue
         fi
         frame_guard_is_current || return 1
         if frame_guard_ready_matches 0 0; then
             capture_frame_guard_window || return 1
+            FRAME_GUARD_NEEDS_AWAIT=0
             return 0
         fi
-        managed_wait_tick || return 1
-        guard_start_checks=$((guard_start_checks - 1))
+        if [ "$guard_fast_checks" -gt 0 ] && command -v usleep >/dev/null 2>&1; then
+            guard_fast_checks=$((guard_fast_checks - 1))
+            if [ $((guard_fast_checks % 5)) -eq 0 ]; then
+                guard_start_checks=$((guard_start_checks - 1))
+            fi
+            usleep 4000 || return 1
+        else
+            managed_wait_tick || return 1
+            guard_start_checks=$((guard_start_checks - 1))
+        fi
     done
     launcher_log '%s\n' 'weread: Native frame guard admission was not acknowledged.'
     return 1
 }
 
 start_frame_guard() {
-    if [ -n "$FRAME_GUARD_PID" ]; then frame_guard_is_current; return $?; fi
-    begin_owned_registration
-    guard_start_status=0
-    if register_frame_guard; then :; else guard_start_status=$?; fi
-    finish_owned_registration
-    return "$guard_start_status"
+    launch_frame_guard && await_frame_guard
 }
 
 frame_guard_application_is_frozen() {
@@ -779,6 +879,7 @@ stop_frame_guard() {
             FRAME_GUARD_BIRTH=''
             FRAME_GUARD_WINDOW=''
             FRAME_GUARD_SEQUENCE=0
+            FRAME_GUARD_NEEDS_AWAIT=0
         else
             guard_stop_status=1
         fi
@@ -849,11 +950,10 @@ stop_native_theme_command() {
         esac
         if [ "$native_theme_reap_fast_checks" -gt 0 ]; then
             native_theme_reap_fast_checks=$((native_theme_reap_fast_checks - 1))
-            # Ten short polls consume only the first original 100 ms tick.
             if [ "$native_theme_reap_fast_checks" -eq 0 ]; then
                 native_theme_reap_checks=$((native_theme_reap_checks - 1))
             fi
-            usleep 10000 || native_theme_stop_status=1
+            usleep 2000 || native_theme_stop_status=1
         else
             native_theme_reap_checks=$((native_theme_reap_checks - 1))
             usleep 100000 || native_theme_stop_status=1
@@ -923,7 +1023,7 @@ owned_native_command() {
                 [ "$permission_record" = "$wrapper_pid:$sequence:$token" ] &&
                 { permission_tail=""; ! IFS= read -r permission_tail && [ -z "$permission_tail" ]; }
         } <"$permission"; do
-            usleep 10000
+            usleep 2000
         done
         # Bound capture while the command is running, including a writer that
         # never returns. Keep the small completion records outside this limit.
@@ -944,7 +1044,7 @@ owned_native_command() {
         NATIVE_THEME_COMMAND_BIRTH=$PROCESS_BIRTH
     fi
     native_theme_checks=$NATIVE_THEME_TIMEOUT_TICKS
-    native_theme_fast_checks=10
+    native_theme_fast_checks=75
     native_theme_status=1
     NATIVE_COMMAND_FAILURE=unconfirmed
     native_theme_released=0
@@ -983,12 +1083,12 @@ owned_native_command() {
         fi
         if [ "$native_theme_fast_checks" -gt 0 ]; then
             native_theme_fast_checks=$((native_theme_fast_checks - 1))
-            # Ten short polls consume the first existing 100 ms timeout tick.
-            # Normal queries need not wait an entire display frame for a gate.
-            if [ "$native_theme_fast_checks" -eq 0 ]; then
+            # Seventy-five 4 ms polls consume the first three 100 ms timeout ticks,
+            # avoiding 100 ms quantization delays on normal native queries.
+            if [ $((native_theme_fast_checks % 25)) -eq 0 ]; then
                 native_theme_checks=$((native_theme_checks - 1))
             fi
-            usleep 10000
+            usleep 4000
         else
             native_theme_checks=$((native_theme_checks - 1))
             usleep 100000
@@ -1042,7 +1142,7 @@ query_native_property() {
     NATIVE_PROPERTY_VALUE=$(cat "$LOCK_DIR/native-theme-output" 3>&-) || return 1
 }
 
-configure_cover_sleep() {
+configure_cover_sleep_fallback() {
     # Query the framework once while it is running. Keeping powerd enabled is
     # independent of who supplies its screen-saver image.
     COVER_SLEEP_SUPPORTED=0
@@ -1057,6 +1157,16 @@ configure_cover_sleep() {
         COVER_SLEEP_SUPPORTED=1
     fi
     return 0
+}
+
+configure_cover_sleep() {
+    COVER_SLEEP_SUPPORTED=0
+    COVER_SLEEP_DEFERRED=0
+    if [ -x "$APP_DIR/weread-native-query" ]; then
+        COVER_SLEEP_DEFERRED=1
+        return 0
+    fi
+    configure_cover_sleep_fallback
 }
 
 cover_sleep_can_own_display() {
@@ -1091,12 +1201,16 @@ query_native_processes() {
 capture_native_epdc_mode() {
     NATIVE_EPDC_MODE=''
     NATIVE_PORTRAIT_CALIBRATION=''
+    NATIVE_WM_QUERY_OK=0
+    NATIVE_WM_PIDS=''
     native_theme_supported || return 0
     native_theme_running_wm=0
     if ! query_native_processes awesome; then
         launcher_log '%s\n' 'weread: Native display mode snapshot is unavailable because the process query failed.'
         return 0
     fi
+    NATIVE_WM_QUERY_OK=1
+    NATIVE_WM_PIDS=$NATIVE_PROCESS_IDS
     for native_theme_wm in $NATIVE_PROCESS_IDS; do
         case "$native_theme_wm" in *[!0-9]*|'') continue ;; esac
         case "$(sed -n 's/^State:[[:space:]]*//p' "/proc/$native_theme_wm/status" 2>/dev/null || :)" in
@@ -1323,46 +1437,168 @@ read_stoppable_wm_identity() {
     case "$PROCESS_STATE" in R|S|D|I) ;; *) return 1 ;; esac
 }
 
-take_display() {
-    [ -z "$WM_STOP_PENDING_IDENTITY" ] || return 1
-    # winmgr is hosted by awesome, so query it only before this takeover.
-    capture_native_epdc_mode
-    # Each takeover records its own baseline. A sleep restores that baseline
-    # before the stock screen saver receives display and input control.
-    take_statusbar_running=0
-    take_wm_pids=''
-    if command -v status >/dev/null 2>&1 && command -v stop >/dev/null 2>&1 && command -v start >/dev/null 2>&1; then
-        if ! owned_native_command "$NATIVE_QUERY_OUTPUT_LIMIT" status statusbar; then
-            launcher_log '%s\n' 'weread: Display preparation failed because statusbar state is unavailable.'
-            return 1
+capture_startup_snapshot() {
+    # Returns 0 when the single-process helper supplies a complete snapshot,
+    # 2 when the helper is absent or unavailable so legacy queries may run,
+    # and 1 on an invalid or failed snapshot.
+    SNAPSHOT_WM_PIDS=''
+    SNAPSHOT_COVER_SLEEP=''
+    [ -x "$APP_DIR/weread-native-query" ] || return 2
+    command -v setsid >/dev/null 2>&1 && command -v usleep >/dev/null 2>&1 || return 2
+    snap_with_cover=$1
+    snap_with_theme=0
+    if native_theme_supported; then snap_with_theme=1; fi
+    set -- "$APP_DIR/weread-native-query" --startup-snapshot --device "$PROFILE"
+    if [ "$snap_with_cover" -eq 1 ]; then set -- "$@" --with-cover-sleep; fi
+    if [ "$snap_with_theme" -eq 1 ]; then set -- "$@" --with-native-theme; fi
+    if ! owned_native_command "$NATIVE_QUERY_OUTPUT_LIMIT" "$@"; then
+        if [ "${NATIVE_COMMAND_FAILURE:-}" = command-exit ] &&
+            { [ "${NATIVE_COMMAND_EXIT_STATUS:-}" = 64 ] || [ "${NATIVE_COMMAND_EXIT_STATUS:-}" = 69 ]; }; then
+            return 2
         fi
-        take_statusbar_state=$(cat "$LOCK_DIR/native-theme-output" 3>&-) || return 1
-        case "$take_statusbar_state" in
-            *start/running*) take_statusbar_running=1 ;;
-            *stop/waiting*) ;;
-            *)
-                launcher_log '%s\n' 'weread: Display preparation failed because statusbar state is unknown.'
-                return 1
+        return 1
+    fi
+    snap_wm_state=''
+    snap_wm_pids=''
+    snap_cover=''
+    snap_epdc=''
+    snap_portrait=''
+    snap_lines=0
+    while IFS= read -r snap_line || [ -n "$snap_line" ]; do
+        snap_lines=$((snap_lines + 1))
+        case "$snap_lines:$snap_line" in
+            1:wm_state=*) snap_wm_state=${snap_line#wm_state=} ;;
+            2:wm_pids=*) snap_wm_pids=${snap_line#wm_pids=} ;;
+            3:cover_sleep=*) snap_cover=${snap_line#cover_sleep=} ;;
+            4:epdc=*) snap_epdc=${snap_line#epdc=} ;;
+            5:portrait=*) snap_portrait=${snap_line#portrait=} ;;
+            *) return 1 ;;
+        esac
+    done <"$LOCK_DIR/native-theme-output"
+    [ "$snap_lines" -eq 5 ] || return 1
+    case "$snap_wm_state" in
+        running|stopped|none) ;;
+        *) return 1 ;;
+    esac
+    if [ "$snap_wm_pids" = none ]; then
+        SNAPSHOT_WM_PIDS=''
+    else
+        for snap_pid in $snap_wm_pids; do
+            case "$snap_pid" in *[!0-9]*|''|0) return 1 ;; esac
+        done
+        SNAPSHOT_WM_PIDS=$snap_wm_pids
+    fi
+    if [ "$snap_with_cover" -eq 1 ]; then
+        case "$snap_cover" in
+            0|1) SNAPSHOT_COVER_SLEEP=$snap_cover ;;
+            *) return 1 ;;
+        esac
+    else
+        [ "$snap_cover" = skipped ] || return 1
+    fi
+    NATIVE_EPDC_MODE=''
+    NATIVE_PORTRAIT_CALIBRATION=''
+    if [ "$snap_with_theme" -eq 1 ]; then
+        case "$snap_wm_state" in
+            stopped)
+                launcher_log '%s\n' 'weread: Native display mode snapshot is unavailable because awesome was already stopped.'
+                ;;
+            none)
+                launcher_log '%s\n' 'weread: Native display mode snapshot is unavailable because no running awesome was observed.'
+                ;;
+            running)
+                case "$snap_epdc" in
+                    Y8|Y8INV) NATIVE_EPDC_MODE=$snap_epdc ;;
+                    unknown)
+                        launcher_log '%s\n' 'weread: Native display mode snapshot returned an unknown mode; no mode is published.'
+                        ;;
+                    *)
+                        launcher_log '%s\n' 'weread: Native display mode snapshot read did not complete; no mode is published.'
+                        ;;
+                esac
+                case "$snap_portrait" in
+                    U:[0-3]|D:[0-3]|FIXED:[0-3])
+                        NATIVE_PORTRAIT_CALIBRATION=$snap_portrait
+                        ;;
+                    *)
+                        launcher_log '%s\n' 'weread: Native portrait helper did not confirm a complete sample; keeping fixed orientation.'
+                        ;;
+                esac
                 ;;
         esac
     fi
-    if command -v pidof >/dev/null 2>&1; then
-        if ! query_native_processes awesome; then
-            launcher_log '%s\n' 'weread: Display preparation failed because the process query is unavailable.'
-            return 1
-        fi
-        take_wm_pids=$NATIVE_PROCESS_IDS
+    return 0
+}
+
+take_display() {
+    [ -z "$WM_STOP_PENDING_IDENTITY" ] || return 1
+    take_is_startup=$COVER_SLEEP_DEFERRED
+    COVER_SLEEP_DEFERRED=0
+    # Start frame guard early so its X11 window creation overlaps the startup
+    # snapshot. Admission is awaited before mutating native services.
+    launch_frame_guard || return 1
+
+    take_wm_pids=''
+    take_snapshot_status=0
+    if capture_startup_snapshot "$take_is_startup"; then
+        take_snapshot_status=0
+    else
+        take_snapshot_status=$?
     fi
-    # Finish all baseline queries before changing either native service.
-    start_frame_guard || return 1
-    if [ "$take_statusbar_running" -eq 1 ]; then
-        STATUSBAR_RESTORE_REQUIRED=1
-        if ! owned_native_command "$NATIVE_QUERY_OUTPUT_LIMIT" stop statusbar; then
+    if [ "$take_snapshot_status" -eq 0 ]; then
+        if [ "$take_is_startup" -eq 1 ]; then
+            COVER_SLEEP_SUPPORTED=$SNAPSHOT_COVER_SLEEP
+        fi
+        take_wm_pids=$SNAPSHOT_WM_PIDS
+    elif [ "$take_snapshot_status" -eq 2 ]; then
+        if [ "$take_is_startup" -eq 1 ]; then
+            configure_cover_sleep_fallback
+        fi
+        # winmgr is hosted by awesome, so query it only before this takeover.
+        capture_native_epdc_mode
+        if [ "$NATIVE_WM_QUERY_OK" -eq 1 ]; then
+            take_wm_pids=$NATIVE_WM_PIDS
+        elif command -v pidof >/dev/null 2>&1; then
+            if ! query_native_processes awesome; then
+                launcher_log '%s\n' 'weread: Display preparation failed because the process query is unavailable.'
+                return 1
+            fi
+            take_wm_pids=$NATIVE_PROCESS_IDS
+        fi
+    else
+        launcher_log '%s\n' 'weread: Display preparation failed because the startup snapshot is unavailable.'
+        return 1
+    fi
+
+    await_frame_guard || return 1
+    if command -v status >/dev/null 2>&1 && command -v stop >/dev/null 2>&1 && command -v start >/dev/null 2>&1; then
+        rm -f "$LOCK_DIR/native-statusbar-seen" || return 1
+        take_sb_status=0
+        if owned_native_command "$NATIVE_QUERY_OUTPUT_LIMIT" sh -c 'status statusbar||exit 1;s=$(cat "$2")||exit 1;case "$s" in *start/running*)printf "running\n">"$1"||exit 1;stop statusbar||exit 3;;*stop/waiting*)exit 0;;*)exit 2;;esac' sh "$LOCK_DIR/native-statusbar-seen" "$LOCK_DIR/native-theme-output"; then
+            take_sb_status=0
+        else
+            take_sb_status=$?
+        fi
+        if single_record_matches "$LOCK_DIR/native-statusbar-seen" running; then
+            STATUSBAR_RESTORE_REQUIRED=1
+        fi
+        rm -f "$LOCK_DIR/native-statusbar-seen" || :
+        if [ "$take_sb_status" -eq 0 ]; then
+            if [ "$STATUSBAR_RESTORE_REQUIRED" -eq 1 ]; then
+                STATUSBAR_STOPPED=1
+            fi
+        elif [ "$STATUSBAR_RESTORE_REQUIRED" -eq 1 ]; then
             launcher_log '%s\n' 'weread: Display preparation failed because statusbar stop was not confirmed.'
             return 1
+        elif [ "${NATIVE_COMMAND_FAILURE:-}" = command-exit ] && [ "${NATIVE_COMMAND_EXIT_STATUS:-}" = 2 ]; then
+            launcher_log '%s\n' 'weread: Display preparation failed because statusbar state is unknown.'
+            return 1
+        else
+            launcher_log '%s\n' 'weread: Display preparation failed because statusbar state is unavailable.'
+            return 1
         fi
-        STATUSBAR_STOPPED=1
     fi
+
     for wm_pid in $take_wm_pids; do
         # A previously stopped process must remain stopped after exit.
         read_stoppable_wm_identity "$wm_pid" || continue
@@ -1605,6 +1841,7 @@ power_subscriber() {
     subscriber_permission="$LAUNCH_TOKEN:$subscriber_owner:$subscriber_owner_birth:$subscriber_wrapper:$subscriber_wrapper_birth:$subscriber_pid:$subscriber_birth"
     managed_wait_budget 5
     subscriber_checks=$MANAGED_WAIT_BUDGET
+    subscriber_fast=10
     while :; do
         # The wrapper must remain under the original supervisor until permission
         # is committed. An orphaned pre-exec helper never starts a subscription.
@@ -1625,8 +1862,13 @@ power_subscriber() {
             exec lipc-wait-event -m -s 0 com.lab126.powerd goingToScreenSaver,outOfScreenSaver,exitingScreenSaver,usbConfigured
         fi
         [ "$subscriber_checks" -gt 0 ] || exit 1
-        managed_wait_tick >/dev/null 2>&1 || exit 1
-        subscriber_checks=$((subscriber_checks - 1))
+        if [ "$subscriber_fast" -gt 0 ]; then
+            subscriber_fast=$((subscriber_fast - 1))
+            managed_wait_fast_tick >/dev/null 2>&1 || exit 1
+        else
+            managed_wait_tick >/dev/null 2>&1 || exit 1
+            subscriber_checks=$((subscriber_checks - 1))
+        fi
     done
 }
 
@@ -1817,6 +2059,7 @@ start_power_observer() {
         if capture_power_observer_identity; then
             managed_wait_budget 3
             power_start_checks=$MANAGED_WAIT_BUDGET
+            power_start_fast=10
             while [ "$power_start_checks" -gt 0 ] && [ "$LAUNCH_STARTUP_SIGNAL" -eq 0 ]; do
                 if capture_power_observer_child; then
                     # Store the complete original identity before committing
@@ -1827,6 +2070,7 @@ start_power_observer() {
                         mv -f "$LOCK_DIR/observer-go.pending" "$LOCK_DIR/observer-go"; then
                         managed_wait_budget 5
                         power_stream_checks=$MANAGED_WAIT_BUDGET
+                        power_stream_fast=10
                         power_stream_permission="$LAUNCH_TOKEN:$$:$POWER_OWNER_BIRTH:$EVENT_SOURCE_PID:$EVENT_SOURCE_BIRTH:$EVENT_SOURCE_CHILD_PID:$EVENT_SOURCE_CHILD_BIRTH"
                         while [ "$power_stream_checks" -gt 0 ] && [ "$LAUNCH_STARTUP_SIGNAL" -eq 0 ]; do
                             process_matches "$EVENT_SOURCE_PID" "$EVENT_SOURCE_BIRTH" "$$" &&
@@ -1837,16 +2081,26 @@ start_power_observer() {
                                 power_start_status=0
                                 break
                             fi
-                            managed_wait_tick || break
-                            power_stream_checks=$((power_stream_checks - 1))
+                            if [ "$power_stream_fast" -gt 0 ]; then
+                                power_stream_fast=$((power_stream_fast - 1))
+                                managed_wait_fast_tick || break
+                            else
+                                managed_wait_tick || break
+                                power_stream_checks=$((power_stream_checks - 1))
+                            fi
                         done
                     fi
                     break
                 fi
                 owned_child_has_exited "$EVENT_SOURCE_PID" "$EVENT_SOURCE_BIRTH" "$$" && break
                 process_matches "$EVENT_SOURCE_PID" "$EVENT_SOURCE_BIRTH" "$$" || break
-                managed_wait_tick || break
-                power_start_checks=$((power_start_checks - 1))
+                if [ "$power_start_fast" -gt 0 ]; then
+                    power_start_fast=$((power_start_fast - 1))
+                    managed_wait_fast_tick || break
+                else
+                    managed_wait_tick || break
+                    power_start_checks=$((power_start_checks - 1))
+                fi
             done
         fi
     fi
@@ -2717,7 +2971,7 @@ cleanup() {
     if ! rm -f "$LOCK_DIR/pid" "$LOCK_DIR/power-events" "$LOCK_DIR/nonce" "$LOCK_DIR/generation" "$LOCK_DIR/sleep-request" "$LOCK_DIR/resume-ready" "$LOCK_DIR/ordinary-exit" "$LOCK_DIR/state-open" "$LOCK_DIR/resume-ready.pending" "$LOCK_DIR/ordinary-exit.pending" "$LOCK_DIR/state-open.pending" "$LOCK_DIR/state-open.pending" "$LOCK_DIR/native-wifi-request" "$LOCK_DIR/native-quick-request" "$LOCK_DIR/native-wifi-request.pending" "$LOCK_DIR/native-quick-request.pending" "$LOCK_DIR/native-return" "$LOCK_DIR/native-wifi-available" "$LOCK_DIR/native-quick-available" "$LOCK_DIR/native-baseline" "$LOCK_DIR/native-current" "$LOCK_DIR/native-active-app" "$LOCK_DIR/native-active-view" "$LOCK_DIR/native-return-check" "$LOCK_DIR/application-birth" "$LOCK_DIR/application-owned" "$LOCK_DIR/managed-sleep-available" "$LOCK_DIR/managed-sleep-available.pending" "$LOCK_DIR/managed-sleep-request" "$LOCK_DIR/managed-sleep-request.pending" "$LOCK_DIR/managed-sleep-ready" "$LOCK_DIR/managed-sleep-ready.pending" "$LOCK_DIR/managed-cover-request" "$LOCK_DIR/managed-cover-request.pending" "$LOCK_DIR/managed-cover-ready" "$LOCK_DIR/managed-cover-ready.pending" "$LOCK_DIR/managed-wake-request" "$LOCK_DIR/managed-wake-request.pending" "$LOCK_DIR/managed-wake-ready" "$LOCK_DIR/managed-wake-ready.pending" "$LOCK_DIR/native-epdc-mode" "$LOCK_DIR/native-epdc-mode.pending" "$LOCK_DIR/native-portrait-calibration" "$LOCK_DIR/native-portrait-calibration.pending" "$LOCK_DIR/managed-native-epdc-mode" "$LOCK_DIR/managed-native-epdc-mode.pending" "$LOCK_DIR/managed-native-portrait-calibration" "$LOCK_DIR/managed-native-portrait-calibration.pending" "$LOCK_DIR/native-dark-target" "$LOCK_DIR/native-dark-target.pending" "$LOCK_DIR/native-theme-output" "$LOCK_DIR/native-theme-done" "$LOCK_DIR/native-theme-done.pending"; then
         note_cleanup_failure 'launcher records'
     fi
-    if ! rm -f "$LOCK_DIR/native-theme-go" "$LOCK_DIR/native-theme-go.pending" "$LOCK_DIR/native-portrait-step" "$LOCK_DIR/native-portrait-step.pending"; then note_cleanup_failure 'native theme permission records'; fi
+    if ! rm -f "$LOCK_DIR/native-theme-go" "$LOCK_DIR/native-theme-go.pending" "$LOCK_DIR/native-portrait-step" "$LOCK_DIR/native-portrait-step.pending" "$LOCK_DIR/native-statusbar-seen"; then note_cleanup_failure 'native theme permission records'; fi
     if ! rm -f "$LOCK_DIR/wake-probe-child" "$LOCK_DIR/wake-probe-child.pending"; then note_cleanup_failure 'wake probe records'; fi
     if ! rm -f "$LOCK_DIR/native-theme-available" "$LOCK_DIR/native-theme-available.pending" "$LOCK_DIR/native-theme-request" "$LOCK_DIR/native-theme-request.pending" "$LOCK_DIR/native-theme-result" "$LOCK_DIR/native-theme-result.pending" "$LOCK_DIR/native-theme-ready" "$LOCK_DIR/native-theme-ready.pending" "$LOCK_DIR/native-theme-interrupt" "$LOCK_DIR/native-theme-interrupt.pending" "$LOCK_DIR/native-theme-power-epoch" "$LOCK_DIR/native-theme-power-epoch.pending" "$LOCK_DIR/native-theme-portrait-calibration" "$LOCK_DIR/native-theme-portrait-calibration.pending"; then note_cleanup_failure 'native theme handshake records'; fi
     if rmdir "$LOCK_DIR" 2>/dev/null; then
