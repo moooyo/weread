@@ -89,7 +89,10 @@ fn image(
 }
 
 fn login_flow(jobs: &Jobs) -> LoginFlow {
-    jobs.login.lock().unwrap().clone()
+    let mut guard = jobs.login.lock().unwrap();
+    guard
+        .get_or_insert_with(|| LoginFlow::new().unwrap())
+        .clone()
 }
 
 struct DropProbe(Arc<AtomicUsize>);

@@ -9,6 +9,7 @@ mod image_preparation;
 mod image_processing;
 mod image_raster;
 mod library;
+pub use library::StartupCoverPreloader;
 #[cfg(all(test, target_os = "linux"))]
 mod library_frame_tests;
 mod lighting;
@@ -382,6 +383,8 @@ pub struct App {
     route: Route,
     #[cfg(all(target_os = "linux", any(feature = "kindle", test)))]
     startup_library_pending: bool,
+    deferred_startup_work_pending: bool,
+    startup_cover_preloader: Option<StartupCoverPreloader>,
     history: Vec<Route>,
     prefs: AppPreferences,
     fonts: Vec<FontRecord>,
@@ -515,6 +518,17 @@ impl App {
         platform: Arc<Platform>,
         runtime: &tokio::runtime::Runtime,
     ) -> Result<Rc<RefCell<Self>>> {
+        Self::attach_with_startup(ui, options, platform, runtime, false, None)
+    }
+
+    pub fn attach_with_startup(
+        ui: &AppWindow,
+        options: AppOptions,
+        platform: Arc<Platform>,
+        runtime: &tokio::runtime::Runtime,
+        defer_post_frame_work: bool,
+        startup_cover_preloader: Option<StartupCoverPreloader>,
+    ) -> Result<Rc<RefCell<Self>>> {
         let data_dir = if options.demo {
             options.data_dir.join("demo")
         } else {
@@ -552,12 +566,13 @@ impl App {
             .as_ref()
             .and_then(library::download_account_key);
         store.invalidate_content_ownership(content_owner.as_deref())?;
-        let client = session
-            .filter(|s| s.is_configured())
-            .map(source::WeReadClient::new)
-            .transpose()?;
+        let deferred_session = session.filter(|s| s.is_configured());
         let (sender, events) = mpsc::channel();
-        let jobs = Jobs::new(runtime.handle().clone(), sender, client)?;
+        let jobs = Jobs::new_with_deferred_session(
+            runtime.handle().clone(),
+            sender,
+            deferred_session,
+        )?;
         let mut prefs = store
             .setting::<AppPreferences>("preferences")?
             .unwrap_or_else(|| AppPreferences::for_device(options.profile.is_scribe()));
@@ -607,6 +622,8 @@ impl App {
             route: start,
             #[cfg(all(target_os = "linux", any(feature = "kindle", test)))]
             startup_library_pending: false,
+            deferred_startup_work_pending: defer_post_frame_work,
+            startup_cover_preloader,
             history: vec![],
             reader: ReaderState {
                 book_id: String::new(),
@@ -766,16 +783,31 @@ impl App {
             }
             state.restore_download_notice();
             state.render()?;
-            state.query_reader_light();
-            if configured && !state.force_offline {
-                state.sync_shelf();
+            if !defer_post_frame_work {
+                state.run_post_attach_work()?;
             }
-            if state.route == Route::Login && !state.force_offline {
-                state.begin_login();
-            }
-            state.start_next_download()?;
         }
         Ok(app)
+    }
+
+    pub fn run_deferred_startup_work(&mut self) -> Result<()> {
+        if !self.deferred_startup_work_pending {
+            return Ok(());
+        }
+        self.deferred_startup_work_pending = false;
+        self.run_post_attach_work()
+    }
+
+    fn run_post_attach_work(&mut self) -> Result<()> {
+        self.query_reader_light();
+        if self.jobs.configured() && !self.force_offline {
+            self.sync_shelf();
+        }
+        if self.route == Route::Login && !self.force_offline {
+            self.begin_login();
+        }
+        self.start_next_download()?;
+        Ok(())
     }
 
     fn connect(ui: &AppWindow, state: &Rc<RefCell<Self>>) {

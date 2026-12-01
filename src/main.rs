@@ -538,6 +538,26 @@ fn run(arguments: Arguments) -> Result<()> {
         bail!("This build requires --kindle; the desktop backend is disabled");
     }
 
+    let initial_screen = if arguments.kindle
+        && std::env::var("WEREAD_NATIVE_RETURN").ok().as_deref() == Some("1")
+    {
+        "native-return".to_string()
+    } else if arguments.kindle
+        && std::env::var("WEREAD_RESUME_SESSION").ok().as_deref() == Some("1")
+    {
+        "resume".to_string()
+    } else {
+        arguments.screen.clone()
+    };
+    let cover_preloader = if arguments.kindle && !arguments.demo && initial_screen.is_empty() {
+        Some(weread::app::StartupCoverPreloader::spawn(
+            startup_data_dir.clone(),
+            arguments.device,
+        ))
+    } else {
+        None
+    };
+
     let ui = AppWindow::new().context("Create the application window")?;
     startup_mark("window_created");
     platform::configure_window(ui.window(), &platform)?;
@@ -555,31 +575,34 @@ fn run(arguments: Arguments) -> Result<()> {
         .context("Create background workers")?;
     App::begin_state_open().context("Mark application state initialization")?;
     startup_mark("application_attach_begin");
-    let application = App::attach(
+    let application = App::attach_with_startup(
         &ui,
         AppOptions {
             data_dir,
             profile: arguments.device,
             demo: arguments.demo,
             offline: arguments.offline,
-            initial_screen: if arguments.kindle
-                && std::env::var("WEREAD_NATIVE_RETURN").ok().as_deref() == Some("1")
-            {
-                "native-return".into()
-            } else if arguments.kindle
-                && std::env::var("WEREAD_RESUME_SESSION").ok().as_deref() == Some("1")
-            {
-                "resume".into()
-            } else {
-                arguments.screen
-            },
+            initial_screen,
             fonts: font_records,
         },
         platform.clone(),
         &runtime,
+        arguments.kindle,
+        cover_preloader,
     )
     .context("Open application state")?;
     startup_mark("application_attached");
+    #[cfg(all(feature = "kindle", target_os = "linux"))]
+    if let Some(backend) = _kindle_backend.as_ref() {
+        let deferred_app = Rc::downgrade(&application);
+        backend.on_first_frame_completed(move || {
+            if let Some(app) = deferred_app.upgrade()
+                && let Err(error) = app.borrow_mut().run_deferred_startup_work()
+            {
+                weread::diagnostic!("Deferred startup work failed: {error:#}");
+            }
+        });
+    }
     #[cfg(all(feature = "kindle", target_os = "linux"))]
     if let (Some(backend), Some(request)) = (_kindle_backend.as_ref(), frame_request) {
         application.borrow_mut().arm_startup_library();

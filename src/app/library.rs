@@ -849,12 +849,33 @@ impl App {
             cache_hits.push(path.as_ref().ok().map(Option::is_some));
             paths.push(path.ok().flatten());
         }
-        let path_refs: Vec<Option<&std::path::Path>> =
-            paths.iter().map(|path| path.as_deref()).collect();
-        let covers = slint::Image::load_from_gray8_thumbnails_batch(
-            &path_refs,
-            sleep_screen::COVER_THUMBNAIL_BOUNDS,
-        );
+        let mut preloaded = self
+            .startup_cover_preloader
+            .take()
+            .map(StartupCoverPreloader::finish)
+            .unwrap_or_default();
+        let mut covers: Vec<Option<slint::Image>> = vec![None; page.len()];
+        let mut missing_indices = Vec::new();
+        let mut missing_paths: Vec<Option<&std::path::Path>> = Vec::new();
+        for (index, path) in paths.iter().enumerate() {
+            if let Some(path) = path.as_deref() {
+                if let Some(buffer) = preloaded.remove(path) {
+                    covers[index] = Some(slint::Image::from_rgb8(buffer));
+                    continue;
+                }
+                missing_indices.push(index);
+                missing_paths.push(Some(path));
+            }
+        }
+        if !missing_paths.is_empty() {
+            let decoded = slint::Image::load_from_gray8_thumbnails_batch(
+                &missing_paths,
+                sleep_screen::COVER_THUMBNAIL_BOUNDS,
+            );
+            for (index, cover) in missing_indices.into_iter().zip(decoded) {
+                covers[index] = cover;
+            }
+        }
         let rows = page
             .iter()
             .zip(covers)
@@ -907,6 +928,167 @@ impl App {
         self.schedule_library_covers(page.iter().zip(cache_hits));
         Ok(())
     }
+}
+
+struct CoverPreloadQueue {
+    paths: std::sync::OnceLock<Vec<PathBuf>>,
+    next: std::sync::atomic::AtomicUsize,
+    decoded: std::sync::Mutex<
+        std::collections::HashMap<PathBuf, slint::SharedPixelBuffer<slint::Rgb8Pixel>>,
+    >,
+}
+
+/// Cooperative single-to-dual-core startup cover preloader. A single worker
+/// reads and decodes covers on core 1 while the main thread builds the Slint
+/// window and registers fonts on core 0; when `finish` is called, core 0 helps
+/// drain any remaining covers in parallel before joining the worker.
+pub struct StartupCoverPreloader {
+    queue: Arc<CoverPreloadQueue>,
+    worker: std::thread::JoinHandle<()>,
+}
+
+impl StartupCoverPreloader {
+    pub fn spawn(data_dir: PathBuf, profile: DeviceProfile) -> Self {
+        let queue = Arc::new(CoverPreloadQueue {
+            paths: std::sync::OnceLock::new(),
+            next: std::sync::atomic::AtomicUsize::new(0),
+            decoded: std::sync::Mutex::new(std::collections::HashMap::new()),
+        });
+        let worker_queue = queue.clone();
+        let worker = std::thread::spawn(move || {
+            let paths = discover_startup_library_cover_paths(&data_dir, profile);
+            let _ = worker_queue.paths.set(paths);
+            drain_preload_queue(&worker_queue);
+        });
+        Self { queue, worker }
+    }
+
+    pub fn finish(self) -> std::collections::HashMap<PathBuf, slint::SharedPixelBuffer<slint::Rgb8Pixel>> {
+        if self.queue.paths.get().is_some() {
+            drain_preload_queue(&self.queue);
+        }
+        let _ = self.worker.join();
+        self.queue
+            .decoded
+            .lock()
+            .map(|mut map| std::mem::take(&mut *map))
+            .unwrap_or_default()
+    }
+}
+
+fn discover_startup_library_cover_paths(data_dir: &std::path::Path, profile: DeviceProfile) -> Vec<PathBuf> {
+    use rusqlite::{Connection, OpenFlags};
+
+    let library_db = data_dir.join("library.sqlite");
+    let covers_dir = data_dir.join("covers");
+    let cache_db = covers_dir.join("cache-index.sqlite3");
+    if !library_db.is_file() || !cache_db.is_file() {
+        return Vec::new();
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Ok(lib_conn) = Connection::open_with_flags(&library_db, flags) else {
+        return Vec::new();
+    };
+    let page_limit = profile.cover_page_size() as i64;
+    let mut keys = Vec::with_capacity(page_limit as usize);
+    if let Ok(mut stmt) =
+        lib_conn.prepare("SELECT id, cover_url FROM books WHERE on_shelf != 0 ORDER BY rowid DESC LIMIT ?1")
+        && let Ok(rows) = stmt.query_map([page_limit], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+    {
+        for row in rows.flatten() {
+            if let Some(key) = sleep_screen::thumbnail_key(&row.0, &row.1) {
+                keys.push(key);
+            }
+        }
+    }
+    drop(lib_conn);
+    if keys.is_empty() {
+        return Vec::new();
+    }
+
+    let Ok(cache_conn) = Connection::open_with_flags(&cache_db, flags) else {
+        return Vec::new();
+    };
+    let mut paths = Vec::with_capacity(keys.len());
+    if let Ok(mut stmt) =
+        cache_conn.prepare("SELECT filename FROM cache_entries WHERE key = ?1")
+    {
+        for key in &keys {
+            if let Ok(filename) = stmt.query_row([key.as_str()], |row| row.get::<_, String>(0))
+                && !filename.is_empty()
+                && !filename.contains('/')
+                && !filename.contains('\\')
+                && filename != "."
+                && filename != ".."
+            {
+                let path = covers_dir.join(filename);
+                if path.is_file() {
+                    paths.push(path);
+                }
+            }
+        }
+    }
+    paths
+}
+
+fn decode_bounded_gray8_png(path: &std::path::Path) -> Option<slint::SharedPixelBuffer<slint::Rgb8Pixel>> {
+    use image::ImageDecoder;
+
+    let (max_width, max_height) = sleep_screen::COVER_THUMBNAIL_BOUNDS;
+    let bytes = std::fs::read(path).ok()?;
+    let decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    let (width, height) = decoder.dimensions();
+    if width == 0
+        || height == 0
+        || width > max_width
+        || height > max_height
+        || decoder.color_type() != image::ColorType::L8
+    {
+        return None;
+    }
+    let pixel_count = (width as usize).checked_mul(height as usize)?;
+    if decoder.total_bytes() != pixel_count as u64 {
+        return None;
+    }
+    let mut gray = vec![0u8; pixel_count];
+    decoder.read_image(&mut gray).ok()?;
+    let mut rgb = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(width, height);
+    for (dst, &luma) in rgb.make_mut_slice().iter_mut().zip(&gray) {
+        *dst = slint::Rgb8Pixel {
+            r: luma,
+            g: luma,
+            b: luma,
+        };
+    }
+    Some(rgb)
+}
+
+fn drain_preload_queue(queue: &CoverPreloadQueue) {
+    let Some(paths) = queue.paths.get() else {
+        return;
+    };
+    let mut local = Vec::new();
+    loop {
+        let index = queue.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let Some(path) = paths.get(index) else {
+            break;
+        };
+        if let Some(rgb) = decode_bounded_gray8_png(path) {
+            local.push((path.clone(), rgb));
+        }
+    }
+    if !local.is_empty()
+        && let Ok(mut guard) = queue.decoded.lock()
+    {
+        for (path, rgb) in local {
+            guard.insert(path, rgb);
+        }
+    }
+}
+
+impl App {
 
     #[cfg(all(target_os = "linux", any(feature = "kindle", test)))]
     pub fn arm_startup_library(&mut self) {

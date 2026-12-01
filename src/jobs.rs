@@ -10,7 +10,7 @@ use source::{
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc::Sender,
 };
@@ -517,13 +517,19 @@ struct ActiveDownload {
     abort: Option<AbortHandle>,
 }
 
+enum ClientSlot {
+    None,
+    Deferred(AuthSession),
+    Ready(WeReadClient),
+}
+
 /// Owns one bounded chapter task and any independent metadata requests.
 pub struct Jobs {
     handle: Handle,
     sender: Sender<JobEvent>,
-    client: Arc<Mutex<Option<WeReadClient>>>,
-    anonymous: WeReadClient,
-    login: Mutex<LoginFlow>,
+    client: Arc<Mutex<ClientSlot>>,
+    anonymous: OnceLock<WeReadClient>,
+    login: Mutex<Option<LoginFlow>>,
     account_epoch: Arc<AtomicU64>,
     account_changed: Arc<tokio::sync::Notify>,
     login_epoch: Arc<AtomicU64>,
@@ -546,12 +552,37 @@ impl Jobs {
         sender: Sender<JobEvent>,
         client: Option<WeReadClient>,
     ) -> source::Result<Self> {
-        Ok(Self {
+        let slot = match client {
+            Some(client) => ClientSlot::Ready(client),
+            None => ClientSlot::None,
+        };
+        Ok(Self::from_slot(handle, sender, slot))
+    }
+
+    /// Defer constructing `reqwest::Client` and TLS root stores until the
+    /// first network job runs, while validating persisted session cookies now.
+    pub fn new_with_deferred_session(
+        handle: Handle,
+        sender: Sender<JobEvent>,
+        session: Option<AuthSession>,
+    ) -> source::Result<Self> {
+        let slot = match session {
+            Some(session) => {
+                WeReadClient::validate_session(&session)?;
+                ClientSlot::Deferred(session)
+            }
+            None => ClientSlot::None,
+        };
+        Ok(Self::from_slot(handle, sender, slot))
+    }
+
+    fn from_slot(handle: Handle, sender: Sender<JobEvent>, slot: ClientSlot) -> Self {
+        Self {
             handle,
             sender,
-            client: Arc::new(Mutex::new(client)),
-            anonymous: WeReadClient::new(AuthSession::default())?,
-            login: Mutex::new(LoginFlow::new()?),
+            client: Arc::new(Mutex::new(slot)),
+            anonymous: OnceLock::new(),
+            login: Mutex::new(None),
             account_epoch: Arc::new(AtomicU64::new(0)),
             account_changed: Arc::new(tokio::sync::Notify::new()),
             login_epoch: Arc::new(AtomicU64::new(0)),
@@ -566,7 +597,7 @@ impl Jobs {
             login_requests: Arc::new(Semaphore::new(1)),
             download_token: AtomicU64::new(0),
             download: Arc::new(Mutex::new(None)),
-        })
+        }
     }
 
     pub fn configured(&self) -> bool {
@@ -584,15 +615,22 @@ impl Jobs {
     }
 
     pub fn session(&self) -> Option<AuthSession> {
-        self.client
+        match &*self
+            .client
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .map(WeReadClient::session)
+        {
+            ClientSlot::None => None,
+            ClientSlot::Deferred(session) => Some(session.clone()),
+            ClientSlot::Ready(client) => Some(client.session()),
+        }
     }
 
     pub fn capabilities(&self) -> SourceCapabilities {
-        self.current_client().capabilities()
+        match self.session() {
+            Some(session) => WeReadClient::capabilities_for_session(&session),
+            None => WeReadClient::capabilities_for_session(&AuthSession::default()),
+        }
     }
 
     /// Opportunistic work can defer starting until a later UI tick. Admission
@@ -635,7 +673,7 @@ impl Jobs {
         *self
             .client
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(client);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = ClientSlot::Ready(client);
         Ok(())
     }
 
@@ -647,7 +685,7 @@ impl Jobs {
         *self
             .client
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = ClientSlot::None;
     }
 
     pub fn sync_shelf(&self, request: u64) -> Option<JobEvent> {
@@ -899,7 +937,7 @@ impl Jobs {
         *self
             .login
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = flow.clone();
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(flow.clone());
         self.run_login(
             request,
             flow,
@@ -909,11 +947,28 @@ impl Jobs {
     }
 
     pub fn login_poll(&self, request: u64, uid: String, otp: Option<String>) -> Option<JobEvent> {
-        let flow = self
-            .login
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let flow = {
+            let mut guard = self
+                .login
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = guard.as_ref() {
+                existing.clone()
+            } else {
+                let created = match LoginFlow::new() {
+                    Ok(flow) => flow,
+                    Err(error) => {
+                        return Some(JobEvent::new(
+                            request,
+                            self.account_epoch(),
+                            JobResult::LoginPoll(Err(error)),
+                        ));
+                    }
+                };
+                *guard = Some(created.clone());
+                created
+            }
+        };
         self.run_login(
             request,
             flow,
@@ -979,10 +1034,14 @@ impl Jobs {
     pub fn cancel_login(&self) {
         self.login_epoch.fetch_add(1, Ordering::SeqCst);
         self.login_changed.notify_waiters();
-        self.login
+        if let Some(flow) = self
+            .login
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .cancel();
+            .as_ref()
+        {
+            flow.cancel();
+        }
     }
 
     /// Replace the active task with the default bound. The receiver persists it.
@@ -1217,12 +1276,31 @@ impl Jobs {
         None
     }
 
-    fn current_client(&self) -> WeReadClient {
-        self.client
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn anonymous_client(&self) -> WeReadClient {
+        self.anonymous
+            .get_or_init(|| {
+                WeReadClient::new(AuthSession::default())
+                    .expect("anonymous HTTP client initialization")
+            })
             .clone()
-            .unwrap_or_else(|| self.anonymous.clone())
+    }
+
+    fn current_client(&self) -> WeReadClient {
+        let mut guard = self
+            .client
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &*guard {
+            ClientSlot::Ready(client) => client.clone(),
+            ClientSlot::Deferred(session) => match WeReadClient::new(session.clone()) {
+                Ok(client) => {
+                    *guard = ClientSlot::Ready(client.clone());
+                    client
+                }
+                Err(_) => self.anonymous_client(),
+            },
+            ClientSlot::None => self.anonymous_client(),
+        }
     }
 
     fn run<T, F, Fut>(
@@ -1369,7 +1447,10 @@ mod tests {
     use std::sync::mpsc;
 
     fn login_flow(jobs: &Jobs) -> LoginFlow {
-        jobs.login.lock().unwrap().clone()
+        let mut guard = jobs.login.lock().unwrap();
+        guard
+            .get_or_insert_with(|| LoginFlow::new().unwrap())
+            .clone()
     }
 
     async fn wait_until_released(resource: &std::sync::Weak<()>) {

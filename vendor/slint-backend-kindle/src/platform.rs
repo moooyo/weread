@@ -323,6 +323,7 @@ impl Platform for KindlePlatform {
         // can carry the initial FULL update. Do not submit a blank paper frame.
         let mut initial_scene_pending = true;
         let mut startup_frame = self.callbacks.borrow_mut().startup_frame.take();
+        let mut first_frame_completed = self.callbacks.borrow_mut().first_frame_completed.take();
         self.synchronize_dithering_eligibility(&frame_buffer);
 
         let width = frame_buffer.width as usize;
@@ -734,6 +735,9 @@ impl Platform for KindlePlatform {
                     rotation,
                 );
                 let dirty = renderer.render(&mut rgb_buffer, width);
+                if draw_start.is_some() {
+                    crate::startup_timing::mark("first_application_frame_render_done");
+                }
                 if force_full || observed_frame.is_some() {
                     renderer.set_repaint_buffer_type(RepaintBufferType::ReusedBuffer);
                 }
@@ -798,6 +802,9 @@ impl Platform for KindlePlatform {
                 force_full || mode_changed || observed_frame.is_some(),
                 software_regions,
             );
+            if draw_start.is_some() {
+                crate::startup_timing::mark("first_application_frame_fb_write_done");
+            }
             if force_full || observed_frame.is_some() {
                 if has_raw_images {
                     submit_raw_frame(
@@ -864,10 +871,14 @@ impl Platform for KindlePlatform {
                     None => TransitionDrain::Ready,
                 };
                 presentation_barrier = false;
+                let was_initial = initial_scene_pending;
                 initial_scene_pending = false;
                 post_frame_input.finish_frame(drain, restore_full_frame, &self.managed_sleep);
                 restore_full_frame = false;
                 last_interaction = Instant::now();
+                if was_initial && let Some(callback) = first_frame_completed.take() {
+                    callback();
+                }
             } else if night_mode.changed || written.mode_changed {
                 if has_raw_images {
                     submit_raw_frame(

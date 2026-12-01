@@ -3,6 +3,8 @@
 
 set -eu
 umask 077
+HAS_USLEEP=0
+if command -v usleep >/dev/null 2>&1; then HAS_USLEEP=1; fi
 
 WEREAD_HOME=${WEREAD_HOME:-/mnt/us/weread}
 DISPLAY=${DISPLAY:-:0.0}
@@ -556,7 +558,7 @@ write_managed_request() {
 }
 
 managed_wait_tick() {
-    if command -v usleep >/dev/null 2>&1; then
+    if [ "$HAS_USLEEP" -eq 1 ]; then
         usleep 20000
     else
         sleep 1
@@ -564,7 +566,7 @@ managed_wait_tick() {
 }
 
 managed_wait_fast_tick() {
-    if command -v usleep >/dev/null 2>&1; then
+    if [ "$HAS_USLEEP" -eq 1 ]; then
         usleep 4000
     else
         sleep 1
@@ -572,7 +574,7 @@ managed_wait_fast_tick() {
 }
 
 managed_wait_budget() {
-    if command -v usleep >/dev/null 2>&1; then
+    if [ "$HAS_USLEEP" -eq 1 ]; then
         # Preserve the requested total wait while detecting completion sooner.
         MANAGED_WAIT_BUDGET=$((50 * $1))
     else
@@ -1841,11 +1843,12 @@ power_subscriber() {
     subscriber_permission="$LAUNCH_TOKEN:$subscriber_owner:$subscriber_owner_birth:$subscriber_wrapper:$subscriber_wrapper_birth:$subscriber_pid:$subscriber_birth"
     managed_wait_budget 5
     subscriber_checks=$MANAGED_WAIT_BUDGET
-    subscriber_fast=10
+    subscriber_fast=25
     while :; do
         # The wrapper must remain under the original supervisor until permission
         # is committed. An orphaned pre-exec helper never starts a subscription.
-        [ "$(process_birth "$subscriber_owner" 2>/dev/null || :)" = "$subscriber_owner_birth" ] &&
+        read_process_identity "$subscriber_owner" &&
+            [ "$PROCESS_BIRTH" = "$subscriber_owner_birth" ] &&
             process_matches "$subscriber_wrapper" "$subscriber_wrapper_birth" "$subscriber_owner" &&
             process_matches "$subscriber_pid" "$subscriber_birth" "$subscriber_wrapper" || exit 1
         if [ -f "$LOCK_DIR/observer-go" ] && [ ! -L "$LOCK_DIR/observer-go" ]; then
@@ -2059,7 +2062,7 @@ start_power_observer() {
         if capture_power_observer_identity; then
             managed_wait_budget 3
             power_start_checks=$MANAGED_WAIT_BUDGET
-            power_start_fast=10
+            power_start_fast=25
             while [ "$power_start_checks" -gt 0 ] && [ "$LAUNCH_STARTUP_SIGNAL" -eq 0 ]; do
                 if capture_power_observer_child; then
                     # Store the complete original identity before committing
@@ -2070,7 +2073,7 @@ start_power_observer() {
                         mv -f "$LOCK_DIR/observer-go.pending" "$LOCK_DIR/observer-go"; then
                         managed_wait_budget 5
                         power_stream_checks=$MANAGED_WAIT_BUDGET
-                        power_stream_fast=10
+                        power_stream_fast=25
                         power_stream_permission="$LAUNCH_TOKEN:$$:$POWER_OWNER_BIRTH:$EVENT_SOURCE_PID:$EVENT_SOURCE_BIRTH:$EVENT_SOURCE_CHILD_PID:$EVENT_SOURCE_CHILD_BIRTH"
                         while [ "$power_stream_checks" -gt 0 ] && [ "$LAUNCH_STARTUP_SIGNAL" -eq 0 ]; do
                             process_matches "$EVENT_SOURCE_PID" "$EVENT_SOURCE_BIRTH" "$$" &&
@@ -3039,7 +3042,19 @@ fi
 # Install owned-resource cleanup before publishing the supervisor identity.
 printf '%s\n' "$$" >"$LOCK_DIR/pid"
 command -v lipc-wait-event >/dev/null 2>&1 || fail 'Power event observation is required.'
-LAUNCH_TOKEN=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+LAUNCH_TOKEN=''
+if [ -r /proc/sys/kernel/random/uuid ]; then
+    lt_a='' lt_b='' lt_c='' lt_d='' lt_e='' lt_extra=''
+    if IFS=- read -r lt_a lt_b lt_c lt_d lt_e lt_extra </proc/sys/kernel/random/uuid 2>/dev/null && [ -z "$lt_extra" ]; then
+        case "$lt_a$lt_b$lt_c$lt_d$lt_e" in
+            *[!0-9a-f]*) ;;
+            *) [ "${#lt_a}${#lt_b}${#lt_c}${#lt_d}${#lt_e}" = 844412 ] && LAUNCH_TOKEN="$lt_a$lt_b$lt_c$lt_d$lt_e" ;;
+        esac
+    fi
+fi
+if [ "${#LAUNCH_TOKEN}" -ne 32 ]; then
+    LAUNCH_TOKEN=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+fi
 [ "${#LAUNCH_TOKEN}" -eq 32 ] || fail 'The launcher context token could not be generated.'
 printf '%s\n' "$LAUNCH_TOKEN" >"$LOCK_DIR/nonce"
 mkfifo "$LOCK_DIR/power-events"

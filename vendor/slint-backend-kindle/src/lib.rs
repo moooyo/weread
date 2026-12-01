@@ -73,6 +73,7 @@ pub trait StartupFrameObserver {
 struct UiCallbacks {
     wake: Option<Box<dyn FnMut()>>,
     startup_frame: Option<Box<dyn StartupFrameObserver>>,
+    first_frame_completed: Option<Box<dyn FnOnce()>>,
 }
 
 /// How often to wake from suspend-to-RAM and how long to stay awake afterwards.
@@ -119,6 +120,12 @@ pub struct KindleBackend<State = NoSchedule> {
 impl<State> KindleBackend<State> {
     pub fn observe_startup_frame(&self, observer: impl StartupFrameObserver + 'static) {
         self.callbacks.borrow_mut().startup_frame = Some(Box::new(observer));
+    }
+
+    /// Run a one-shot callback immediately after the initial application frame
+    /// has been rendered and presented to the panel.
+    pub fn on_first_frame_completed(&self, callback: impl FnOnce() + 'static) {
+        self.callbacks.borrow_mut().first_frame_completed = Some(Box::new(callback));
     }
 
     /// Hand off startup resources (opened framebuffer and verified portrait

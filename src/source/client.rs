@@ -925,6 +925,27 @@ pub struct WeReadClient {
 }
 
 impl WeReadClient {
+    pub fn validate_session(auth: &AuthSession) -> Result<()> {
+        validate_cookie_jar(&auth.cookies)
+    }
+
+    pub fn capabilities_for_session(session: &AuthSession) -> SourceCapabilities {
+        SourceCapabilities {
+            catalog: session.has_web_session(),
+            search: session.has_api_key(),
+            chapter_content: session.has_web_session(),
+            remote_progress: session.has_api_key(),
+            statistics: session.has_api_key(),
+            mp_articles: session.has_web_session(),
+            remote_shelf_mutation: false,
+            remote_annotation_write: false,
+            reading_time: session.has_api_key()
+                && session.has_web_session()
+                && super::report::account_key(session).is_some(),
+            chapter_images: session.has_web_session(),
+        }
+    }
+
     pub fn new(auth: AuthSession) -> Result<Self> {
         validate_cookie_jar(&auth.cookies)?;
         Ok(Self {
@@ -958,21 +979,7 @@ impl WeReadClient {
     }
 
     pub fn capabilities(&self) -> SourceCapabilities {
-        let session = self.session();
-        SourceCapabilities {
-            catalog: session.has_web_session(),
-            search: session.has_api_key(),
-            chapter_content: session.has_web_session(),
-            remote_progress: session.has_api_key(),
-            statistics: session.has_api_key(),
-            mp_articles: session.has_web_session(),
-            remote_shelf_mutation: false,
-            remote_annotation_write: false,
-            reading_time: session.has_api_key()
-                && session.has_web_session()
-                && super::report::account_key(&session).is_some(),
-            chapter_images: session.has_web_session(),
-        }
+        Self::capabilities_for_session(&self.session())
     }
 
     pub async fn gateway(&self, api_name: &str, params: Value) -> Result<Value> {
