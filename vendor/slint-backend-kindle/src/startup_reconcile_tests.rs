@@ -193,3 +193,34 @@ fn handed_off_startup_sensor_is_reused_when_still_valid_and_dropped_before_reope
     assert!(Rc::ptr_eq(&direct, &fresh_token));
 }
 
+#[test]
+fn splash_mapping_reconciles_opposite_pose_and_retains_sensor_without_fallback() {
+    for anchor in 0..=3 {
+        for (scanout, holding) in [(Up, Down), (Down, Up)] {
+            let mut reads = 0;
+            let mut confirms = 0;
+            let token = Rc::new(7u8);
+            let (mapping, returned, path) = confirmed_launch_mapping(
+                Some((scanout, anchor)),
+                || {
+                    reads += 1;
+                    Ok(anchor)
+                },
+                || Some((holding, token.clone())),
+                |observer| {
+                    assert!(Rc::ptr_eq(observer, &token));
+                    confirms += 1;
+                    Some(holding)
+                },
+            )
+            .unwrap();
+            assert_eq!(reads, 3);
+            assert_eq!(confirms, 1);
+            assert_eq!(path, LaunchOrientationPath::Reconciled);
+            assert_eq!(mapping.render_offset(), 180);
+            assert!(Rc::ptr_eq(&returned, &token));
+        }
+    }
+}
+
+

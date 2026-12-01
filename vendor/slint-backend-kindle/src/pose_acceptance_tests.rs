@@ -103,8 +103,9 @@ fn launch(inverted: bool, changed_before_loop: bool) -> (PortraitRuntime, OwnedF
                 Some((holding, rotation)),
                 || Ok(rotation),
                 || Some((pose_report(&mut probe, &writer, pressure).into(), ())),
+                |_| None,
             )
-            .map(|(mapping, ())| mapping.render_offset())
+            .map(|(mapping, (), _)| mapping.render_offset())
         },
         || panic!("a matched splash must reuse its orientation"),
         std::convert::identity,

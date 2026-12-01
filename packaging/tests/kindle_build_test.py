@@ -49,8 +49,19 @@ class KindleBuildTests(unittest.TestCase):
         ))
         nodes = {node["id"]: node["features"] for node in metadata["resolve"]["nodes"]}
         for name, expected in (
-            ("weread", {"kindle", "bundled-font-preflight", "startup-orientation-reuse"}),
-            ("slint-backend-kindle", {"startup-orientation-reuse"}),
+            (
+                "weread",
+                {
+                    "kindle",
+                    "bundled-font-preflight",
+                    "startup-orientation-reuse",
+                    "startup-orientation-reconcile",
+                },
+            ),
+            (
+                "slint-backend-kindle",
+                {"startup-orientation-reuse", "startup-orientation-reconcile"},
+            ),
         ):
             with self.subTest(package=name):
                 package_id, = (entry["id"] for entry in metadata["packages"] if entry["name"] == name)

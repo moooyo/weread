@@ -1571,7 +1571,7 @@ pub(crate) fn splash_render_offset(
 ) -> (u32, Option<GyroObserver>) {
     #[cfg(feature = "startup-orientation-reuse")]
     let reuse = || {
-        let (mapping, observer) = confirmed_launch_mapping(
+        let (mapping, observer, path) = confirmed_launch_mapping(
             launch,
             || framebuffer.portrait_rotation(),
             || {
@@ -1579,15 +1579,19 @@ pub(crate) fn splash_render_offset(
                 let pose = observer.current_pose().ok()??;
                 Some((pose.into(), observer))
             },
+            #[cfg(feature = "startup-orientation-reconcile")]
+            |observer| observer.current_pose().ok().flatten().map(Into::into),
+            #[cfg(not(feature = "startup-orientation-reconcile"))]
+            |_| None,
         )?;
-        Some((mapping.render_offset(), Some(observer)))
+        Some(((mapping.render_offset(), Some(observer)), path))
     };
     #[cfg(not(feature = "startup-orientation-reuse"))]
     let reuse = || {
         let _ = (framebuffer, launch);
         None
     };
-    resolve_launch_orientation("splash", reuse, legacy_render_offset, |offset| {
+    resolve_launch_orientation_path("splash", reuse, legacy_render_offset, |offset| {
         (offset, None)
     })
 }
@@ -1612,16 +1616,33 @@ fn confirmed_launch_mapping<Resource>(
     launch: Option<(NativePortraitOrientation, u32)>,
     mut rotation: impl FnMut() -> io::Result<u32>,
     snapshot: impl FnOnce() -> Option<(NativePortraitOrientation, Resource)>,
-) -> Option<(PortraitMapping, Resource)> {
+    confirm: impl FnOnce(&Resource) -> Option<NativePortraitOrientation>,
+) -> Option<(PortraitMapping, Resource, LaunchOrientationPath)> {
     let (scanout, expected_rotation) = launch?;
     if expected_rotation > 3 || rotation().ok()? != expected_rotation {
         return None;
     }
     let (holding, resource) = snapshot()?;
-    if holding != scanout || rotation().ok()? != expected_rotation {
+    let path = if holding == scanout {
+        LaunchOrientationPath::Reused
+    } else {
+        #[cfg(feature = "startup-orientation-reconcile")]
+        {
+            if rotation().ok()? != expected_rotation || confirm(&resource)? != holding {
+                return None;
+            }
+            LaunchOrientationPath::Reconciled
+        }
+        #[cfg(not(feature = "startup-orientation-reconcile"))]
+        {
+            let _ = confirm;
+            return None;
+        }
+    };
+    if rotation().ok()? != expected_rotation {
         return None;
     }
-    Some((PortraitMapping { holding, scanout }, resource))
+    Some((PortraitMapping { holding, scanout }, resource, path))
 }
 
 #[cfg(feature = "startup-orientation-reuse")]
@@ -1678,6 +1699,12 @@ fn confirmed_event_loop_launch<Observer>(
 
 fn legacy_render_offset() -> Result<u32, OrientationQueryError> {
     if !has_accelerometer() {
+        return Err(OrientationQueryError::Unavailable);
+    }
+    // Under the managed launcher, awesome (which hosts com.lab126.winmgr) is
+    // already SIGSTOP'd before the application starts; querying it over LIPC
+    // can only hang until ORIENTATION_TIMEOUT (500 ms).
+    if std::env::var_os("WEREAD_LAUNCH_CONTEXT_DIR").is_some() {
         return Err(OrientationQueryError::Unavailable);
     }
     let mut command = Command::new("lipc-get-prop");
@@ -2736,8 +2763,9 @@ mod startup_orientation_reuse_tests {
                                 Ok(rotation)
                             },
                             || Some((direction, ())),
+                            |_| None,
                         )
-                        .map(|(mapping, ())| mapping.render_offset())
+                        .map(|(mapping, (), _)| mapping.render_offset())
                     },
                     || panic!("A confirmed splash does not need winmgr"),
                     std::convert::identity,
@@ -2786,7 +2814,18 @@ mod startup_orientation_reuse_tests {
             (anchor, None, Some(Up), Some(3), 1, 0),
             (anchor, Some(1), Some(Up), Some(1), 1, 0),
             (anchor, Some(3), None, Some(3), 1, 1),
-            (anchor, Some(3), Some(Down), Some(3), 1, 1),
+            (
+                anchor,
+                Some(3),
+                Some(Down),
+                Some(3),
+                if cfg!(feature = "startup-orientation-reconcile") {
+                    2
+                } else {
+                    1
+                },
+                1,
+            ),
             (anchor, Some(3), Some(Up), None, 2, 1),
             (anchor, Some(3), Some(Up), Some(0), 2, 1),
         ] {
@@ -2810,8 +2849,9 @@ mod startup_orientation_reuse_tests {
                             poses += 1;
                             pose.map(|direction| (direction, ()))
                         },
+                        |_| None,
                     )
-                    .map(|(mapping, ())| mapping.render_offset())
+                    .map(|(mapping, (), _)| mapping.render_offset())
                 },
                 || {
                     queries += 1;
