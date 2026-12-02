@@ -564,7 +564,7 @@ fn run(arguments: Arguments) -> Result<()> {
     platform::configure_window(ui.window(), &platform)?;
     let defer_secondary_fonts = arguments.kindle && initial_screen.is_empty();
     let (mut font_records, deferred_fonts) =
-        initialize_startup_fonts(&ui, fonts, data_dir.clone())?;
+        initialize_startup_fonts(&ui, fonts, data_dir.clone(), arguments.kindle)?;
     let deferred_fonts = if defer_secondary_fonts {
         Some(deferred_fonts)
     } else {
@@ -924,6 +924,7 @@ fn prepare_font_after_read(bytes: Arc<Vec<u8>>, budget: &mut FontBudget) -> Resu
     prepare_font_payload(bytes, None, None, budget)
 }
 
+#[cfg(test)]
 fn prepare_bundled_font(bytes: &'static [u8], budget: &mut FontBudget) -> Result<PreparedFont> {
     budget.record_read(bytes.len())?;
     prepare_font_payload(
@@ -1213,6 +1214,7 @@ fn register_font_data(bytes: Arc<Vec<u8>>, budget: &mut FontBudget) -> Result<Pr
     Ok(font)
 }
 
+#[cfg(test)]
 fn register_bundled_font_data(
     bytes: &'static [u8],
     budget: &mut FontBudget,
@@ -1222,25 +1224,77 @@ fn register_bundled_font_data(
     Ok(font)
 }
 
-fn register_bundled_weight(
-    bytes: &'static [u8],
-    family: &str,
-    weight: f32,
-    budget: &mut FontBudget,
-) -> Result<(PreparedFont, RegisteredFace)> {
-    let font = prepare_bundled_font(bytes, budget)?;
-    let face = font
-        .faces
+fn lookup_preloaded_sans_regular() -> Option<RegisteredFace> {
+    let mut shared = slint::fontique_010::shared_collection();
+    let family_id = shared
+        .generic_families(fontique::GenericFamily::SansSerif)
+        .next()?;
+    let family_name = shared.family_name(family_id)?.to_owned();
+    let family = shared.family(family_id)?;
+    let font = family
+        .fonts()
         .iter()
-        .find(|face| face.family == family && face.weight == weight)
-        .cloned()
-        .with_context(|| {
-            format!(
-                "The bundled {family} weight {weight} did not register under its typographic family"
-            )
-        })?;
-    publish_font(&font, budget);
-    Ok((font, face))
+        .find(|font| (font.weight().value() - 400.0).abs() < 1.0)?;
+    Some(RegisteredFace {
+        family: family_name,
+        index: font.index(),
+        weight: font.weight().value(),
+    })
+}
+
+/// Register a compile-time bundled font directly into Fontique's shared
+/// collection in a single pass, avoiding a throwaway temporary collection and
+/// deferring `TextMetrics` construction until after the first Library frame.
+fn register_bundled_font_direct(
+    bytes: &'static [u8],
+    expected_family: Option<&str>,
+    expected_weight: f32,
+) -> Result<RegisteredFace> {
+    let mut shared = slint::fontique_010::shared_collection();
+    let registered = shared.register_fonts(fontique::Blob::new(Arc::new(bytes)), None);
+    for (family_id, fonts) in registered {
+        let Some(family) = shared.family_name(family_id) else {
+            continue;
+        };
+        if expected_family.is_some_and(|expected| expected != family) {
+            continue;
+        }
+        if let Some(font) = fonts
+            .iter()
+            .find(|font| (font.weight().value() - expected_weight).abs() < 1.0)
+        {
+            return Ok(RegisteredFace {
+                family: family.to_owned(),
+                index: font.index(),
+                weight: font.weight().value(),
+            });
+        }
+    }
+    bail!(
+        "The bundled font weight {expected_weight} did not register under {}",
+        expected_family.unwrap_or("its typographic family")
+    )
+}
+
+fn charge_bundled_font_admission(bytes: &'static [u8], budget: &mut FontBudget) -> Result<()> {
+    budget.record_read(bytes.len())?;
+    let raw_faces = font_face_count(bytes)?;
+    budget.reserve_font(bytes.len(), raw_faces)?;
+    let precomputed = bundled_cff_charge(bytes);
+    for index in 0..raw_faces {
+        owned_ttf_parser::Face::parse(bytes, index as u32)
+            .map_err(|error| anyhow!("The font face is invalid: {error}"))?;
+        admit_font_axes(bytes, index as u32)?;
+        admit_font_names(bytes, index as u32, budget)?;
+        if index == 0
+            && let Some(charge) = precomputed
+        {
+            glyph_budget::admit_font_glyphs_with_cff(bytes, 0, budget, Some(charge))?;
+        } else {
+            glyph_budget::admit_font_glyphs(bytes, index as u32, budget)?;
+        }
+    }
+    Ok(())
 }
 
 fn registered_metrics(font: &PreparedFont, face: &RegisteredFace) -> Result<TextMetrics> {
@@ -1250,44 +1304,90 @@ fn registered_metrics(font: &PreparedFont, face: &RegisteredFace) -> Result<Text
         .context("Registered font has no prepared metrics")
 }
 
+fn static_bundled_metrics(bytes: &'static [u8], face_index: u32) -> Result<TextMetrics> {
+    TextMetrics::from_static_font(bytes, face_index).map_err(|error| anyhow!(error))
+}
+
 struct DeferredFontRegistration {
     fonts: BundledFonts,
+    sans_family: String,
     serif_family: String,
+    sans_regular_index: u32,
+    sans_bold_index: u32,
+    serif_bold_index: u32,
     data_dir: PathBuf,
     budget: FontBudget,
 }
 
 impl DeferredFontRegistration {
     fn complete(mut self, records: &mut Vec<FontRecord>) -> Result<()> {
-        let (serif_regular_font, serif_regular) = register_bundled_weight(
-            self.fonts.serif_regular,
-            &self.serif_family,
-            400.0,
-            &mut self.budget,
-        )?;
-        let (serif_light_font, serif_light) = register_bundled_weight(
-            self.fonts.serif_light,
-            &self.serif_family,
-            300.0,
-            &mut self.budget,
-        )?;
-        let (serif_medium_font, serif_medium) = register_bundled_weight(
-            self.fonts.serif_medium,
-            &self.serif_family,
+        // Account for the three startup bundled fonts in the shared FontBudget
+        // before admitting custom user fonts, and build their TextMetrics off
+        // the first-frame critical path.
+        charge_bundled_font_admission(self.fonts.sans_regular, &mut self.budget)?;
+        charge_bundled_font_admission(self.fonts.sans_bold, &mut self.budget)?;
+        charge_bundled_font_admission(self.fonts.serif_bold, &mut self.budget)?;
+        let sans_regular_metrics =
+            static_bundled_metrics(self.fonts.sans_regular, self.sans_regular_index)?;
+        let sans_bold_metrics = static_bundled_metrics(self.fonts.sans_bold, self.sans_bold_index)?;
+        let serif_bold_metrics =
+            static_bundled_metrics(self.fonts.serif_bold, self.serif_bold_index)?;
+
+        // Register deferred bundled weights directly into the shared Fontique
+        // collection (Sans Medium 500 + Serif Light/Regular/Medium 300/400/500).
+        charge_bundled_font_admission(self.fonts.sans_medium, &mut self.budget)?;
+        let sans_medium = register_bundled_font_direct(
+            self.fonts.sans_medium,
+            Some(&self.sans_family),
             500.0,
-            &mut self.budget,
         )?;
-        let serif_regular_metrics = registered_metrics(&serif_regular_font, &serif_regular)?;
+        let sans_medium_metrics = static_bundled_metrics(self.fonts.sans_medium, sans_medium.index)?;
+
+        charge_bundled_font_admission(self.fonts.serif_regular, &mut self.budget)?;
+        let serif_regular = register_bundled_font_direct(
+            self.fonts.serif_regular,
+            Some(&self.serif_family),
+            400.0,
+        )?;
+        let serif_regular_metrics =
+            static_bundled_metrics(self.fonts.serif_regular, serif_regular.index)?;
+
+        charge_bundled_font_admission(self.fonts.serif_light, &mut self.budget)?;
+        let serif_light = register_bundled_font_direct(
+            self.fonts.serif_light,
+            Some(&self.serif_family),
+            300.0,
+        )?;
+        let serif_light_metrics = static_bundled_metrics(self.fonts.serif_light, serif_light.index)?;
+
+        charge_bundled_font_admission(self.fonts.serif_medium, &mut self.budget)?;
+        let serif_medium = register_bundled_font_direct(
+            self.fonts.serif_medium,
+            Some(&self.serif_family),
+            500.0,
+        )?;
+        let serif_medium_metrics =
+            static_bundled_metrics(self.fonts.serif_medium, serif_medium.index)?;
+
         let song = records
             .iter_mut()
             .find(|record| record.id == "song")
             .context("Bundled Song font record is missing")?;
         song.metrics = serif_regular_metrics.clone();
-        song.weights
-            .insert(300, registered_metrics(&serif_light_font, &serif_light)?);
+        song.weights.insert(300, serif_light_metrics);
         song.weights.insert(400, serif_regular_metrics);
-        song.weights
-            .insert(500, registered_metrics(&serif_medium_font, &serif_medium)?);
+        song.weights.insert(500, serif_medium_metrics);
+        song.weights.insert(700, serif_bold_metrics);
+
+        let hei = records
+            .iter_mut()
+            .find(|record| record.id == "hei")
+            .context("Bundled Hei font record is missing")?;
+        hei.metrics = sans_regular_metrics.clone();
+        hei.weights.insert(400, sans_regular_metrics);
+        hei.weights.insert(500, sans_medium_metrics);
+        hei.weights.insert(700, sans_bold_metrics);
+
         load_custom_fonts(&self.data_dir.join("fonts"), records, &mut self.budget)?;
         Ok(())
     }
@@ -1297,29 +1397,25 @@ fn initialize_startup_fonts(
     ui: &AppWindow,
     fonts: BundledFonts,
     data_dir: PathBuf,
+    sans_regular_preloaded: bool,
 ) -> Result<(Vec<FontRecord>, DeferredFontRegistration)> {
     // The software renderer reads this same shared Fontique collection.
-    // Library startup only renders Sans (400/500/700) and Serif Bold (700), so
-    // secondary Serif reading weights and user custom fonts can complete after
-    // the first Library frame is submitted.
-    let mut budget = FontBudget::default();
-    let sans_font = register_bundled_font_data(fonts.sans_regular, &mut budget)?;
-    let serif_bold_font = register_bundled_font_data(fonts.serif_bold, &mut budget)?;
-    let sans = sans_font
-        .faces
-        .first()
-        .context("Bundled Sans font has no face")?;
-    let serif_bold = serif_bold_font
-        .faces
-        .iter()
-        .find(|face| face.weight == 700.0)
-        .context("Bundled Serif Bold font has no 700 weight face")?;
-    let (sans_medium_font, sans_medium) =
-        register_bundled_weight(fonts.sans_medium, &sans.family, 500.0, &mut budget)?;
-    let (sans_bold_font, sans_bold) =
-        register_bundled_weight(fonts.sans_bold, &sans.family, 700.0, &mut budget)?;
-    let sans_metrics = registered_metrics(&sans_font, sans)?;
-    let serif_bold_metrics = registered_metrics(&serif_bold_font, serif_bold)?;
+    // On Kindle, SlintContext already registered `fonts.sans_regular` as the
+    // default SansSerif family, so we reuse it directly without re-parsing.
+    // Library startup only needs Sans (400/700) and Serif Bold (700); Sans
+    // Medium (500), secondary Serif weights, TextMetrics construction, budget
+    // accounting, and user custom fonts complete right after the first Library
+    // frame is submitted.
+    let sans = if sans_regular_preloaded {
+        match lookup_preloaded_sans_regular() {
+            Some(face) => face,
+            None => register_bundled_font_direct(fonts.sans_regular, None, 400.0)?,
+        }
+    } else {
+        register_bundled_font_direct(fonts.sans_regular, None, 400.0)?
+    };
+    let sans_bold = register_bundled_font_direct(fonts.sans_bold, Some(&sans.family), 700.0)?;
+    let serif_bold = register_bundled_font_direct(fonts.serif_bold, None, 700.0)?;
     ui.global::<Theme>().set_ui_font(sans.family.clone().into());
     ui.global::<Theme>()
         .set_serif_font(serif_bold.family.clone().into());
@@ -1328,8 +1424,8 @@ fn initialize_startup_fonts(
             id: "song".into(),
             label: i18n::text("song_font"),
             family: serif_bold.family.clone(),
-            metrics: serif_bold_metrics.clone(),
-            weights: BTreeMap::from([(700, serif_bold_metrics)]),
+            metrics: TextMetrics::default(),
+            weights: BTreeMap::new(),
             available: true,
         },
         FontRecord {
@@ -1344,20 +1440,20 @@ fn initialize_startup_fonts(
             id: "hei".into(),
             label: i18n::text("hei_font"),
             family: sans.family.clone(),
-            metrics: sans_metrics.clone(),
-            weights: BTreeMap::from([
-                (400, sans_metrics),
-                (500, registered_metrics(&sans_medium_font, &sans_medium)?),
-                (700, registered_metrics(&sans_bold_font, &sans_bold)?),
-            ]),
+            metrics: TextMetrics::default(),
+            weights: BTreeMap::new(),
             available: true,
         },
     ];
     let deferred = DeferredFontRegistration {
         fonts,
-        serif_family: serif_bold.family.clone(),
+        sans_family: sans.family,
+        serif_family: serif_bold.family,
+        sans_regular_index: sans.index,
+        sans_bold_index: sans_bold.index,
+        serif_bold_index: serif_bold.index,
         data_dir,
-        budget,
+        budget: FontBudget::default(),
     };
     Ok((records, deferred))
 }

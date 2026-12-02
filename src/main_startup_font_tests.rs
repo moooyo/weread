@@ -178,23 +178,26 @@ fn startup_font_registration_defers_secondary_serif_weights_until_completion() {
     let directory = tempfile::tempdir().unwrap();
     let fonts = BundledFonts::load().unwrap();
     let (mut records, deferred) =
-        initialize_startup_fonts(&ui, fonts, directory.path().to_path_buf()).unwrap();
+        initialize_startup_fonts(&ui, fonts, directory.path().to_path_buf(), false).unwrap();
     assert_eq!(
         (
             deferred.budget.shared_registrations,
             deferred.budget.temporary_registrations,
             deferred.budget.metric_copies
         ),
-        (4, 4, 4)
+        (0, 0, 0)
     );
     let song = records.iter().find(|record| record.id == "song").unwrap();
-    assert_eq!(
-        song.weights.keys().copied().collect::<Vec<_>>(),
-        vec![700]
-    );
+    assert!(song.weights.is_empty());
     assert_eq!(
         ui.global::<Theme>().get_serif_font().as_str(),
         song.family.as_str()
+    );
+    let hei = records.iter().find(|record| record.id == "hei").unwrap();
+    assert!(hei.weights.is_empty());
+    assert_eq!(
+        ui.global::<Theme>().get_ui_font().as_str(),
+        hei.family.as_str()
     );
     deferred.complete(&mut records).unwrap();
     let song = records.iter().find(|record| record.id == "song").unwrap();
@@ -207,4 +210,7 @@ fn startup_font_registration_defers_secondary_serif_weights_until_completion() {
         hei.weights.keys().copied().collect::<Vec<_>>(),
         vec![400, 500, 700]
     );
+    // Verify real static font metrics were installed for both Reader families.
+    assert!(song.metrics.measure("中文测试", 24.0) > 0.0);
+    assert!(hei.metrics.measure("中文测试", 24.0) > 0.0);
 }
