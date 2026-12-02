@@ -1961,6 +1961,65 @@ class LauncherLifecycleTests(unittest.TestCase):
         self.assertIsNone(awesome.poll())
         self.assertNotEqual(self.process_state(awesome.pid), "T")
 
+    def test_startup_snapshot_overlaps_statusbar_takeover_and_restores_on_late_failure(self):
+        awesome = self.native_portrait_fixture()
+        self.frame_guard_fixture(TEST_FRAME_GUARD_SHARED_TRACE="1")
+        rendezvous = self.root / "statusbar-stopped"
+        self.env["TEST_STATUSBAR_RENDEZVOUS"] = str(rendezvous)
+        self.script(
+            self.bin / "stop",
+            'printf "stop:%s\\n" "$1" >>"$TEST_TRACE"\n'
+            'if [ "$1" = statusbar ]; then : >"$TEST_STATUSBAR_RENDEZVOUS"; fi\n',
+        )
+        helper = self.home / "app" / "weread-native-query"
+        helper.write_text(textwrap.dedent(r'''
+            #!/usr/bin/env python3
+            import os
+            from pathlib import Path
+            import sys
+            import time
+
+            rendezvous = Path(os.environ["TEST_STATUSBAR_RENDEZVOUS"])
+            deadline = time.monotonic() + 2.0
+            while not rendezvous.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            if not rendezvous.exists():
+                sys.stderr.write("snapshot did not overlap statusbar stop\n")
+                raise SystemExit(2)
+            if os.environ.get("TEST_SNAPSHOT_FAIL_LATE") == "1":
+                raise SystemExit(1)
+            pid = os.environ["TEST_AWESOME_PID"]
+            sys.stdout.write(
+                f"wm_state=running\nwm_pids={pid}\ncover_sleep=1\nepdc=Y8\nportrait=U:0\n"
+            )
+            raise SystemExit(0)
+        ''').lstrip())
+        helper.chmod(0o755)
+
+        def drive(supervisor):
+            self.wait_for_managed_application()
+            self.wait_for_frame_guard(supervisor)
+            self.assertTrue(rendezvous.exists())
+            self.assertEqual(self.process_state(awesome.pid), "T")
+            supervisor.send_signal(signal.SIGTERM)
+
+        status, _, error = self.run_launcher(drive)
+        self.assertEqual(status, 143, error)
+        self.assert_frame_guards_reaped(1)
+        self.assert_native_theme_restored(awesome)
+
+        rendezvous.unlink()
+        self.env["TEST_SNAPSHOT_FAIL_LATE"] = "1"
+        status, _, error = self.run_launcher()
+        self.assertEqual(status, 1, error)
+        self.assertIn("startup snapshot is unavailable", error)
+        self.assertIn("stop:statusbar", self.trace())
+        self.assertIn("start:statusbar", self.trace())
+        self.assert_frame_guards_reaped(2)
+        self.assertFalse((self.root / "lock").exists())
+        self.assertIsNone(awesome.poll())
+        self.assertNotEqual(self.process_state(awesome.pid), "T")
+
     def native_portrait_capture_groups(self):
         groups = []
         for entry in self.native_portrait_commands():

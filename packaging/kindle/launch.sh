@@ -302,6 +302,12 @@ NATIVE_WM_PIDS=''
 NATIVE_THEME_COMMAND_PID=''
 NATIVE_THEME_COMMAND_BIRTH=''
 NATIVE_THEME_COMMAND_SEQUENCE=0
+NATIVE_SNAPSHOT_COMMAND_PID=''
+NATIVE_SNAPSHOT_COMMAND_BIRTH=''
+NATIVE_SNAPSHOT_COMMAND_SEQUENCE=0
+NATIVE_SNAPSHOT_EXIT_STATUS=''
+NATIVE_SNAPSHOT_FAILURE=''
+NATIVE_SNAPSHOT_OUTPUT_LIMIT=4096
 NATIVE_THEME_TIMEOUT_TICKS=30
 NATIVE_COMMAND_EXIT_STATUS=''
 NATIVE_COMMAND_FAILURE=''
@@ -797,24 +803,13 @@ await_frame_guard() {
     guard_fast_checks=50
     while [ "$guard_start_checks" -gt 0 ]; do
         owned_child_is_running "$FRAME_GUARD_PID" "$FRAME_GUARD_BIRTH" "$$" || return 1
-        if ! frame_guard_command_matches "$FRAME_GUARD_PID"; then
-            if [ "$guard_fast_checks" -gt 0 ] && command -v usleep >/dev/null 2>&1; then
-                guard_fast_checks=$((guard_fast_checks - 1))
-                if [ $((guard_fast_checks % 5)) -eq 0 ]; then
-                    guard_start_checks=$((guard_start_checks - 1))
-                fi
-                usleep 4000 || return 1
-            else
-                managed_wait_tick || return 1
-                guard_start_checks=$((guard_start_checks - 1))
+        if [ -f "$LOCK_DIR/frame-guard-ready" ] && frame_guard_command_matches "$FRAME_GUARD_PID"; then
+            frame_guard_is_current || return 1
+            if frame_guard_ready_matches 0 0; then
+                capture_frame_guard_window || return 1
+                FRAME_GUARD_NEEDS_AWAIT=0
+                return 0
             fi
-            continue
-        fi
-        frame_guard_is_current || return 1
-        if frame_guard_ready_matches 0 0; then
-            capture_frame_guard_window || return 1
-            FRAME_GUARD_NEEDS_AWAIT=0
-            return 0
         fi
         if [ "$guard_fast_checks" -gt 0 ] && command -v usleep >/dev/null 2>&1; then
             guard_fast_checks=$((guard_fast_checks - 1))
@@ -922,6 +917,200 @@ native_theme_supported() {
         command -v setsid >/dev/null 2>&1 &&
         command -v usleep >/dev/null 2>&1 &&
         command -v pidof >/dev/null 2>&1
+}
+
+native_snapshot_group_is_owned() {
+    [ -n "$NATIVE_SNAPSHOT_COMMAND_PID" ] && [ -n "$NATIVE_SNAPSHOT_COMMAND_BIRTH" ] || return 1
+    process_matches "$NATIVE_SNAPSHOT_COMMAND_PID" "$NATIVE_SNAPSHOT_COMMAND_BIRTH" "$$" || return 1
+    [ "$PROCESS_GROUP:$PROCESS_SESSION" = "$NATIVE_SNAPSHOT_COMMAND_PID:$NATIVE_SNAPSHOT_COMMAND_PID" ]
+}
+
+stop_startup_snapshot_command() {
+    native_snap_stop_status=0
+    if native_snapshot_group_is_owned; then
+        kill -KILL "-$NATIVE_SNAPSHOT_COMMAND_PID" 2>/dev/null ||
+            signal_owned_process "$NATIVE_SNAPSHOT_COMMAND_PID" "$NATIVE_SNAPSHOT_COMMAND_BIRTH" "$$" KILL || :
+    fi
+    native_snap_reap_checks=10
+    native_snap_reap_fast_checks=10
+    while native_snapshot_group_is_owned &&
+        [ "$native_snap_reap_checks" -gt 0 ]; do
+        case "$PROCESS_STATE" in
+            Z|X|x|'') break ;;
+        esac
+        if [ "$native_snap_reap_fast_checks" -gt 0 ]; then
+            native_snap_reap_fast_checks=$((native_snap_reap_fast_checks - 1))
+            if [ "$native_snap_reap_fast_checks" -eq 0 ]; then
+                native_snap_reap_checks=$((native_snap_reap_checks - 1))
+            fi
+            usleep 2000 || native_snap_stop_status=1
+        else
+            native_snap_reap_checks=$((native_snap_reap_checks - 1))
+            usleep 100000 || native_snap_stop_status=1
+        fi
+    done
+    if [ -n "$NATIVE_SNAPSHOT_COMMAND_PID" ]; then
+        if [ ! -d "/proc/$NATIVE_SNAPSHOT_COMMAND_PID" ] ||
+            { native_snapshot_group_is_owned &&
+              [ "$PROCESS_STATE" = Z ]; }; then
+            wait "$NATIVE_SNAPSHOT_COMMAND_PID" 2>/dev/null || :
+        fi
+    fi
+    NATIVE_SNAPSHOT_COMMAND_PID=''
+    NATIVE_SNAPSHOT_COMMAND_BIRTH=''
+    return "$native_snap_stop_status"
+}
+
+start_startup_snapshot_command() {
+    NATIVE_SNAPSHOT_EXIT_STATUS=''
+    NATIVE_SNAPSHOT_FAILURE=preparation
+    NATIVE_SNAPSHOT_OUTPUT_LIMIT=$1
+    shift
+    case "$NATIVE_SNAPSHOT_OUTPUT_LIMIT" in *[!0-9]*|'') return 1 ;; esac
+    [ "$NATIVE_SNAPSHOT_OUTPUT_LIMIT" -gt 0 ] && [ "$NATIVE_SNAPSHOT_OUTPUT_LIMIT" -le "$NATIVE_WINDOW_OUTPUT_LIMIT" ] || return 1
+    command -v setsid >/dev/null 2>&1 && command -v usleep >/dev/null 2>&1 || return 1
+    if ! rm -f "$LOCK_DIR/native-snapshot-output" "$LOCK_DIR/native-snapshot-done" "$LOCK_DIR/native-snapshot-done.pending" "$LOCK_DIR/native-snapshot-go" "$LOCK_DIR/native-snapshot-go.pending"; then
+        return 1
+    fi
+    NATIVE_SNAPSHOT_COMMAND_SEQUENCE=$((NATIVE_SNAPSHOT_COMMAND_SEQUENCE + 1))
+    setsid sh -c '
+        completed=$1
+        permission=$2
+        sequence=$3
+        token=$4
+        file_blocks=$5
+        shift 5
+        wrapper_pid=$$
+        (
+            IFS= read -r watchdog_stat </proc/self/stat || exit 1
+            watchdog_pid=${watchdog_stat%% *}
+            watchdog_tail=${watchdog_stat##*) }
+            set -- $watchdog_tail
+            [ "$#" -ge 20 ] && [ "$3:$4" = "$wrapper_pid:$wrapper_pid" ] || exit 1
+            shift 19
+            watchdog_birth=$1
+            sleep 6
+            IFS= read -r watchdog_stat </proc/self/stat || exit 1
+            [ "${watchdog_stat%% *}" = "$watchdog_pid" ] || exit 1
+            watchdog_tail=${watchdog_stat##*) }
+            set -- $watchdog_tail
+            [ "$#" -ge 20 ] && [ "$3:$4" = "$wrapper_pid:$wrapper_pid" ] || exit 1
+            shift 19
+            [ "$1" = "$watchdog_birth" ] || exit 1
+            kill -KILL "-$wrapper_pid" 2>/dev/null || exit 1
+        ) &
+        until [ -f "$permission" ] && [ ! -L "$permission" ] && {
+            IFS= read -r permission_record &&
+                [ "$permission_record" = "$wrapper_pid:$sequence:$token" ] &&
+                { permission_tail=""; ! IFS= read -r permission_tail && [ -z "$permission_tail" ]; }
+        } <"$permission"; do
+            usleep 2000
+        done
+        if (ulimit -f "$file_blocks" || exit 125; exec "$@"); then
+            command_status=0
+        else
+            command_status=$?
+        fi
+        printf "%s\n" "$command_status" >"$completed.pending"
+        mv -f "$completed.pending" "$completed"
+        while :; do sleep 1; done
+    ' sh "$LOCK_DIR/native-snapshot-done" "$LOCK_DIR/native-snapshot-go" "$NATIVE_SNAPSHOT_COMMAND_SEQUENCE" "$LAUNCH_TOKEN" "$NATIVE_COMMAND_FILE_BLOCKS" "$@" >"$LOCK_DIR/native-snapshot-output" 2>/dev/null </dev/null 3>&- 6>&- &
+    NATIVE_SNAPSHOT_COMMAND_PID=$!
+    NATIVE_SNAPSHOT_COMMAND_BIRTH=''
+    if read_process_identity "$NATIVE_SNAPSHOT_COMMAND_PID"; then
+        NATIVE_SNAPSHOT_COMMAND_BIRTH=$PROCESS_BIRTH
+    fi
+    # Publish permission as soon as the private session leader is verified so
+    # the read-only snapshot runs immediately in parallel with frame-guard
+    # admission and statusbar takeover.
+    snap_release_checks=$NATIVE_THEME_TIMEOUT_TICKS
+    snap_release_fast_checks=50
+    while [ "$snap_release_checks" -gt 0 ]; do
+        if [ -z "$NATIVE_SNAPSHOT_COMMAND_BIRTH" ] &&
+            read_process_identity "$NATIVE_SNAPSHOT_COMMAND_PID" && [ "$PROCESS_PARENT" = "$$" ]; then
+            NATIVE_SNAPSHOT_COMMAND_BIRTH=$PROCESS_BIRTH
+        fi
+        if native_snapshot_group_is_owned; then
+            if ! printf '%s:%s:%s\n' "$NATIVE_SNAPSHOT_COMMAND_PID" "$NATIVE_SNAPSHOT_COMMAND_SEQUENCE" "$LAUNCH_TOKEN" >"$LOCK_DIR/native-snapshot-go.pending" ||
+                ! mv -f "$LOCK_DIR/native-snapshot-go.pending" "$LOCK_DIR/native-snapshot-go"; then
+                stop_startup_snapshot_command || :
+                return 1
+            fi
+            return 0
+        fi
+        if [ "$snap_release_fast_checks" -gt 0 ]; then
+            snap_release_fast_checks=$((snap_release_fast_checks - 1))
+            if [ "$snap_release_fast_checks" -eq 0 ]; then
+                snap_release_checks=$((snap_release_checks - 1))
+            fi
+            usleep 2000 || break
+        else
+            snap_release_checks=$((snap_release_checks - 1))
+            usleep 100000 || break
+        fi
+    done
+    stop_startup_snapshot_command || :
+    return 1
+}
+
+await_startup_snapshot_command() {
+    native_snap_checks=$NATIVE_THEME_TIMEOUT_TICKS
+    native_snap_fast_checks=75
+    native_snap_status=1
+    NATIVE_SNAPSHOT_FAILURE=unconfirmed
+    while [ "$native_snap_checks" -gt 0 ]; do
+        if native_snapshot_group_is_owned && [ -r "$LOCK_DIR/native-snapshot-done" ]; then
+            native_snap_completed=''
+            if read_single_record "$LOCK_DIR/native-snapshot-done"; then native_snap_completed=$SINGLE_RECORD; fi
+            case "$native_snap_completed" in
+                0) native_snap_status=0; NATIVE_SNAPSHOT_EXIT_STATUS=0; NATIVE_SNAPSHOT_FAILURE='' ;;
+                *[!0-9]*|'') NATIVE_SNAPSHOT_FAILURE=invalid-completion ;;
+                *)
+                    if [ "$native_snap_completed" -le 255 ]; then
+                        NATIVE_SNAPSHOT_EXIT_STATUS=$native_snap_completed
+                        NATIVE_SNAPSHOT_FAILURE=command-exit
+                    else
+                        NATIVE_SNAPSHOT_FAILURE=invalid-completion
+                    fi
+                    ;;
+            esac
+            break
+        fi
+        if [ "$native_snap_fast_checks" -gt 0 ]; then
+            native_snap_fast_checks=$((native_snap_fast_checks - 1))
+            if [ $((native_snap_fast_checks % 25)) -eq 0 ]; then
+                native_snap_checks=$((native_snap_checks - 1))
+            fi
+            usleep 4000
+        else
+            native_snap_checks=$((native_snap_checks - 1))
+            usleep 100000
+        fi
+    done
+    if ! stop_startup_snapshot_command; then
+        native_snap_status=1
+        NATIVE_SNAPSHOT_EXIT_STATUS=''
+        NATIVE_SNAPSHOT_FAILURE=helper-cleanup
+    fi
+    if [ -n "$NATIVE_SNAPSHOT_EXIT_STATUS" ]; then
+        if ! native_snap_size=$(wc -c 2>/dev/null <"$LOCK_DIR/native-snapshot-output"); then
+            native_snap_status=1
+            NATIVE_SNAPSHOT_FAILURE=output-read
+        else
+            native_snap_size=${native_snap_size#"${native_snap_size%%[![:space:]]*}"}
+            native_snap_size=${native_snap_size%"${native_snap_size##*[![:space:]]}"}
+            case "$native_snap_size" in
+                *[!0-9]*|'') native_snap_status=1; NATIVE_SNAPSHOT_FAILURE=output-read ;;
+                *)
+                    if [ "$native_snap_size" -gt "$NATIVE_SNAPSHOT_OUTPUT_LIMIT" ]; then
+                        native_snap_status=1
+                        NATIVE_SNAPSHOT_FAILURE=output-limit
+                    fi
+                    ;;
+            esac
+        fi
+    fi
+    return "$native_snap_status"
 }
 
 native_theme_group_is_owned() {
@@ -1439,27 +1628,33 @@ read_stoppable_wm_identity() {
     case "$PROCESS_STATE" in R|S|D|I) ;; *) return 1 ;; esac
 }
 
-capture_startup_snapshot() {
-    # Returns 0 when the single-process helper supplies a complete snapshot,
-    # 2 when the helper is absent or unavailable so legacy queries may run,
-    # and 1 on an invalid or failed snapshot.
+start_startup_snapshot() {
+    # Begin the read-only native startup snapshot in parallel with frame-guard
+    # admission and statusbar takeover. Returns 0 when launched, 2 when the
+    # helper is unavailable so legacy queries may run, and 1 on failure.
     SNAPSHOT_WM_PIDS=''
     SNAPSHOT_COVER_SLEEP=''
+    SNAPSHOT_WITH_COVER=$1
+    SNAPSHOT_WITH_THEME=0
     [ -x "$APP_DIR/weread-native-query" ] || return 2
     command -v setsid >/dev/null 2>&1 && command -v usleep >/dev/null 2>&1 || return 2
-    snap_with_cover=$1
-    snap_with_theme=0
-    if native_theme_supported; then snap_with_theme=1; fi
+    if native_theme_supported; then SNAPSHOT_WITH_THEME=1; fi
     set -- "$APP_DIR/weread-native-query" --startup-snapshot --device "$PROFILE"
-    if [ "$snap_with_cover" -eq 1 ]; then set -- "$@" --with-cover-sleep; fi
-    if [ "$snap_with_theme" -eq 1 ]; then set -- "$@" --with-native-theme; fi
-    if ! owned_native_command "$NATIVE_QUERY_OUTPUT_LIMIT" "$@"; then
-        if [ "${NATIVE_COMMAND_FAILURE:-}" = command-exit ] &&
-            { [ "${NATIVE_COMMAND_EXIT_STATUS:-}" = 64 ] || [ "${NATIVE_COMMAND_EXIT_STATUS:-}" = 69 ]; }; then
+    if [ "$SNAPSHOT_WITH_COVER" -eq 1 ]; then set -- "$@" --with-cover-sleep; fi
+    if [ "$SNAPSHOT_WITH_THEME" -eq 1 ]; then set -- "$@" --with-native-theme; fi
+    start_startup_snapshot_command "$NATIVE_QUERY_OUTPUT_LIMIT" "$@"
+}
+
+finish_startup_snapshot() {
+    if ! await_startup_snapshot_command; then
+        if [ "${NATIVE_SNAPSHOT_FAILURE:-}" = command-exit ] &&
+            { [ "${NATIVE_SNAPSHOT_EXIT_STATUS:-}" = 64 ] || [ "${NATIVE_SNAPSHOT_EXIT_STATUS:-}" = 69 ]; }; then
             return 2
         fi
         return 1
     fi
+    snap_with_cover=$SNAPSHOT_WITH_COVER
+    snap_with_theme=$SNAPSHOT_WITH_THEME
     snap_wm_state=''
     snap_wm_pids=''
     snap_cover=''
@@ -1476,7 +1671,7 @@ capture_startup_snapshot() {
             5:portrait=*) snap_portrait=${snap_line#portrait=} ;;
             *) return 1 ;;
         esac
-    done <"$LOCK_DIR/native-theme-output"
+    done <"$LOCK_DIR/native-snapshot-output"
     [ "$snap_lines" -eq 5 ] || return 1
     case "$snap_wm_state" in
         running|stopped|none) ;;
@@ -1536,16 +1731,96 @@ take_display() {
     [ -z "$WM_STOP_PENDING_IDENTITY" ] || return 1
     take_is_startup=$COVER_SLEEP_DEFERRED
     COVER_SLEEP_DEFERRED=0
-    # Start frame guard early so its X11 window creation overlaps the startup
-    # snapshot. Admission is awaited before mutating native services.
+    # Start frame guard and the read-only native startup snapshot together so
+    # X11 guard admission and statusbar takeover overlap the LIPC snapshot.
+    # Frame-guard admission is still awaited before mutating native services,
+    # and the snapshot finishes before awesome (winmgr) is paused.
     launch_frame_guard || return 1
 
     take_wm_pids=''
     take_snapshot_status=0
-    if capture_startup_snapshot "$take_is_startup"; then
-        take_snapshot_status=0
+    take_snapshot_running=0
+    if start_startup_snapshot "$take_is_startup"; then
+        take_snapshot_running=1
     else
         take_snapshot_status=$?
+    fi
+
+    if ! await_frame_guard; then
+        if [ "$take_snapshot_running" -eq 1 ]; then stop_startup_snapshot_command || :; fi
+        return 1
+    fi
+
+    if [ "$take_snapshot_running" -eq 1 ] && [ -r "$LOCK_DIR/native-snapshot-done" ]; then
+        if finish_startup_snapshot; then
+            take_snapshot_status=0
+        else
+            take_snapshot_status=$?
+        fi
+        take_snapshot_running=0
+    fi
+
+    if [ "$take_snapshot_running" -eq 0 ] && [ "$take_snapshot_status" -ne 0 ]; then
+        if [ "$take_snapshot_status" -eq 2 ]; then
+            if [ "$take_is_startup" -eq 1 ]; then
+                configure_cover_sleep_fallback
+            fi
+            # winmgr is hosted by awesome, so query it only before this takeover.
+            capture_native_epdc_mode
+            if [ "$NATIVE_WM_QUERY_OK" -eq 1 ]; then
+                take_wm_pids=$NATIVE_WM_PIDS
+            elif command -v pidof >/dev/null 2>&1; then
+                if ! query_native_processes awesome; then
+                    launcher_log '%s\n' 'weread: Display preparation failed because the process query is unavailable.'
+                    return 1
+                fi
+                take_wm_pids=$NATIVE_PROCESS_IDS
+            fi
+            take_snapshot_status=3
+        else
+            launcher_log '%s\n' 'weread: Display preparation failed because the startup snapshot is unavailable.'
+            return 1
+        fi
+    fi
+
+    if command -v status >/dev/null 2>&1 && command -v stop >/dev/null 2>&1 && command -v start >/dev/null 2>&1; then
+        if ! rm -f "$LOCK_DIR/native-statusbar-seen"; then
+            if [ "$take_snapshot_running" -eq 1 ]; then stop_startup_snapshot_command || :; fi
+            return 1
+        fi
+        take_sb_status=0
+        if owned_native_command "$NATIVE_QUERY_OUTPUT_LIMIT" sh -c 'status statusbar||exit 1;IFS= read -r s <"$2"||exit 1;case "$s" in *start/running*)printf "running\n">"$1"||exit 1;stop statusbar||exit 3;;*stop/waiting*)exit 0;;*)exit 2;;esac' sh "$LOCK_DIR/native-statusbar-seen" "$LOCK_DIR/native-theme-output"; then
+            take_sb_status=0
+        else
+            take_sb_status=$?
+        fi
+        if single_record_matches "$LOCK_DIR/native-statusbar-seen" running; then
+            STATUSBAR_RESTORE_REQUIRED=1
+        fi
+        rm -f "$LOCK_DIR/native-statusbar-seen" || :
+        if [ "$take_sb_status" -eq 0 ]; then
+            if [ "$STATUSBAR_RESTORE_REQUIRED" -eq 1 ]; then
+                STATUSBAR_STOPPED=1
+            fi
+        else
+            if [ "$take_snapshot_running" -eq 1 ]; then stop_startup_snapshot_command || :; fi
+            if [ "$STATUSBAR_RESTORE_REQUIRED" -eq 1 ]; then
+                launcher_log '%s\n' 'weread: Display preparation failed because statusbar stop was not confirmed.'
+            elif [ "${NATIVE_COMMAND_FAILURE:-}" = command-exit ] && [ "${NATIVE_COMMAND_EXIT_STATUS:-}" = 2 ]; then
+                launcher_log '%s\n' 'weread: Display preparation failed because statusbar state is unknown.'
+            else
+                launcher_log '%s\n' 'weread: Display preparation failed because statusbar state is unavailable.'
+            fi
+            return 1
+        fi
+    fi
+
+    if [ "$take_snapshot_running" -eq 1 ]; then
+        if finish_startup_snapshot; then
+            take_snapshot_status=0
+        else
+            take_snapshot_status=$?
+        fi
     fi
     if [ "$take_snapshot_status" -eq 0 ]; then
         if [ "$take_is_startup" -eq 1 ]; then
@@ -1567,38 +1842,9 @@ take_display() {
             fi
             take_wm_pids=$NATIVE_PROCESS_IDS
         fi
-    else
+    elif [ "$take_snapshot_status" -ne 3 ]; then
         launcher_log '%s\n' 'weread: Display preparation failed because the startup snapshot is unavailable.'
         return 1
-    fi
-
-    await_frame_guard || return 1
-    if command -v status >/dev/null 2>&1 && command -v stop >/dev/null 2>&1 && command -v start >/dev/null 2>&1; then
-        rm -f "$LOCK_DIR/native-statusbar-seen" || return 1
-        take_sb_status=0
-        if owned_native_command "$NATIVE_QUERY_OUTPUT_LIMIT" sh -c 'status statusbar||exit 1;s=$(cat "$2")||exit 1;case "$s" in *start/running*)printf "running\n">"$1"||exit 1;stop statusbar||exit 3;;*stop/waiting*)exit 0;;*)exit 2;;esac' sh "$LOCK_DIR/native-statusbar-seen" "$LOCK_DIR/native-theme-output"; then
-            take_sb_status=0
-        else
-            take_sb_status=$?
-        fi
-        if single_record_matches "$LOCK_DIR/native-statusbar-seen" running; then
-            STATUSBAR_RESTORE_REQUIRED=1
-        fi
-        rm -f "$LOCK_DIR/native-statusbar-seen" || :
-        if [ "$take_sb_status" -eq 0 ]; then
-            if [ "$STATUSBAR_RESTORE_REQUIRED" -eq 1 ]; then
-                STATUSBAR_STOPPED=1
-            fi
-        elif [ "$STATUSBAR_RESTORE_REQUIRED" -eq 1 ]; then
-            launcher_log '%s\n' 'weread: Display preparation failed because statusbar stop was not confirmed.'
-            return 1
-        elif [ "${NATIVE_COMMAND_FAILURE:-}" = command-exit ] && [ "${NATIVE_COMMAND_EXIT_STATUS:-}" = 2 ]; then
-            launcher_log '%s\n' 'weread: Display preparation failed because statusbar state is unknown.'
-            return 1
-        else
-            launcher_log '%s\n' 'weread: Display preparation failed because statusbar state is unavailable.'
-            return 1
-        fi
     fi
 
     for wm_pid in $take_wm_pids; do
@@ -2949,6 +3195,7 @@ cleanup() {
     # Conditional calls suppress POSIX errexit inside a function. These helpers
     # use explicit ownership/permission gates, and each reports its own failure
     # after attempting independent child and record cleanup.
+    if ! stop_startup_snapshot_command; then note_cleanup_failure 'native snapshot helper'; fi
     if ! stop_native_theme_command; then note_cleanup_failure 'native theme helper'; fi
     if ! stop_wake_probe; then note_cleanup_failure 'wake probe'; fi
     if ! stop_native_observer; then note_cleanup_failure 'native observer'; fi
@@ -2974,7 +3221,7 @@ cleanup() {
     if ! rm -f "$LOCK_DIR/pid" "$LOCK_DIR/power-events" "$LOCK_DIR/nonce" "$LOCK_DIR/generation" "$LOCK_DIR/sleep-request" "$LOCK_DIR/resume-ready" "$LOCK_DIR/ordinary-exit" "$LOCK_DIR/state-open" "$LOCK_DIR/resume-ready.pending" "$LOCK_DIR/ordinary-exit.pending" "$LOCK_DIR/state-open.pending" "$LOCK_DIR/state-open.pending" "$LOCK_DIR/native-wifi-request" "$LOCK_DIR/native-quick-request" "$LOCK_DIR/native-wifi-request.pending" "$LOCK_DIR/native-quick-request.pending" "$LOCK_DIR/native-return" "$LOCK_DIR/native-wifi-available" "$LOCK_DIR/native-quick-available" "$LOCK_DIR/native-baseline" "$LOCK_DIR/native-current" "$LOCK_DIR/native-active-app" "$LOCK_DIR/native-active-view" "$LOCK_DIR/native-return-check" "$LOCK_DIR/application-birth" "$LOCK_DIR/application-owned" "$LOCK_DIR/managed-sleep-available" "$LOCK_DIR/managed-sleep-available.pending" "$LOCK_DIR/managed-sleep-request" "$LOCK_DIR/managed-sleep-request.pending" "$LOCK_DIR/managed-sleep-ready" "$LOCK_DIR/managed-sleep-ready.pending" "$LOCK_DIR/managed-cover-request" "$LOCK_DIR/managed-cover-request.pending" "$LOCK_DIR/managed-cover-ready" "$LOCK_DIR/managed-cover-ready.pending" "$LOCK_DIR/managed-wake-request" "$LOCK_DIR/managed-wake-request.pending" "$LOCK_DIR/managed-wake-ready" "$LOCK_DIR/managed-wake-ready.pending" "$LOCK_DIR/native-epdc-mode" "$LOCK_DIR/native-epdc-mode.pending" "$LOCK_DIR/native-portrait-calibration" "$LOCK_DIR/native-portrait-calibration.pending" "$LOCK_DIR/managed-native-epdc-mode" "$LOCK_DIR/managed-native-epdc-mode.pending" "$LOCK_DIR/managed-native-portrait-calibration" "$LOCK_DIR/managed-native-portrait-calibration.pending" "$LOCK_DIR/native-dark-target" "$LOCK_DIR/native-dark-target.pending" "$LOCK_DIR/native-theme-output" "$LOCK_DIR/native-theme-done" "$LOCK_DIR/native-theme-done.pending"; then
         note_cleanup_failure 'launcher records'
     fi
-    if ! rm -f "$LOCK_DIR/native-theme-go" "$LOCK_DIR/native-theme-go.pending" "$LOCK_DIR/native-portrait-step" "$LOCK_DIR/native-portrait-step.pending" "$LOCK_DIR/native-statusbar-seen"; then note_cleanup_failure 'native theme permission records'; fi
+    if ! rm -f "$LOCK_DIR/native-theme-go" "$LOCK_DIR/native-theme-go.pending" "$LOCK_DIR/native-portrait-step" "$LOCK_DIR/native-portrait-step.pending" "$LOCK_DIR/native-statusbar-seen" "$LOCK_DIR/native-snapshot-output" "$LOCK_DIR/native-snapshot-done" "$LOCK_DIR/native-snapshot-done.pending" "$LOCK_DIR/native-snapshot-go" "$LOCK_DIR/native-snapshot-go.pending"; then note_cleanup_failure 'native theme permission records'; fi
     if ! rm -f "$LOCK_DIR/wake-probe-child" "$LOCK_DIR/wake-probe-child.pending"; then note_cleanup_failure 'wake probe records'; fi
     if ! rm -f "$LOCK_DIR/native-theme-available" "$LOCK_DIR/native-theme-available.pending" "$LOCK_DIR/native-theme-request" "$LOCK_DIR/native-theme-request.pending" "$LOCK_DIR/native-theme-result" "$LOCK_DIR/native-theme-result.pending" "$LOCK_DIR/native-theme-ready" "$LOCK_DIR/native-theme-ready.pending" "$LOCK_DIR/native-theme-interrupt" "$LOCK_DIR/native-theme-interrupt.pending" "$LOCK_DIR/native-theme-power-epoch" "$LOCK_DIR/native-theme-power-epoch.pending" "$LOCK_DIR/native-theme-portrait-calibration" "$LOCK_DIR/native-theme-portrait-calibration.pending"; then note_cleanup_failure 'native theme handshake records'; fi
     if rmdir "$LOCK_DIR" 2>/dev/null; then
