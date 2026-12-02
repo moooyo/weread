@@ -400,6 +400,7 @@ pub struct App {
     #[cfg(all(target_os = "linux", any(feature = "kindle", test)))]
     startup_library_pending: bool,
     deferred_startup_work_pending: bool,
+    deferred_font_loader: Option<Box<dyn FnOnce(&mut Vec<FontRecord>) -> Result<()>>>,
     startup_cover_preloader: Option<StartupCoverPreloader>,
     history: Vec<Route>,
     prefs: AppPreferences,
@@ -639,6 +640,7 @@ impl App {
             #[cfg(all(target_os = "linux", any(feature = "kindle", test)))]
             startup_library_pending: false,
             deferred_startup_work_pending: defer_post_frame_work,
+            deferred_font_loader: None,
             startup_cover_preloader,
             history: vec![],
             reader: ReaderState {
@@ -809,7 +811,26 @@ impl App {
         Ok(app)
     }
 
+    pub fn set_deferred_font_loader(
+        &mut self,
+        loader: Box<dyn FnOnce(&mut Vec<FontRecord>) -> Result<()>>,
+    ) -> Result<()> {
+        self.deferred_font_loader = Some(loader);
+        if !self.deferred_startup_work_pending || self.route != Route::Library {
+            self.ensure_deferred_fonts_loaded()?;
+        }
+        Ok(())
+    }
+
+    pub fn ensure_deferred_fonts_loaded(&mut self) -> Result<()> {
+        if let Some(loader) = self.deferred_font_loader.take() {
+            loader(&mut self.fonts)?;
+        }
+        Ok(())
+    }
+
     pub fn run_deferred_startup_work(&mut self) -> Result<()> {
+        self.ensure_deferred_fonts_loaded()?;
         if !self.deferred_startup_work_pending {
             return Ok(());
         }
@@ -972,6 +993,9 @@ impl App {
             }
             self.show_toast("api_error");
             return Ok(());
+        }
+        if !matches!(section, "library" | "shell") {
+            self.ensure_deferred_fonts_loaded()?;
         }
         let mut publication = ActionPublication::Full;
         match section {
@@ -1329,6 +1353,9 @@ impl App {
     fn navigate_checked(&mut self, route: Route, remember: bool) -> Result<bool> {
         if self.route == route {
             return Ok(true);
+        }
+        if !matches!(route, Route::Library) {
+            self.ensure_deferred_fonts_loaded()?;
         }
         let prepared_article = if let Route::Article(id) = &route {
             match self.prepare_article_load(id) {

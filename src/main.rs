@@ -215,6 +215,7 @@ struct PreparedFont {
     metrics: BTreeMap<u32, TextMetrics>,
 }
 
+#[derive(Clone, Copy)]
 struct BundledFonts {
     sans_regular: &'static [u8],
     sans_medium: &'static [u8],
@@ -561,7 +562,15 @@ fn run(arguments: Arguments) -> Result<()> {
     let ui = AppWindow::new().context("Create the application window")?;
     startup_mark("window_created");
     platform::configure_window(ui.window(), &platform)?;
-    let font_records = initialize_fonts(&ui, &fonts, &data_dir)?;
+    let defer_secondary_fonts = arguments.kindle && initial_screen.is_empty();
+    let (mut font_records, deferred_fonts) =
+        initialize_startup_fonts(&ui, fonts, data_dir.clone())?;
+    let deferred_fonts = if defer_secondary_fonts {
+        Some(deferred_fonts)
+    } else {
+        deferred_fonts.complete(&mut font_records)?;
+        None
+    };
     startup_mark("fonts_registered");
     if STOP_REQUESTED.load(Ordering::Relaxed) {
         return Ok(());
@@ -592,6 +601,14 @@ fn run(arguments: Arguments) -> Result<()> {
     )
     .context("Open application state")?;
     startup_mark("application_attached");
+    if let Some(deferred_fonts) = deferred_fonts {
+        application
+            .borrow_mut()
+            .set_deferred_font_loader(Box::new(move |records| {
+                deferred_fonts.complete(records)
+            }))
+            .context("Complete deferred font registration")?;
+    }
     #[cfg(all(feature = "kindle", target_os = "linux"))]
     if let Some(backend) = _kindle_backend.as_ref() {
         let deferred_app = Rc::downgrade(&application);
@@ -1225,50 +1242,86 @@ fn registered_metrics(font: &PreparedFont, face: &RegisteredFace) -> Result<Text
         .context("Registered font has no prepared metrics")
 }
 
-fn initialize_fonts(
+struct DeferredFontRegistration {
+    fonts: BundledFonts,
+    serif_family: String,
+    data_dir: PathBuf,
+    budget: FontBudget,
+}
+
+impl DeferredFontRegistration {
+    fn complete(mut self, records: &mut Vec<FontRecord>) -> Result<()> {
+        let (serif_regular_font, serif_regular) = register_bundled_weight(
+            self.fonts.serif_regular,
+            &self.serif_family,
+            400.0,
+            &mut self.budget,
+        )?;
+        let (serif_light_font, serif_light) = register_bundled_weight(
+            self.fonts.serif_light,
+            &self.serif_family,
+            300.0,
+            &mut self.budget,
+        )?;
+        let (serif_medium_font, serif_medium) = register_bundled_weight(
+            self.fonts.serif_medium,
+            &self.serif_family,
+            500.0,
+            &mut self.budget,
+        )?;
+        let serif_regular_metrics = registered_metrics(&serif_regular_font, &serif_regular)?;
+        let song = records
+            .iter_mut()
+            .find(|record| record.id == "song")
+            .context("Bundled Song font record is missing")?;
+        song.metrics = serif_regular_metrics.clone();
+        song.weights
+            .insert(300, registered_metrics(&serif_light_font, &serif_light)?);
+        song.weights.insert(400, serif_regular_metrics);
+        song.weights
+            .insert(500, registered_metrics(&serif_medium_font, &serif_medium)?);
+        load_custom_fonts(&self.data_dir.join("fonts"), records, &mut self.budget)?;
+        Ok(())
+    }
+}
+
+fn initialize_startup_fonts(
     ui: &AppWindow,
-    fonts: &BundledFonts,
-    data_dir: &Path,
-) -> Result<Vec<FontRecord>> {
+    fonts: BundledFonts,
+    data_dir: PathBuf,
+) -> Result<(Vec<FontRecord>, DeferredFontRegistration)> {
     // The software renderer reads this same shared Fontique collection.
+    // Library startup only renders Sans (400/500/700) and Serif Bold (700), so
+    // secondary Serif reading weights and user custom fonts can complete after
+    // the first Library frame is submitted.
     let mut budget = FontBudget::default();
     let sans_font = register_bundled_font_data(fonts.sans_regular, &mut budget)?;
-    let serif_font = register_bundled_font_data(fonts.serif_regular, &mut budget)?;
+    let serif_bold_font = register_bundled_font_data(fonts.serif_bold, &mut budget)?;
     let sans = sans_font
         .faces
         .first()
         .context("Bundled Sans font has no face")?;
-    let serif = serif_font
+    let serif_bold = serif_bold_font
         .faces
-        .first()
-        .context("Bundled Serif font has no face")?;
+        .iter()
+        .find(|face| face.weight == 700.0)
+        .context("Bundled Serif Bold font has no 700 weight face")?;
     let (sans_medium_font, sans_medium) =
         register_bundled_weight(fonts.sans_medium, &sans.family, 500.0, &mut budget)?;
     let (sans_bold_font, sans_bold) =
         register_bundled_weight(fonts.sans_bold, &sans.family, 700.0, &mut budget)?;
-    let (serif_light_font, serif_light) =
-        register_bundled_weight(fonts.serif_light, &serif.family, 300.0, &mut budget)?;
-    let (serif_medium_font, serif_medium) =
-        register_bundled_weight(fonts.serif_medium, &serif.family, 500.0, &mut budget)?;
-    let (serif_bold_font, serif_bold) =
-        register_bundled_weight(fonts.serif_bold, &serif.family, 700.0, &mut budget)?;
     let sans_metrics = registered_metrics(&sans_font, sans)?;
-    let serif_metrics = registered_metrics(&serif_font, serif)?;
+    let serif_bold_metrics = registered_metrics(&serif_bold_font, serif_bold)?;
     ui.global::<Theme>().set_ui_font(sans.family.clone().into());
     ui.global::<Theme>()
-        .set_serif_font(serif.family.clone().into());
-    let mut records = vec![
+        .set_serif_font(serif_bold.family.clone().into());
+    let records = vec![
         FontRecord {
             id: "song".into(),
             label: i18n::text("song_font"),
-            family: serif.family.clone(),
-            metrics: serif_metrics.clone(),
-            weights: BTreeMap::from([
-                (300, registered_metrics(&serif_light_font, &serif_light)?),
-                (400, serif_metrics),
-                (500, registered_metrics(&serif_medium_font, &serif_medium)?),
-                (700, registered_metrics(&serif_bold_font, &serif_bold)?),
-            ]),
+            family: serif_bold.family.clone(),
+            metrics: serif_bold_metrics.clone(),
+            weights: BTreeMap::from([(700, serif_bold_metrics)]),
             available: true,
         },
         FontRecord {
@@ -1292,8 +1345,13 @@ fn initialize_fonts(
             available: true,
         },
     ];
-    load_custom_fonts(&data_dir.join("fonts"), &mut records, &mut budget)?;
-    Ok(records)
+    let deferred = DeferredFontRegistration {
+        fonts,
+        serif_family: serif_bold.family.clone(),
+        data_dir,
+        budget,
+    };
+    Ok((records, deferred))
 }
 
 fn load_custom_fonts(

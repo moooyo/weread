@@ -170,3 +170,41 @@ fn bundled_preflight_preserves_insufficient_budget_errors_and_partial_charges() 
         assert_eq!(fast.glyph_work_usage.precomputed, 0);
     }
 }
+
+#[test]
+fn startup_font_registration_defers_secondary_serif_weights_until_completion() {
+    super::font_budget_tests::initialize_font_test_platform();
+    let ui = AppWindow::new().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let fonts = BundledFonts::load().unwrap();
+    let (mut records, deferred) =
+        initialize_startup_fonts(&ui, fonts, directory.path().to_path_buf()).unwrap();
+    assert_eq!(
+        (
+            deferred.budget.shared_registrations,
+            deferred.budget.temporary_registrations,
+            deferred.budget.metric_copies
+        ),
+        (4, 4, 4)
+    );
+    let song = records.iter().find(|record| record.id == "song").unwrap();
+    assert_eq!(
+        song.weights.keys().copied().collect::<Vec<_>>(),
+        vec![700]
+    );
+    assert_eq!(
+        ui.global::<Theme>().get_serif_font().as_str(),
+        song.family.as_str()
+    );
+    deferred.complete(&mut records).unwrap();
+    let song = records.iter().find(|record| record.id == "song").unwrap();
+    assert_eq!(
+        song.weights.keys().copied().collect::<Vec<_>>(),
+        vec![300, 400, 500, 700]
+    );
+    let hei = records.iter().find(|record| record.id == "hei").unwrap();
+    assert_eq!(
+        hei.weights.keys().copied().collect::<Vec<_>>(),
+        vec![400, 500, 700]
+    );
+}
