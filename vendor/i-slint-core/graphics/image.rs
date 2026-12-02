@@ -812,8 +812,8 @@ impl Image {
         Self::load_cached_path(path, None)
     }
 
-    /// Load a verified, application-generated PNG thumbnail. On a decoded
-    /// cache miss, sRGB Gray8 within `bounds` is expanded directly into RGB.
+    /// Load a verified, application-generated PNG or raw Gray8 (`.g8`) thumbnail.
+    /// On a decoded cache miss, Gray8 within `bounds` is expanded directly into RGB.
     /// Other inputs use the normal converter. The path, decoder, and
     /// decoded-image cache are unchanged.
     #[doc(hidden)]
@@ -822,12 +822,14 @@ impl Image {
         path: &std::path::Path,
         bounds: (u32, u32),
     ) -> Result<Self, LoadImageError> {
-        let bounds = (path.extension().is_some_and(|ext| ext == "png")).then_some(bounds);
+        let bounds =
+            (path.extension().is_some_and(|ext| ext == "png" || ext == "g8")).then_some(bounds);
         Self::load_cached_path(path, bounds)
     }
 
-    /// Batch-load verified PNG thumbnails, decoding cache misses in parallel
-    /// across up to two threads before inserting them into the UI image cache.
+    /// Batch-load verified PNG or raw Gray8 (`.g8`) thumbnails, decoding cache
+    /// misses in parallel across up to two threads before inserting them into
+    /// the UI image cache.
     #[doc(hidden)]
     #[cfg(feature = "image-decoders")]
     pub fn load_from_gray8_thumbnails_batch(
@@ -835,6 +837,27 @@ impl Image {
         bounds: (u32, u32),
     ) -> alloc::vec::Vec<Option<Self>> {
         self::cache::load_images_from_paths_batch(paths, bounds)
+    }
+
+    /// Wrap an already-decoded RGB8 pixel buffer with a path cache key and
+    /// insert it into the thread-local UI image cache so subsequent lookups
+    /// for `path` hit memory directly.
+    #[doc(hidden)]
+    #[cfg(feature = "image-decoders")]
+    pub fn from_cached_rgb8(
+        path: &std::path::Path,
+        buffer: SharedPixelBuffer<Rgb8Pixel>,
+    ) -> Self {
+        let Some(path_str) = path.to_str().filter(|value| !value.is_empty()) else {
+            return Self::from_rgb8(buffer);
+        };
+        let cache_key = ImageCacheKey::Path(CachedPath::new(path_str));
+        let inner = ImageInner::EmbeddedImage {
+            cache_key: cache_key.clone(),
+            buffer: SharedImageBuffer::RGB8(buffer),
+        };
+        self::cache::replace_cached_image(cache_key, inner.clone());
+        Image(inner)
     }
 
     #[cfg(feature = "image-decoders")]

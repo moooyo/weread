@@ -92,7 +92,7 @@ struct CoverWork {
 
 enum PreparedCover {
     Thumbnail {
-        png: crate::cache::PreparedPng,
+        raw: crate::cache::PreparedGray8,
         pixels: CoverPixels,
     },
     SleepOriginal {
@@ -276,18 +276,28 @@ fn decode_cached_cover(
         "Cached sleep cover changed after admission"
     );
     check_cancelled(cancelled)?;
-    let mut reader =
-        image::ImageReader::new(std::io::Cursor::new(encoded)).with_guessed_format()?;
-    ensure!(
-        reader.format() == Some(image::ImageFormat::Png),
-        "The cached sleep cover is not PNG"
-    );
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_SLEEP_COVER_WIDTH.max(400));
-    limits.max_image_height = Some(MAX_SLEEP_COVER_HEIGHT);
-    limits.max_alloc = Some(32 * 1024 * 1024);
-    reader.limits(limits);
-    let grayscale = reader.decode()?.into_luma8();
+    let grayscale = if path.extension().is_some_and(|ext| ext == "g8") {
+        let (width, height, raw_pixels) = crate::cache::decode_gray8_raw(
+            &encoded,
+            (MAX_SLEEP_COVER_WIDTH.max(400), MAX_SLEEP_COVER_HEIGHT),
+        )
+        .context("The cached sleep cover raw gray8 payload is invalid")?;
+        image::GrayImage::from_raw(width, height, raw_pixels.to_vec())
+            .context("Construct raw gray8 cached sleep cover")?
+    } else {
+        let mut reader =
+            image::ImageReader::new(std::io::Cursor::new(encoded)).with_guessed_format()?;
+        ensure!(
+            reader.format() == Some(image::ImageFormat::Png),
+            "The cached sleep cover is not PNG"
+        );
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(MAX_SLEEP_COVER_WIDTH.max(400));
+        limits.max_image_height = Some(MAX_SLEEP_COVER_HEIGHT);
+        limits.max_alloc = Some(32 * 1024 * 1024);
+        reader.limits(limits);
+        reader.decode()?.into_luma8()
+    };
     check_cancelled(cancelled)?;
     sleep_pixels(grayscale, geometry, cancelled)
 }
@@ -300,10 +310,14 @@ fn prepare_cover_work(
     match input {
         CoverInput::Thumbnail(source) => {
             let (width, height) = COVER_THUMBNAIL_BOUNDS;
-            let png =
-                FileCache::prepare_cover_png_cancellable(&source.bytes, width, height, cancelled)?;
-            let pixels = rgb_pixels(png.gray(), cancelled)?;
-            Ok(PreparedCover::Thumbnail { png, pixels })
+            let raw = FileCache::prepare_cover_gray8_cancellable(
+                &source.bytes,
+                width,
+                height,
+                cancelled,
+            )?;
+            let pixels = rgb_pixels(raw.gray(), cancelled)?;
+            Ok(PreparedCover::Thumbnail { raw, pixels })
         }
         CoverInput::SleepOriginal(source) => {
             let png = FileCache::prepare_cover_png_cancellable(
@@ -698,10 +712,10 @@ impl App {
         }
         let identity = &work.identity;
         match prepared {
-            PreparedCover::Thumbnail { png, pixels } => {
+            PreparedCover::Thumbnail { raw, pixels } => {
                 let key =
                     thumbnail_key(&identity.book_id, &identity.url).context("Missing cover key")?;
-                if self.cache.put_prepared_png(&key, &png).is_err() {
+                if self.cache.put_prepared_gray8(&key, &raw).is_err() {
                     self.record_cover_preparation_failure(&identity.book_id)?;
                     return Ok(());
                 }

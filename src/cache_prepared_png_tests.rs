@@ -1,6 +1,6 @@
 //! Worker preparations preserve the established cache bytes and ownership boundary.
 
-use super::{FileCache, PreparationCancelled, PreparedPng};
+use super::{FileCache, PreparationCancelled, PreparedGray8, PreparedPng, decode_gray8_raw};
 use anyhow::Result;
 use image::{DynamicImage, GrayImage, Luma, LumaA, Rgb, Rgba};
 use std::{fs, io::Cursor, sync::atomic::AtomicBool};
@@ -142,5 +142,39 @@ fn a_prepared_payload_moves_from_a_worker_to_an_owner_without_a_cache_connection
     let path = cache.put_prepared_png("worker-gray8", &prepared)?;
     assert_eq!(fs::read(path)?, prepared.encoded());
     assert_eq!(prepared.gray().as_raw(), &(0_u8..=255).collect::<Vec<_>>());
+    Ok(())
+}
+
+#[test]
+fn worker_cover_gray8_preparation_matches_pixels_and_roundtrips_cache() -> Result<()> {
+    fn assert_send<T: Send>() {}
+    assert_send::<PreparedGray8>();
+
+    let directory = tempfile::tempdir()?;
+    let cache = FileCache::open(directory.path(), 4 * 1024 * 1024)?;
+    for (index, source) in sources().into_iter().enumerate() {
+        let encoded = encode(source)?;
+        for (width, height) in [(1, 1), (13, 17), (47, 31), (83, 79)] {
+            let raw = FileCache::prepare_cover_gray8(&encoded, width, height)?;
+            let png = FileCache::prepare_cover_png(&encoded, width, height)?;
+            assert_eq!(raw.gray(), png.gray());
+            let (decoded_w, decoded_h, pixels) =
+                decode_gray8_raw(raw.encoded(), (width, height)).expect("valid WRG8 payload");
+            assert_eq!((decoded_w, decoded_h), raw.gray().dimensions());
+            assert_eq!(pixels, raw.gray().as_raw().as_slice());
+
+            let key = format!("raw-cover-{index}-{width}x{height}");
+            let path = cache.put_prepared_gray8(&key, &raw)?;
+            assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("g8"));
+            assert_eq!(cache.get(&key)?, Some(path.clone()));
+            assert_eq!(fs::read(path)?, raw.encoded());
+        }
+    }
+
+    let cancelled = AtomicBool::new(true);
+    let sample = encode(DynamicImage::new_luma8(3, 5))?;
+    let error = FileCache::prepare_cover_gray8_cancellable(&sample, 400, 560, &cancelled)
+        .unwrap_err();
+    assert!(error.downcast_ref::<PreparationCancelled>().is_some());
     Ok(())
 }

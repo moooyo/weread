@@ -119,7 +119,39 @@ impl ImageCache {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn decode_raw_gray8_path(path: &str, bounds: (u32, u32)) -> Option<SharedImageBuffer> {
+    const MAGIC: &[u8; 4] = b"WRG8";
+    const HEADER_LEN: usize = 12;
+
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() < HEADER_LEN || &bytes[..4] != MAGIC {
+        return None;
+    }
+    let width = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    let height = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+    if width == 0 || height == 0 || width > bounds.0 || height > bounds.1 {
+        return None;
+    }
+    let pixel_count = (width as usize).checked_mul(height as usize)?;
+    if bytes.len() != HEADER_LEN.checked_add(pixel_count)? {
+        return None;
+    }
+    let mut rgb = crate::graphics::SharedPixelBuffer::<crate::graphics::Rgb8Pixel>::new(width, height);
+    for (dst, &luma) in rgb.make_mut_slice().iter_mut().zip(&bytes[HEADER_LEN..]) {
+        *dst = crate::graphics::Rgb8Pixel {
+            r: luma,
+            g: luma,
+            b: luma,
+        };
+    }
+    Some(SharedImageBuffer::RGB8(rgb))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn decode_raster_path(path: &str, gray8_bounds: Option<(u32, u32)>) -> Option<SharedImageBuffer> {
+    if path.ends_with(".g8") {
+        return decode_raw_gray8_path(path, gray8_bounds.unwrap_or((2048, 2048)));
+    }
     let decoded = if gray8_bounds.is_some() {
         // Read verified bounded cover thumbnails in a single pass to minimize
         // FUSE read round-trips on Kindle user storage before decoding.
@@ -190,8 +222,10 @@ pub(crate) fn load_images_from_paths_batch(
                 } else if let Some(&miss_slot) = miss_index_by_path.get(&shared) {
                     misses[miss_slot].0.push(index);
                 } else {
-                    let gray8_bounds =
-                        (path.extension().is_some_and(|ext| ext == "png")).then_some(bounds);
+                    let gray8_bounds = (path
+                        .extension()
+                        .is_some_and(|ext| ext == "png" || ext == "g8"))
+                    .then_some(bounds);
                     let slot = misses.len();
                     miss_index_by_path.insert(shared.clone(), slot);
                     misses.push((alloc::vec![index], shared, gray8_bounds));
@@ -361,6 +395,79 @@ mod tests {
         std::fs::write(&invalid, b"not a PNG").unwrap();
         assert!(Image::load_from_gray8_thumbnail(&invalid, (400, 560)).is_err());
         assert!(Image::load_from_path(&invalid).is_err());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn raw_gray8_thumbnail_loader_batch_and_cached_rgb8_preserve_pixels_and_cache() {
+        let directory = tempfile::tempdir().unwrap();
+        let make_g8 = |width: u32, height: u32, pixels: &[u8]| -> alloc::vec::Vec<u8> {
+            let mut out = alloc::vec::Vec::with_capacity(12 + pixels.len());
+            out.extend_from_slice(b"WRG8");
+            out.extend_from_slice(&width.to_le_bytes());
+            out.extend_from_slice(&height.to_le_bytes());
+            out.extend_from_slice(pixels);
+            out
+        };
+
+        let ramp: alloc::vec::Vec<u8> = (0..=255u8).collect();
+        let single_path = directory.path().join("ramp.g8");
+        std::fs::write(&single_path, make_g8(256, 1, &ramp)).unwrap();
+
+        let loaded = Image::load_from_gray8_thumbnail(&single_path, (400, 560)).unwrap();
+        let via_path = Image::load_from_path(&single_path).unwrap();
+        assert_eq!(loaded, via_path);
+        assert_eq!(loaded.path(), Some(single_path.as_path()));
+        let rgb = loaded.to_rgb8().unwrap();
+        assert_eq!((rgb.width(), rgb.height()), (256, 1));
+        for (value, pixel) in (0..=255u8).zip(rgb.as_bytes().chunks_exact(3)) {
+            assert_eq!(pixel, [value; 3]);
+        }
+
+        // Batch loading `.g8` files populates the cache and handles duplicates/invalid files.
+        let mut batch_paths = alloc::vec::Vec::new();
+        for i in 0..4u8 {
+            let path = directory.path().join(alloc::format!("raw-{i}.g8"));
+            let pixels: alloc::vec::Vec<u8> =
+                (0..(16 * 24)).map(|p| ((p as u8).wrapping_add(i * 17)) & 0xf0).collect();
+            std::fs::write(&path, make_g8(16, 24, &pixels)).unwrap();
+            batch_paths.push(path);
+        }
+        let truncated = directory.path().join("truncated.g8");
+        std::fs::write(&truncated, make_g8(16, 24, &[0u8; 10])).unwrap();
+        let oversized = directory.path().join("oversized.g8");
+        std::fs::write(&oversized, make_g8(401, 1, &[0u8; 401])).unwrap();
+
+        let query: alloc::vec::Vec<Option<&std::path::Path>> = alloc::vec![
+            Some(batch_paths[0].as_path()),
+            Some(batch_paths[1].as_path()),
+            Some(batch_paths[0].as_path()),
+            Some(truncated.as_path()),
+            Some(oversized.as_path()),
+            Some(batch_paths[2].as_path()),
+            Some(batch_paths[3].as_path()),
+        ];
+        let batch = Image::load_from_gray8_thumbnails_batch(&query, (400, 560));
+        assert_eq!(batch[0], batch[2]);
+        assert!(batch[3].is_none());
+        assert!(batch[4].is_none());
+        for (idx, path) in [(0, &batch_paths[0]), (1, &batch_paths[1]), (5, &batch_paths[2]), (6, &batch_paths[3])] {
+            let img = batch[idx].as_ref().unwrap();
+            assert_eq!(img, &Image::load_from_gray8_thumbnail(path, (400, 560)).unwrap());
+        }
+
+        // `from_cached_rgb8` populates IMAGE_CACHE so `load_from_path` hits RAM directly.
+        let preloaded_path = directory.path().join("preloaded-only.g8");
+        let mut preloaded_buf =
+            crate::graphics::SharedPixelBuffer::<crate::graphics::Rgb8Pixel>::new(2, 2);
+        for pixel in preloaded_buf.make_mut_slice() {
+            *pixel = crate::graphics::Rgb8Pixel { r: 119, g: 119, b: 119 };
+        }
+        let preloaded = Image::from_cached_rgb8(&preloaded_path, preloaded_buf);
+        assert_eq!(preloaded.path(), Some(preloaded_path.as_path()));
+        // File does not even exist on disk; cache hit returns the exact same image.
+        let hit = Image::load_from_path(&preloaded_path).unwrap();
+        assert_eq!(preloaded, hit);
     }
 
     #[test]

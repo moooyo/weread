@@ -17,6 +17,9 @@ use sha2::{Digest, Sha256};
 static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(0);
 static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 
+pub const GRAY8_RAW_MAGIC: &[u8; 4] = b"WRG8";
+pub const GRAY8_RAW_HEADER_LEN: usize = 12;
+
 /// A checked PNG and its matching grayscale pixels, prepared without cache access.
 /// Only the bounded image preparation functions can construct this payload.
 pub struct PreparedPng {
@@ -44,6 +47,50 @@ impl PreparedPng {
     }
 }
 
+/// A checked raw 8bpp grayscale thumbnail (`WRG8` header + row-major L8 pixels),
+/// prepared without cache access for zero-decompression startup and shelf loading.
+pub struct PreparedGray8 {
+    encoded: Vec<u8>,
+    grayscale: image::GrayImage,
+}
+
+impl std::fmt::Debug for PreparedGray8 {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PreparedGray8")
+            .field("dimensions", &self.grayscale.dimensions())
+            .field("encoded_bytes", &self.encoded.len())
+            .finish()
+    }
+}
+
+impl PreparedGray8 {
+    pub(crate) fn gray(&self) -> &image::GrayImage {
+        &self.grayscale
+    }
+
+    pub(crate) fn encoded(&self) -> &[u8] {
+        &self.encoded
+    }
+}
+
+/// Decode and validate a raw 8bpp grayscale payload (`WRG8` + LE u32 width/height + L8 pixels).
+pub fn decode_gray8_raw(bytes: &[u8], bounds: (u32, u32)) -> Option<(u32, u32, &[u8])> {
+    if bytes.len() < GRAY8_RAW_HEADER_LEN || &bytes[..4] != GRAY8_RAW_MAGIC {
+        return None;
+    }
+    let width = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    let height = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+    if width == 0 || height == 0 || width > bounds.0 || height > bounds.1 {
+        return None;
+    }
+    let pixel_count = (width as usize).checked_mul(height as usize)?;
+    if bytes.len() != GRAY8_RAW_HEADER_LEN.checked_add(pixel_count)? {
+        return None;
+    }
+    Some((width, height, &bytes[GRAY8_RAW_HEADER_LEN..]))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("image preparation was cancelled")]
 pub struct PreparationCancelled;
@@ -64,6 +111,21 @@ fn encode_prepared_png(grayscale: image::GrayImage, cancelled: &AtomicBool) -> R
     )?;
     check_preparation_cancelled(cancelled)?;
     Ok(PreparedPng { encoded, grayscale })
+}
+
+fn encode_prepared_gray8(
+    grayscale: image::GrayImage,
+    cancelled: &AtomicBool,
+) -> Result<PreparedGray8> {
+    check_preparation_cancelled(cancelled)?;
+    let raw = grayscale.as_raw();
+    let mut encoded = Vec::with_capacity(GRAY8_RAW_HEADER_LEN + raw.len());
+    encoded.extend_from_slice(GRAY8_RAW_MAGIC);
+    encoded.extend_from_slice(&grayscale.width().to_le_bytes());
+    encoded.extend_from_slice(&grayscale.height().to_le_bytes());
+    encoded.extend_from_slice(raw);
+    check_preparation_cancelled(cancelled)?;
+    Ok(PreparedGray8 { encoded, grayscale })
 }
 
 /// A bounded, single-application-process cache. Payloads use digest-only filenames.
@@ -615,10 +677,55 @@ impl ObjectStamp {
     }
 }
 
-struct VerifiedObject {
+#[derive(Clone, Debug)]
+pub(crate) struct VerifiedObject {
     stamp: ObjectStamp,
     expected_size: u64,
     digest_matches: bool,
+}
+
+impl VerifiedObject {
+    pub(crate) fn digest_matches(&self) -> bool {
+        self.digest_matches
+    }
+}
+
+/// Read and SHA-256 verify an admitted cache file in a single pass off the UI
+/// thread, returning reusable `VerifiedObject` evidence and the verified bytes.
+pub(crate) fn preverify_cache_file(path: &Path) -> Option<(String, VerifiedObject, Vec<u8>)> {
+    const MAX_PREVERIFY_BYTES: u64 = 16 * 1024 * 1024;
+
+    let filename = path.file_name()?.to_str()?;
+    if !valid_filename(filename) {
+        return None;
+    }
+    let before = object_stamp(path).ok()??;
+    if !before.regular || before.symlink || !before.permits_reuse() || before.size > MAX_PREVERIFY_BYTES {
+        return None;
+    }
+    let mut file = open_verification_file(path).ok()?;
+    if ObjectStamp::of(&file.metadata().ok()?) != before {
+        return None;
+    }
+    let expected_len = usize::try_from(before.size).ok()?;
+    let mut bytes = Vec::with_capacity(expected_len);
+    let maximum = before.size.checked_add(1)?;
+    (&mut file).take(maximum).read_to_end(&mut bytes).ok()?;
+    let after = ObjectStamp::of(&file.metadata().ok()?);
+    if after != before || object_stamp(path).ok()?.as_ref() != Some(&after) {
+        return None;
+    }
+    let digest_matches =
+        bytes.len() as u64 == before.size && format!("{:x}", Sha256::digest(&bytes)) == filename[65..129];
+    Some((
+        filename.to_owned(),
+        VerifiedObject {
+            stamp: after,
+            expected_size: before.size,
+            digest_matches,
+        },
+        bytes,
+    ))
 }
 
 struct PrepaidObject {
@@ -1682,10 +1789,21 @@ impl FileCache {
     /// Check a page of objects with the same admission and integrity checks as
     /// `get`, then commit the hits' LRU updates together in display order.
     pub(crate) fn get_many(&self, keys: &[&str]) -> Result<BTreeMap<String, PathBuf>> {
+        self.get_many_with_preverified(keys, &HashMap::new())
+    }
+
+    pub(crate) fn get_many_with_preverified(
+        &self,
+        keys: &[&str],
+        preverified: &HashMap<String, VerifiedObject>,
+    ) -> Result<BTreeMap<String, PathBuf>> {
         if keys.is_empty() {
             return Ok(BTreeMap::new());
         }
         let mut scope = VerificationScope::new(self.verification_work_limit());
+        for (filename, evidence) in preverified {
+            scope.evidence.insert(filename.clone(), evidence.clone());
+        }
         let plan =
             self.plan_borrowed_key_inspection(keys.iter().copied(), &mut self.inventory_budget())?;
         let inspected = self.inspect_planned_keys(plan, &mut scope)?;
@@ -2331,24 +2449,41 @@ impl FileCache {
         self.put_with_extension(key, bytes, "png", Some(scope))
     }
 
+    /// Store a raw 8bpp grayscale thumbnail (`WRG8`) that has already passed
+    /// the caller's image-decoding policy.
+    pub fn put_gray8_raw(&self, key: &str, bytes: &[u8]) -> Result<PathBuf> {
+        ensure!(
+            decode_gray8_raw(bytes, (2048, 2048)).is_some(),
+            "cached raw gray8 image has an invalid header or length"
+        );
+        self.put_with_extension(key, bytes, "g8", None)
+    }
+
+    /// Decode within explicit limits, resize, and quantize to 16 grayscale values
+    /// stored as a pre-decoded 8bpp raw thumbnail (`.g8`).
+    pub fn put_cover_gray8(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<PathBuf> {
+        let prepared = Self::prepare_cover_gray8(bytes, width, height)?;
+        self.put_prepared_gray8(key, &prepared)
+    }
+
     /// Decode within explicit limits, resize, and quantize to 16 grayscale values.
     pub fn put_cover(&self, key: &str, bytes: &[u8], width: u32, height: u32) -> Result<PathBuf> {
         let prepared = Self::prepare_cover_png(bytes, width, height)?;
         self.put_prepared_png(key, &prepared)
     }
 
-    /// Prepare a cover on a worker without opening or borrowing the cache.
-    pub fn prepare_cover_png(bytes: &[u8], width: u32, height: u32) -> Result<PreparedPng> {
-        Self::prepare_cover_png_cancellable(bytes, width, height, &AtomicBool::new(false))
-    }
-
-    /// Cancellation is checked between codec stages and within bounded output rows.
-    pub fn prepare_cover_png_cancellable(
+    fn prepare_cover_luma8_cancellable(
         bytes: &[u8],
         width: u32,
         height: u32,
         cancelled: &AtomicBool,
-    ) -> Result<PreparedPng> {
+    ) -> Result<image::GrayImage> {
         ensure!(
             width > 0 && height > 0 && width <= 2048 && height <= 2048,
             "invalid thumbnail geometry"
@@ -2377,6 +2512,38 @@ impl FileCache {
                 pixel[0] = (((pixel[0] as u16 + 8) / 17).min(15) * 17) as u8;
             }
         }
+        Ok(grayscale)
+    }
+
+    /// Prepare a raw 8bpp cover thumbnail on a worker without borrowing the cache.
+    pub fn prepare_cover_gray8(bytes: &[u8], width: u32, height: u32) -> Result<PreparedGray8> {
+        Self::prepare_cover_gray8_cancellable(bytes, width, height, &AtomicBool::new(false))
+    }
+
+    /// Cancellation is checked between codec stages and within bounded output rows.
+    pub fn prepare_cover_gray8_cancellable(
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        cancelled: &AtomicBool,
+    ) -> Result<PreparedGray8> {
+        let grayscale = Self::prepare_cover_luma8_cancellable(bytes, width, height, cancelled)?;
+        encode_prepared_gray8(grayscale, cancelled)
+    }
+
+    /// Prepare a cover on a worker without opening or borrowing the cache.
+    pub fn prepare_cover_png(bytes: &[u8], width: u32, height: u32) -> Result<PreparedPng> {
+        Self::prepare_cover_png_cancellable(bytes, width, height, &AtomicBool::new(false))
+    }
+
+    /// Cancellation is checked between codec stages and within bounded output rows.
+    pub fn prepare_cover_png_cancellable(
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        cancelled: &AtomicBool,
+    ) -> Result<PreparedPng> {
+        let grayscale = Self::prepare_cover_luma8_cancellable(bytes, width, height, cancelled)?;
         encode_prepared_png(grayscale, cancelled)
     }
 
@@ -2438,6 +2605,11 @@ impl FileCache {
     /// Commit only a sealed, already encoded preparation; never decode on the owner.
     pub fn put_prepared_png(&self, key: &str, prepared: &PreparedPng) -> Result<PathBuf> {
         self.put_with_extension(key, &prepared.encoded, "png", None)
+    }
+
+    /// Commit only a sealed, already encoded raw 8bpp thumbnail; never decode on the owner.
+    pub fn put_prepared_gray8(&self, key: &str, prepared: &PreparedGray8) -> Result<PathBuf> {
+        self.put_with_extension(key, &prepared.encoded, "g8", None)
     }
 
     pub fn set_pinned(&self, key: &str, pinned: bool) -> Result<bool> {
@@ -3482,6 +3654,7 @@ fn valid_filename(filename: &str) -> bool {
     let Some(stem) = filename
         .strip_suffix(".bin")
         .or_else(|| filename.strip_suffix(".png"))
+        .or_else(|| filename.strip_suffix(".g8"))
     else {
         return false;
     };

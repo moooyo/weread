@@ -422,6 +422,90 @@ fn library_loads_verified_gray_thumbnails_without_changing_pixels() -> Result<()
     )
 }
 
+fn cached_raw_gray8_thumbnail_projection_preserves_pixels_and_rejects_tampering() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let state = fixture.ui.global::<LibraryModel>();
+    let mut app = fixture.application.borrow_mut();
+    let rows = state.get_books();
+    let (width, height) = (32_u32, 48_u32);
+    let source: Vec<u8> = (0..(width * height) as usize)
+        .map(|i| (((i as u8) % 16) * 17))
+        .collect();
+    let make_g8 = |pixels: &[u8]| -> Vec<u8> {
+        let mut raw = Vec::with_capacity(12 + pixels.len());
+        raw.extend_from_slice(crate::cache::GRAY8_RAW_MAGIC);
+        raw.extend_from_slice(&width.to_le_bytes());
+        raw.extend_from_slice(&height.to_le_bytes());
+        raw.extend_from_slice(pixels);
+        raw
+    };
+    let raw = make_g8(&source);
+    let replacement: Vec<u8> = source.iter().map(|&v| 255 - v).collect();
+    let tampered = make_g8(&replacement);
+    assert_eq!(raw.len(), tampered.len());
+
+    let paths = rows
+        .iter()
+        .take(3)
+        .map(|tile| {
+            let key = super::sleep_screen::thumbnail_key(tile.id.as_str(), "").unwrap();
+            app.cache.put_gray8_raw(&key, &raw)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    assert!(paths
+        .iter()
+        .all(|path| path.extension().and_then(|ext| ext.to_str()) == Some("g8")));
+
+    app.cache.reset_inventory_read_stats();
+    app.render_library()?;
+    let updated = state.get_books();
+    for (index, current) in updated.iter().enumerate() {
+        assert_eq!(current.has_cover, index < paths.len());
+        if let Some(path) = paths.get(index) {
+            assert_eq!(current.cover.path(), Some(path.as_path()));
+            let pixels = current.cover.to_rgb8().unwrap();
+            assert_eq!((pixels.width(), pixels.height()), (width, height));
+            assert!(pixels
+                .as_bytes()
+                .chunks_exact(3)
+                .zip(&source)
+                .all(|(rgb, &v)| rgb == [v; 3]));
+        }
+    }
+    assert_eq!(app.cache.inventory_read_stats().inspections, 1);
+
+    // Tampered same-size `.g8` bytes are rejected by FileCache digest verification.
+    std::fs::write(&paths[1], &tampered)?;
+    app.render_library()?;
+    let updated = state.get_books();
+    assert!(updated.row_data(0).unwrap().has_cover);
+    assert!(!updated.row_data(1).unwrap().has_cover);
+    assert!(updated.row_data(2).unwrap().has_cover);
+
+    // Preloaded `.g8` covers reuse Core-1 verification evidence and warm IMAGE_CACHE,
+    // while any file altered before `render_library` is still rejected.
+    let preloader = super::StartupCoverPreloader::spawn(app.data_dir.clone(), app.profile);
+    app.startup_cover_preloader = Some(preloader);
+    app.render_library()?;
+    let updated = state.get_books();
+    assert!(updated.row_data(0).unwrap().has_cover);
+    assert_eq!(
+        updated.row_data(0).unwrap().cover.path(),
+        Some(paths[0].as_path())
+    );
+    assert!(!updated.row_data(1).unwrap().has_cover);
+    assert!(updated.row_data(2).unwrap().has_cover);
+    Ok(())
+}
+
+#[test]
+fn library_loads_verified_raw_gray8_thumbnails_and_rejects_tampering() -> Result<()> {
+    isolated(
+        "app::cover_refresh_tests::library_loads_verified_raw_gray8_thumbnails_and_rejects_tampering",
+        cached_raw_gray8_thumbnail_projection_preserves_pixels_and_rejects_tampering,
+    )
+}
+
 #[test]
 fn library_projection_reuses_the_visible_thumbnail_batch_for_scheduling() -> Result<()> {
     isolated(

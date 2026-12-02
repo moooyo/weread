@@ -836,7 +836,12 @@ impl App {
             .map(|book| sleep_screen::thumbnail_key(&book.id, &book.cover_url))
             .collect();
         let lookup: Vec<_> = keys.iter().filter_map(Option::as_deref).collect();
-        let thumbnails = self.cache.get_many(&lookup);
+        let (preverified, mut preloaded) = self
+            .startup_cover_preloader
+            .take()
+            .map(StartupCoverPreloader::finish)
+            .unwrap_or_default();
+        let thumbnails = self.cache.get_many_with_preverified(&lookup, &preverified);
         let mut cache_hits = Vec::with_capacity(page.len());
         let mut paths = Vec::with_capacity(page.len());
         for key in &keys {
@@ -849,18 +854,13 @@ impl App {
             cache_hits.push(path.as_ref().ok().map(Option::is_some));
             paths.push(path.ok().flatten());
         }
-        let mut preloaded = self
-            .startup_cover_preloader
-            .take()
-            .map(StartupCoverPreloader::finish)
-            .unwrap_or_default();
         let mut covers: Vec<Option<slint::Image>> = vec![None; page.len()];
         let mut missing_indices = Vec::new();
         let mut missing_paths: Vec<Option<&std::path::Path>> = Vec::new();
         for (index, path) in paths.iter().enumerate() {
             if let Some(path) = path.as_deref() {
                 if let Some(buffer) = preloaded.remove(path) {
-                    covers[index] = Some(slint::Image::from_rgb8(buffer));
+                    covers[index] = Some(slint::Image::from_cached_rgb8(path, buffer));
                     continue;
                 }
                 missing_indices.push(index);
@@ -933,15 +933,16 @@ impl App {
 struct CoverPreloadQueue {
     paths: std::sync::OnceLock<Vec<PathBuf>>,
     next: std::sync::atomic::AtomicUsize,
+    preverified: std::sync::Mutex<std::collections::HashMap<String, crate::cache::VerifiedObject>>,
     decoded: std::sync::Mutex<
         std::collections::HashMap<PathBuf, slint::SharedPixelBuffer<slint::Rgb8Pixel>>,
     >,
 }
 
 /// Cooperative single-to-dual-core startup cover preloader. A single worker
-/// reads and decodes covers on core 1 while the main thread builds the Slint
-/// window and registers fonts on core 0; when `finish` is called, core 0 helps
-/// drain any remaining covers in parallel before joining the worker.
+/// reads, SHA-256 verifies, and decodes covers on core 1 while the main thread
+/// builds the Slint window and registers fonts on core 0; when `finish` is
+/// called, core 0 helps drain any remaining covers in parallel before joining.
 pub struct StartupCoverPreloader {
     queue: Arc<CoverPreloadQueue>,
     worker: std::thread::JoinHandle<()>,
@@ -952,6 +953,7 @@ impl StartupCoverPreloader {
         let queue = Arc::new(CoverPreloadQueue {
             paths: std::sync::OnceLock::new(),
             next: std::sync::atomic::AtomicUsize::new(0),
+            preverified: std::sync::Mutex::new(std::collections::HashMap::new()),
             decoded: std::sync::Mutex::new(std::collections::HashMap::new()),
         });
         let worker_queue = queue.clone();
@@ -963,16 +965,29 @@ impl StartupCoverPreloader {
         Self { queue, worker }
     }
 
-    pub fn finish(self) -> std::collections::HashMap<PathBuf, slint::SharedPixelBuffer<slint::Rgb8Pixel>> {
+    pub(crate) fn finish(
+        self,
+    ) -> (
+        std::collections::HashMap<String, crate::cache::VerifiedObject>,
+        std::collections::HashMap<PathBuf, slint::SharedPixelBuffer<slint::Rgb8Pixel>>,
+    ) {
         if self.queue.paths.get().is_some() {
             drain_preload_queue(&self.queue);
         }
         let _ = self.worker.join();
-        self.queue
+        let preverified = self
+            .queue
+            .preverified
+            .lock()
+            .map(|mut map| std::mem::take(&mut *map))
+            .unwrap_or_default();
+        let decoded = self
+            .queue
             .decoded
             .lock()
             .map(|mut map| std::mem::take(&mut *map))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        (preverified, decoded)
     }
 }
 
@@ -980,7 +995,10 @@ fn discover_startup_library_cover_paths(data_dir: &std::path::Path, profile: Dev
     use rusqlite::{Connection, OpenFlags};
 
     let library_db = data_dir.join("library.sqlite");
-    let covers_dir = data_dir.join("covers");
+    let covers_dir = match data_dir.join("covers").canonicalize() {
+        Ok(dir) => dir,
+        Err(_) => return Vec::new(),
+    };
     let cache_db = covers_dir.join("cache-index.sqlite3");
     if !library_db.is_file() || !cache_db.is_file() {
         return Vec::new();
@@ -1033,11 +1051,26 @@ fn discover_startup_library_cover_paths(data_dir: &std::path::Path, profile: Dev
     paths
 }
 
-fn decode_bounded_gray8_png(path: &std::path::Path) -> Option<slint::SharedPixelBuffer<slint::Rgb8Pixel>> {
+fn decode_bounded_cover_bytes(
+    path: &std::path::Path,
+    bytes: &[u8],
+) -> Option<slint::SharedPixelBuffer<slint::Rgb8Pixel>> {
     use image::ImageDecoder;
 
-    let (max_width, max_height) = sleep_screen::COVER_THUMBNAIL_BOUNDS;
-    let bytes = std::fs::read(path).ok()?;
+    let bounds = sleep_screen::COVER_THUMBNAIL_BOUNDS;
+    if path.extension().is_some_and(|ext| ext == "g8") {
+        let (width, height, gray) = crate::cache::decode_gray8_raw(bytes, bounds)?;
+        let mut rgb = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(width, height);
+        for (dst, &luma) in rgb.make_mut_slice().iter_mut().zip(gray) {
+            *dst = slint::Rgb8Pixel {
+                r: luma,
+                g: luma,
+                b: luma,
+            };
+        }
+        return Some(rgb);
+    }
+    let (max_width, max_height) = bounds;
     let decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(bytes)).ok()?;
     let (width, height) = decoder.dimensions();
     if width == 0
@@ -1069,20 +1102,33 @@ fn drain_preload_queue(queue: &CoverPreloadQueue) {
     let Some(paths) = queue.paths.get() else {
         return;
     };
-    let mut local = Vec::new();
+    let mut local_preverified = Vec::new();
+    let mut local_decoded = Vec::new();
     loop {
         let index = queue.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Some(path) = paths.get(index) else {
             break;
         };
-        if let Some(rgb) = decode_bounded_gray8_png(path) {
-            local.push((path.clone(), rgb));
+        if let Some((filename, evidence, bytes)) = crate::cache::preverify_cache_file(path) {
+            if evidence.digest_matches()
+                && let Some(rgb) = decode_bounded_cover_bytes(path, &bytes)
+            {
+                local_decoded.push((path.clone(), rgb));
+            }
+            local_preverified.push((filename, evidence));
         }
     }
-    if !local.is_empty()
+    if !local_preverified.is_empty()
+        && let Ok(mut guard) = queue.preverified.lock()
+    {
+        for (filename, evidence) in local_preverified {
+            guard.insert(filename, evidence);
+        }
+    }
+    if !local_decoded.is_empty()
         && let Ok(mut guard) = queue.decoded.lock()
     {
-        for (path, rgb) in local {
+        for (path, rgb) in local_decoded {
             guard.insert(path, rgb);
         }
     }
