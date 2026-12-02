@@ -163,6 +163,7 @@ enum ActionPublication {
     Full,
     ImageProcessingOnly,
     ReaderPageTurn,
+    FastPreRenderedTurn,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -269,6 +270,10 @@ struct ReaderState {
     preloaded_next_chapter: Option<reading::PreloadedNextChapter>,
     pending_next_chapter_preload: Option<(String, u32)>,
     prewarmed_glyph_target: Option<reading::GlyphPrewarmKey>,
+    prerender_window: Option<ReaderPrerenderWindow>,
+    prerendered_next_page: Option<reading::PreRenderedReaderPage>,
+    pending_fast_turn_commit: bool,
+    fast_turn_model_stale: bool,
 }
 
 impl ReaderState {
@@ -277,6 +282,7 @@ impl ReaderState {
         self.preloaded_next_chapter = None;
         self.pending_next_chapter_preload = None;
         self.prewarmed_glyph_target = None;
+        self.prerendered_next_page = None;
     }
 
     fn set_context(&mut self, book_id: &str, chapter_index: u32) {
@@ -288,6 +294,7 @@ impl ReaderState {
             self.chapter_index = chapter_index;
             self.chapter_cache = None;
             self.pending_next_chapter_preload = None;
+            self.prerendered_next_page = None;
             self.underline_body_revision = self.underline_body_revision.wrapping_add(1);
             self.underline_projection.clear();
             self.thought_context = None;
@@ -300,6 +307,7 @@ impl ReaderState {
             self.chapter_index = chapter_index;
             self.chapter_cache = None;
             self.pending_next_chapter_preload = None;
+            self.prerendered_next_page = None;
             self.underline_body_revision = self.underline_body_revision.wrapping_add(1);
             self.underline_projection.clear();
             self.thought_context = None;
@@ -310,6 +318,7 @@ impl ReaderState {
     fn replace_body(&mut self, body: String) {
         if self.body != body {
             self.chapter_cache = None;
+            self.prerendered_next_page = None;
             self.underline_body_revision = self.underline_body_revision.wrapping_add(1);
             self.underline_projection.clear();
             self.thought_context = None;
@@ -691,6 +700,10 @@ impl App {
                 preloaded_next_chapter: None,
                 pending_next_chapter_preload: None,
                 prewarmed_glyph_target: None,
+                prerender_window: None,
+                prerendered_next_page: None,
+                pending_fast_turn_commit: false,
+                fast_turn_model_stale: false,
             },
             article: ArticleState {
                 id: String::new(),
@@ -1019,6 +1032,7 @@ impl App {
             ActionPublication::Full => self.render(),
             ActionPublication::ImageProcessingOnly => self.sync_presented_image_processing(),
             ActionPublication::ReaderPageTurn => self.render_reader_page_turn(),
+            ActionPublication::FastPreRenderedTurn => Ok(()),
         }
     }
 
@@ -1050,6 +1064,7 @@ impl App {
         self.persist_session_updates()?;
         self.poll_task_wake_guard();
         self.poll_next_chapter_preload();
+        self.poll_reader_prerender_next_page();
         self.poll_reader_glyph_prewarm();
         if self
             .toast_until
@@ -1114,6 +1129,7 @@ impl App {
 
     fn persist_shutdown_state(&mut self) -> Result<()> {
         let saved = (|| {
+            self.flush_pending_fast_turn_commit()?;
             self.save_reader_session()?;
             self.finish_reading()?;
             self.save_preferences()
@@ -1358,6 +1374,7 @@ impl App {
         if self.route == route {
             return Ok(true);
         }
+        self.flush_pending_fast_turn_commit()?;
         if !matches!(route, Route::Library) {
             self.ensure_deferred_fonts_loaded()?;
         }
@@ -1761,15 +1778,23 @@ impl App {
         self.sync_presented_image_processing()
     }
 
-    fn render_clock(&self) {
+    fn render_clock(&mut self) {
         if let Some(ui) = self.ui.upgrade() {
             let clock = Utc::now()
                 .with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
                 .format("%H:%M")
                 .to_string();
-            ui.global::<ShellModel>().set_clock(clock.clone().into());
+            let shell = ui.global::<ShellModel>();
+            if shell.get_clock().as_str() == clock {
+                return;
+            }
+            shell.set_clock(clock.clone().into());
             ui.global::<ReaderModel>().set_clock(clock.clone().into());
             ui.global::<ArticleModel>().set_clock(clock.into());
+            self.reader.prerendered_next_page = None;
+            if self.reader.fast_turn_model_stale && matches!(self.route, Route::Reader(..)) {
+                let _ = self.render_reader_page_turn();
+            }
         }
     }
 

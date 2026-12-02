@@ -40,7 +40,11 @@ pub use orientation::{NativeOrientationError, NativeOrientationHandle, NativePor
 pub use refresh::{
     PhysicalRect, RefreshArea, RefreshError, RefreshHandle, RefreshRequest, RefreshWaveform,
 };
-pub use render_control::{NightModeConfig, RenderError, RenderHandle};
+pub use platform::render_offscreen_window_to_gray;
+pub use render_control::{
+    FrameRenderSpec, NightModeConfig, PreRenderedGrayFrame, RenderError, RenderHandle,
+    convert_rgb_scanline_to_gray,
+};
 pub use splash::{
     StartupFramebuffer, StartupHandoff, StartupImage, StartupImages, StartupPortraitSensor,
     StartupSplash,
@@ -74,6 +78,7 @@ struct UiCallbacks {
     wake: Option<Box<dyn FnMut()>>,
     startup_frame: Option<Box<dyn StartupFrameObserver>>,
     first_frame_completed: Option<Box<dyn FnOnce()>>,
+    fast_frame_presented: Option<Box<dyn FnMut(bool)>>,
 }
 
 /// How often to wake from suspend-to-RAM and how long to stay awake afterwards.
@@ -126,6 +131,13 @@ impl<State> KindleBackend<State> {
     /// has been rendered and presented to the panel.
     pub fn on_first_frame_completed(&self, callback: impl FnOnce() + 'static) {
         self.callbacks.borrow_mut().first_frame_completed = Some(Box::new(callback));
+    }
+
+    /// Run a callback immediately after a queued pre-rendered grayscale frame
+    /// is either presented to the EPDC (`true`) or rejected due to a concurrent
+    /// mode/geometry change (`false`, before Slint falls back to rendering).
+    pub fn on_fast_frame_presented(&self, callback: impl FnMut(bool) + 'static) {
+        self.callbacks.borrow_mut().fast_frame_presented = Some(Box::new(callback));
     }
 
     /// Hand off startup resources (opened framebuffer and verified portrait

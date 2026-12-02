@@ -3,8 +3,8 @@
 use std::fmt;
 use std::ops::Range;
 use std::os::fd::OwnedFd;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 
 use slint::Rgb8Pixel;
 
@@ -129,6 +129,34 @@ impl NightModeControl {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FrameRenderSpec {
+    pub width: u32,
+    pub height: u32,
+    pub rotation: u32,
+    pub invert: bool,
+    pub black_and_white: bool,
+}
+
+pub struct PreRenderedGrayFrame {
+    pub spec: FrameRenderSpec,
+    pub pixels: Vec<u8>,
+}
+
+pub fn convert_rgb_scanline_to_gray(
+    rgb: &[Rgb8Pixel],
+    dst: &mut [u8],
+    invert: bool,
+    black_and_white: bool,
+) {
+    let convert = GrayMode {
+        dark_mode: invert,
+        black_and_white,
+    }
+    .scanline_converter();
+    convert(rgb, dst);
+}
+
 /// A producer for renderer-owned preferences, with no LIPC or dynconf writes.
 /// Success acknowledges a request, not completion of a physical panel update.
 #[derive(Clone)]
@@ -137,11 +165,35 @@ pub struct RenderHandle {
     pub(crate) managed_sleep: Arc<ManagedSleepControl>,
     pub(crate) sleep_presentation: Arc<SleepPresentationControl>,
     pub(crate) dithering: Arc<DitheringControl>,
+    pub(crate) frame_spec: Arc<Mutex<Option<FrameRenderSpec>>>,
+    pub(crate) prerendered_frame: Arc<Mutex<Option<Arc<PreRenderedGrayFrame>>>>,
     pub(crate) wake: Arc<OwnedFd>,
     pub(crate) quit: Arc<AtomicBool>,
 }
 
 impl RenderHandle {
+    pub fn current_frame_spec(&self) -> Option<FrameRenderSpec> {
+        if self.quit.load(Ordering::SeqCst) {
+            return None;
+        }
+        self.frame_spec.lock().ok().and_then(|slot| *slot)
+    }
+
+    pub fn queue_prerendered_frame(
+        &self,
+        frame: Arc<PreRenderedGrayFrame>,
+    ) -> Result<(), RenderError> {
+        if self.quit.load(Ordering::SeqCst)
+            || self.managed_sleep.state() == ManagedSleepState::Terminated
+        {
+            return Err(RenderError::EventLoopTerminated);
+        }
+        if let Ok(mut slot) = self.prerendered_frame.lock() {
+            *slot = Some(frame);
+        }
+        crate::wakeup::poke(&self.wake);
+        Ok(())
+    }
     /// Eligibility is based on reviewed hardware identity and native metadata.
     /// It does not claim that a Y4 update was accepted or completed by the panel.
     pub fn hardware_y4_available(&self) -> bool {
@@ -1186,6 +1238,8 @@ mod tests {
             managed_sleep: Arc::new(ManagedSleepControl::default()),
             sleep_presentation: Arc::new(SleepPresentationControl::default()),
             dithering: Arc::new(DitheringControl::default()),
+            frame_spec: Arc::new(Mutex::new(None)),
+            prerendered_frame: Arc::new(Mutex::new(None)),
             wake: wakeup.write.clone(),
             quit: Arc::new(AtomicBool::new(false)),
         };
@@ -1285,6 +1339,8 @@ mod tests {
             managed_sleep: Arc::new(ManagedSleepControl::default()),
             sleep_presentation: Arc::new(SleepPresentationControl::default()),
             dithering: Arc::new(DitheringControl::default()),
+            frame_spec: Arc::new(Mutex::new(None)),
+            prerendered_frame: Arc::new(Mutex::new(None)),
             wake: wakeup.write.clone(),
             quit: Arc::new(AtomicBool::new(false)),
         };
@@ -1328,6 +1384,8 @@ mod tests {
             managed_sleep: Arc::new(ManagedSleepControl::default()),
             sleep_presentation: Arc::new(SleepPresentationControl::default()),
             dithering: Arc::new(DitheringControl::default()),
+            frame_spec: Arc::new(Mutex::new(None)),
+            prerendered_frame: Arc::new(Mutex::new(None)),
             wake: wakeup.write.clone(),
             quit: Arc::new(AtomicBool::new(false)),
         };
@@ -1383,6 +1441,8 @@ mod tests {
             managed_sleep: Arc::new(ManagedSleepControl::default()),
             sleep_presentation: Arc::new(SleepPresentationControl::default()),
             dithering: Arc::new(DitheringControl::new(true)),
+            frame_spec: Arc::new(Mutex::new(None)),
+            prerendered_frame: Arc::new(Mutex::new(None)),
             wake: wake.write,
             quit: Arc::new(AtomicBool::new(false)),
         };

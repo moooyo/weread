@@ -80,6 +80,22 @@ pub enum ManagedSleepState {
     Terminated,
 }
 
+/// Complete physical rendering specification for an offscreen pre-rendered frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameRenderSpec {
+    pub width: u32,
+    pub height: u32,
+    pub rotation: u32,
+    pub invert: bool,
+    pub black_and_white: bool,
+}
+
+/// Tightly packed 8-bit grayscale panel frame matching `spec`.
+pub struct PreRenderedGrayFrame {
+    pub spec: FrameRenderSpec,
+    pub pixels: Vec<u8>,
+}
+
 /// A complete raw image rectangle in unrotated physical framebuffer pixels.
 /// This deliberately differs from RefreshRect's logical design coordinates.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -193,6 +209,25 @@ pub trait RenderSink: Send + Sync {
 
     fn native_output_inverted(&self) -> Option<bool> {
         None
+    }
+
+    fn current_frame_spec(&self) -> Option<FrameRenderSpec> {
+        None
+    }
+
+    fn render_offscreen_gray_frame(
+        &self,
+        _spec: FrameRenderSpec,
+        _scale_factor: f32,
+    ) -> Option<PreRenderedGrayFrame> {
+        None
+    }
+
+    fn queue_prerendered_frame(
+        &self,
+        _frame: PreRenderedGrayFrame,
+    ) -> Result<bool, PlatformError> {
+        Ok(false)
     }
 
     fn set_native_output_inverted(&self, _: bool) -> Result<(), PlatformError> {
@@ -638,6 +673,37 @@ impl Platform {
         }
     }
 
+    pub fn current_frame_spec(&self) -> Option<FrameRenderSpec> {
+        self.render_sink
+            .lock()
+            .ok()
+            .and_then(|sink| sink.as_ref().and_then(|s| s.current_frame_spec()))
+    }
+
+    pub fn render_offscreen_gray_frame(
+        &self,
+        spec: FrameRenderSpec,
+        scale_factor: f32,
+    ) -> Option<PreRenderedGrayFrame> {
+        let sink = self.render_sink.lock().ok().and_then(|sink| sink.clone())?;
+        sink.render_offscreen_gray_frame(spec, scale_factor)
+    }
+
+    pub fn queue_prerendered_frame(
+        &self,
+        frame: PreRenderedGrayFrame,
+    ) -> Result<bool, PlatformError> {
+        let sink = self
+            .render_sink
+            .lock()
+            .map_err(|_| PlatformError::Operation("render sink lock was poisoned".into()))?
+            .clone();
+        match sink {
+            Some(sink) => sink.queue_prerendered_frame(frame),
+            None => Ok(false),
+        }
+    }
+
     /// Keep a task active without changing persistent power settings.
     ///
     /// The initial reset must succeed before a guard is returned. Subsequent
@@ -1005,6 +1071,58 @@ impl RenderSink for KindleRenderSink {
             NativeState::Resuming => ManagedSleepState::Resuming,
             NativeState::Terminated => ManagedSleepState::Terminated,
         })
+    }
+
+    fn current_frame_spec(&self) -> Option<FrameRenderSpec> {
+        self.handle
+            .current_frame_spec()
+            .map(|spec| FrameRenderSpec {
+                width: spec.width,
+                height: spec.height,
+                rotation: spec.rotation,
+                invert: spec.invert,
+                black_and_white: spec.black_and_white,
+            })
+    }
+
+    fn render_offscreen_gray_frame(
+        &self,
+        spec: FrameRenderSpec,
+        scale_factor: f32,
+    ) -> Option<PreRenderedGrayFrame> {
+        let native_spec = slint_backend_kindle::FrameRenderSpec {
+            width: spec.width,
+            height: spec.height,
+            rotation: spec.rotation,
+            invert: spec.invert,
+            black_and_white: spec.black_and_white,
+        };
+        slint_backend_kindle::render_offscreen_window_to_gray(native_spec, scale_factor).map(
+            |frame| PreRenderedGrayFrame {
+                spec,
+                pixels: frame.pixels,
+            },
+        )
+    }
+
+    fn queue_prerendered_frame(
+        &self,
+        frame: PreRenderedGrayFrame,
+    ) -> Result<bool, PlatformError> {
+        let native_frame = Arc::new(slint_backend_kindle::PreRenderedGrayFrame {
+            spec: slint_backend_kindle::FrameRenderSpec {
+                width: frame.spec.width,
+                height: frame.spec.height,
+                rotation: frame.spec.rotation,
+                invert: frame.spec.invert,
+                black_and_white: frame.spec.black_and_white,
+            },
+            pixels: frame.pixels,
+        });
+        self.handle
+            .queue_prerendered_frame(native_frame)
+            .map(|()| true)
+            .map_err(|error| PlatformError::Operation(error.to_string()))
     }
 }
 

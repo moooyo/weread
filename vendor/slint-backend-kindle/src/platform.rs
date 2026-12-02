@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::Path;
@@ -10,9 +10,11 @@ use std::time::{Duration, Instant};
 
 use slint::Rgb8Pixel;
 use slint::platform::software_renderer::{
-    MinimalSoftwareWindow, RenderingRotation, RepaintBufferType,
+    LineBufferProvider, MinimalSoftwareWindow, RenderingRotation, RepaintBufferType,
 };
-use slint::platform::{Clipboard, EventLoopProxy, Platform, PlatformError, WindowAdapter};
+use slint::platform::{
+    Clipboard, EventLoopProxy, Platform, PlatformError, WindowAdapter, WindowEvent,
+};
 
 use crate::clipboard::{ClipboardKind, ClipboardStore};
 use crate::dithering::{
@@ -31,7 +33,8 @@ use crate::refresh::{
     PendingRefresh, PhysicalRect, RefreshHandle, RefreshWaveform, ResolvedRefresh,
 };
 use crate::render_control::{
-    GrayMode, GrayRenderer, NightModeConfig, NightModeControl, RenderHandle,
+    FrameRenderSpec, GrayMode, GrayRenderer, NightModeConfig, NightModeControl,
+    PreRenderedGrayFrame, RenderHandle, convert_rgb_scanline_to_gray,
 };
 use crate::sleep_presentation::SleepPresentationControl;
 use crate::touch::{TouchInput, TransitionDrain, has_accelerometer};
@@ -44,8 +47,83 @@ const ANIMATION_FRAME: Duration = Duration::from_millis(33);
 const ORIENTATION_TIMEOUT: Duration = Duration::from_millis(500);
 const ORIENTATION_POLL: Duration = Duration::from_millis(10);
 
+thread_local! {
+    static OFFSCREEN_WINDOW: RefCell<Option<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(None) };
+}
+
+struct GrayLineProvider<'a> {
+    width: usize,
+    rgb_line: Vec<Rgb8Pixel>,
+    gray: &'a mut [u8],
+    invert: bool,
+    black_and_white: bool,
+}
+
+impl LineBufferProvider for GrayLineProvider<'_> {
+    type TargetPixel = Rgb8Pixel;
+
+    fn process_line(
+        &mut self,
+        line: usize,
+        range: core::ops::Range<usize>,
+        render_fn: impl FnOnce(&mut [Self::TargetPixel]),
+    ) {
+        let rgb_slice = &mut self.rgb_line[range.clone()];
+        render_fn(rgb_slice);
+        let row_start = line * self.width;
+        convert_rgb_scanline_to_gray(
+            rgb_slice,
+            &mut self.gray[row_start + range.start..row_start + range.end],
+            self.invert,
+            self.black_and_white,
+        );
+    }
+}
+
+/// Render the most recently created offscreen Slint window directly into a
+/// tightly packed 8-bit grayscale frame matching `spec`.
+pub fn render_offscreen_window_to_gray(
+    spec: FrameRenderSpec,
+    scale_factor: f32,
+) -> Option<PreRenderedGrayFrame> {
+    let adapter = OFFSCREEN_WINDOW.with(|slot| slot.borrow().clone())?;
+    let width = spec.width as usize;
+    let height = spec.height as usize;
+    let total = width.checked_mul(height)?;
+    if total == 0 {
+        return None;
+    }
+    let rotation = match spec.rotation % 360 {
+        90 => RenderingRotation::Rotate90,
+        180 => RenderingRotation::Rotate180,
+        270 => RenderingRotation::Rotate270,
+        _ => RenderingRotation::NoRotation,
+    };
+    adapter.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
+    adapter.set_size(portrait_window_size(spec.width, spec.height, spec.rotation));
+    adapter.request_redraw();
+    let paper_gray = if spec.invert { 0x00 } else { 0xff };
+    let mut pixels = vec![paper_gray; total];
+    let mut drawn = false;
+    adapter.draw_if_needed(|renderer| {
+        renderer.set_rendering_rotation(rotation);
+        renderer.set_repaint_buffer_type(RepaintBufferType::NewBuffer);
+        let provider = GrayLineProvider {
+            width,
+            rgb_line: vec![Rgb8Pixel::default(); width],
+            gray: &mut pixels,
+            invert: spec.invert,
+            black_and_white: spec.black_and_white,
+        };
+        renderer.render_by_line(provider);
+        drawn = true;
+    });
+    drawn.then_some(PreRenderedGrayFrame { spec, pixels })
+}
+
 pub(crate) struct KindlePlatform {
     pub(crate) window: Rc<MinimalSoftwareWindow>,
+    primary_window_taken: Cell<bool>,
     default_font_data: Option<&'static [u8]>,
     start: Instant,
     queue: Queue,
@@ -58,6 +136,8 @@ pub(crate) struct KindlePlatform {
     managed_sleep: Arc<ManagedSleepControl>,
     sleep_presentation: Arc<SleepPresentationControl>,
     dithering: Arc<DitheringControl>,
+    frame_spec: Arc<Mutex<Option<FrameRenderSpec>>>,
+    prerendered_frame: Arc<Mutex<Option<Arc<PreRenderedGrayFrame>>>>,
     dithering_identity_supported: bool,
     rotation: Arc<AtomicU32>,
     native_orientation: Arc<Mutex<OrientationRequest>>,
@@ -80,6 +160,7 @@ impl KindlePlatform {
         let dithering_identity_supported = native_hardware_y4_eligible();
         Ok(Self {
             window,
+            primary_window_taken: Cell::new(false),
             default_font_data: None,
             start: Instant::now(),
             queue: Arc::new(Mutex::new(Vec::new())),
@@ -92,6 +173,8 @@ impl KindlePlatform {
             managed_sleep: Arc::new(ManagedSleepControl::default()),
             sleep_presentation: Arc::new(SleepPresentationControl::default()),
             dithering: Arc::new(DitheringControl::new(dithering_identity_supported)),
+            frame_spec: Arc::new(Mutex::new(None)),
+            prerendered_frame: Arc::new(Mutex::new(None)),
             dithering_identity_supported,
             rotation,
             native_orientation: Arc::new(Mutex::new(OrientationRequest::default())),
@@ -130,6 +213,8 @@ impl KindlePlatform {
             managed_sleep: self.managed_sleep.clone(),
             sleep_presentation: self.sleep_presentation.clone(),
             dithering: self.dithering.clone(),
+            frame_spec: self.frame_spec.clone(),
+            prerendered_frame: self.prerendered_frame.clone(),
             wake: self.wakeup.write.clone(),
             quit: self.quit_flag.clone(),
         }
@@ -256,7 +341,14 @@ impl Platform for KindlePlatform {
     }
 
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
-        Ok(self.window.clone())
+        if !self.primary_window_taken.replace(true) {
+            return Ok(self.window.clone());
+        }
+        let offscreen = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        OFFSCREEN_WINDOW.with(|slot| {
+            *slot.borrow_mut() = Some(offscreen.clone());
+        });
+        Ok(offscreen)
     }
 
     fn duration_since_start(&self) -> Duration {
@@ -358,6 +450,8 @@ impl Platform for KindlePlatform {
         let mut restore_full_frame = false;
         let mut presentation_barrier = true;
         let mut post_frame_input = PostFrameInputGate::default();
+        let mut slint_needs_new_buffer = false;
+        let mut fast_frame_presented = self.callbacks.borrow_mut().fast_frame_presented.take();
 
         loop {
             if self.quit_flag.load(Ordering::SeqCst) {
@@ -687,6 +781,16 @@ impl Platform for KindlePlatform {
                 || image_scene_changed
                 || (post_frame_input.waiting && mode_changed);
             let render_rotation = (applied_rotation + portrait.controller.render_offset()) % 360;
+            let current_spec = FrameRenderSpec {
+                width: panel_width,
+                height: panel_height,
+                rotation: render_rotation,
+                invert: output_mode.dark_mode,
+                black_and_white: output_mode.black_and_white,
+            };
+            if let Ok(mut spec_slot) = self.frame_spec.lock() {
+                *spec_slot = Some(current_spec);
+            }
             if force_full {
                 self.window.set_size(portrait_window_size(
                     panel_width,
@@ -702,6 +806,63 @@ impl Platform for KindlePlatform {
                 .lock()
                 .expect("refresh queue poisoned")
                 .take();
+            let fast_frame = self
+                .prerendered_frame
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take());
+            if let Some(frame) = fast_frame {
+                let eligible = !force_full
+                    && !mode_changed
+                    && !night_mode.changed
+                    && sleep_presentation_token.is_none()
+                    && !initial_scene_pending
+                    && !restore_full_frame
+                    && image_snapshot.regions.is_empty()
+                    && rendered_image_scene.regions.is_empty()
+                    && frame.spec == current_spec
+                    && frame.pixels.len() == (panel_width as usize) * (panel_height as usize);
+                if eligible {
+                    let copied = frame_buffer.with_8bpp_rows(
+                        0..panel_height as usize,
+                        |fb_slice, stride| {
+                            let row_width = panel_width as usize;
+                            for (row, src) in frame.pixels.chunks_exact(row_width).enumerate() {
+                                let dst_start = row * stride;
+                                fb_slice[dst_start..dst_start + row_width].copy_from_slice(src);
+                            }
+                        },
+                    );
+                    if copied {
+                        let panel_rect = PhysicalRect {
+                            x: 0,
+                            y: 0,
+                            width: panel_width,
+                            height: panel_height,
+                        };
+                        if let Some(refresh) = crate::refresh::resolve(
+                            pending,
+                            Some(panel_rect),
+                            panel_width,
+                            panel_height,
+                            render_rotation,
+                        ) {
+                            frame_buffer.refresh_planned(refresh);
+                        }
+                        slint_needs_new_buffer = true;
+                        last_interaction = Instant::now();
+                        if let Some(callback) = fast_frame_presented.as_mut() {
+                            callback(true);
+                        }
+                        continue;
+                    }
+                }
+                if let Some(callback) = fast_frame_presented.as_mut() {
+                    callback(false);
+                }
+                slint_needs_new_buffer = true;
+                self.window.request_redraw();
+            }
             if !pending.is_empty() {
                 self.window.request_redraw();
             }
@@ -709,6 +870,8 @@ impl Platform for KindlePlatform {
             let mut did_render = false;
             let mut observed_frame = None;
             let mut draw_start = None;
+            let force_new_buffer = force_full || observed_frame.is_some() || slint_needs_new_buffer;
+            let _ = force_new_buffer;
             self.window.draw_if_needed(|renderer| {
                 did_render = true;
                 observed_frame = prepare_startup_frame(&mut startup_frame, || {
@@ -723,7 +886,9 @@ impl Platform for KindlePlatform {
                     _ => RenderingRotation::NoRotation,
                 };
                 renderer.set_rendering_rotation(rotation);
-                if force_full || observed_frame.is_some() {
+                let use_new_buffer =
+                    force_full || observed_frame.is_some() || slint_needs_new_buffer;
+                if use_new_buffer {
                     renderer.set_repaint_buffer_type(RepaintBufferType::NewBuffer);
                 }
                 draw_start = crate::startup_timing::FirstDraw::begin(
@@ -738,8 +903,9 @@ impl Platform for KindlePlatform {
                 if draw_start.is_some() {
                     crate::startup_timing::mark("first_application_frame_render_done");
                 }
-                if force_full || observed_frame.is_some() {
+                if use_new_buffer {
                     renderer.set_repaint_buffer_type(RepaintBufferType::ReusedBuffer);
+                    slint_needs_new_buffer = false;
                 }
                 let origin = dirty.bounding_box_origin();
                 let size = dirty.bounding_box_size();
@@ -2360,6 +2526,8 @@ mod managed_sleep_tests {
                 crate::sleep_presentation::SleepPresentationControl::default(),
             ),
             dithering: Arc::new(crate::dithering::DitheringControl::default()),
+            frame_spec: Arc::new(std::sync::Mutex::new(None)),
+            prerendered_frame: Arc::new(std::sync::Mutex::new(None)),
             wake: wake.write,
             quit: Arc::new(AtomicBool::new(false)),
         };

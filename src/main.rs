@@ -619,6 +619,14 @@ fn run(arguments: Arguments) -> Result<()> {
                 weread::diagnostic!("Deferred startup work failed: {error:#}");
             }
         });
+        let fast_turn_app = Rc::downgrade(&application);
+        backend.on_fast_frame_presented(move |accepted| {
+            if let Some(app) = fast_turn_app.upgrade()
+                && let Err(error) = app.borrow_mut().on_fast_frame_presented(accepted)
+            {
+                weread::diagnostic!("Fast page-turn post-present failed: {error:#}");
+            }
+        });
     }
     #[cfg(all(feature = "kindle", target_os = "linux"))]
     if let (Some(backend), Some(request)) = (_kindle_backend.as_ref(), frame_request) {

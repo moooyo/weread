@@ -467,3 +467,99 @@ fn next_chapter_preload_activates_near_chapter_end_and_consumes_on_turn() -> Res
     .join()
     .unwrap()
 }
+
+#[test]
+fn prerendered_next_page_queues_fast_frame_and_commits_position_after_present() -> Result<()> {
+    use crate::platform::{FrameRenderSpec, PreRenderedGrayFrame, RenderSink};
+    use std::sync::{Arc, Mutex};
+
+    struct MockFastRenderSink {
+        spec: FrameRenderSpec,
+        rendered_calls: Mutex<usize>,
+        queued: Mutex<Vec<PreRenderedGrayFrame>>,
+    }
+
+    impl RenderSink for MockFastRenderSink {
+        fn set_dark_mode(&self, _: bool) -> std::result::Result<(), crate::platform::PlatformError> {
+            Ok(())
+        }
+        fn current_frame_spec(&self) -> Option<FrameRenderSpec> {
+            Some(self.spec)
+        }
+        fn render_offscreen_gray_frame(
+            &self,
+            spec: FrameRenderSpec,
+            _scale_factor: f32,
+        ) -> Option<PreRenderedGrayFrame> {
+            *self.rendered_calls.lock().unwrap() += 1;
+            Some(PreRenderedGrayFrame {
+                spec,
+                pixels: vec![0xaa; (spec.width * spec.height) as usize],
+            })
+        }
+        fn queue_prerendered_frame(
+            &self,
+            frame: PreRenderedGrayFrame,
+        ) -> std::result::Result<bool, crate::platform::PlatformError> {
+            self.queued.lock().unwrap().push(frame);
+            Ok(true)
+        }
+    }
+
+    std::thread::spawn(|| -> Result<()> {
+        let windows = Rc::new(RefCell::new(Vec::new()));
+        slint::platform::set_platform(Box::new(ReaderTestPlatform {
+            windows: windows.clone(),
+            elapsed: Rc::new(Cell::new(Duration::ZERO)),
+        }))?;
+        let metrics = reader_test_metrics()?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let directory = tempfile::tempdir()?;
+        let (ui, application) = attach_reader_fixture(directory.path(), &metrics, &runtime)?;
+        let sink = Arc::new(MockFastRenderSink {
+            spec: FrameRenderSpec {
+                width: 16,
+                height: 16,
+                rotation: 0,
+                invert: false,
+                black_and_white: false,
+            },
+            rendered_calls: Mutex::new(0),
+            queued: Mutex::new(Vec::new()),
+        });
+        let body: String = (0..128)
+            .map(|p| format!("Paragraph {p:03}: Clean text page for offscreen prerender verification.\n"))
+            .collect();
+        {
+            let mut app = application.borrow_mut();
+            app.platform.set_render_sink(sink.clone())?;
+            seed_pointer_turn_reader(&mut app, 6, &body)?;
+            // Seed puts us on page index 1 (>0); idle tick pre-renders page index 2.
+            app.tick()?;
+            assert_eq!(*sink.rendered_calls.lock().unwrap(), 1);
+            assert!(app.reader.prerendered_next_page.is_some());
+
+            // Forward page turn consumes the pre-rendered frame without touching ReaderModel yet.
+            let expected_start = app.reader.paginator.as_ref().unwrap().pages[2].start;
+            app.dispatch("reader", "turn", "1")?;
+            assert_eq!(sink.queued.lock().unwrap().len(), 1);
+            assert!(app.reader.pending_fast_turn_commit);
+            assert!(app.reader.fast_turn_model_stale);
+
+            // Post-present callback commits SQLite position and pre-renders page index 3 immediately.
+            app.on_fast_frame_presented(true)?;
+            assert!(!app.reader.pending_fast_turn_commit);
+            let saved = app.store.position(POINTER_TURN_BOOK)?.unwrap();
+            assert_eq!(saved.char_offset, expected_start);
+            assert_eq!(*sink.rendered_calls.lock().unwrap(), 2);
+            assert!(app.reader.prerendered_next_page.is_some());
+        }
+        application.borrow_mut().terminal_shutdown()?;
+        ui.hide()?;
+        Ok(())
+    })
+    .join()
+    .unwrap()
+}

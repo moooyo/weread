@@ -3,7 +3,7 @@ import { Strings } from "strings.slint";
 import { ActionButton, IconButton, Icon, RadioChoiceRow, ProgressTrack, PressArea, Toast } from "widgets.slint";
 import { LibraryScreen, LibraryModel, DetailScreen, DetailModel } from "bookstore.slint";
 import { LoginScreen, LoginModel, SearchScreen, SearchModel } from "auth.slint";
-import { ReaderScreen, ReaderModel, ArticleScreen, ArticleModel } from "reader.slint";
+import { ReaderScreen, ReaderModel, ReaderLine, ArticleScreen, ArticleModel } from "reader.slint";
 import { PublicationScreen, StatisticsScreen, SettingsScreen, AuxiliaryModel } from "auxiliary.slint";
 import { SleepScreen, SleepScreenModel } from "sleep-screen.slint";
 
@@ -232,5 +232,87 @@ export component AppWindow inherits Window {
     if SleepScreenModel.active: SleepScreen {
         width: parent.width;
         height: parent.height;
+    }
+}
+
+export component ReaderPrerenderWindow inherits Window {
+    in property <bool> scribe;
+    in property <string> ui-font: "Noto Sans CJK SC";
+    in property <string> font-family: "Noto Serif CJK SC";
+    in property <int> font-size: 22;
+    in property <int> weight: 400;
+    in property <float> line-height: 1.5;
+    in property <int> margin: 48;
+    in property <string> indent-choice: "2";
+    in property <string> book-title;
+    in property <string> clock;
+    in property <bool> bookmarked;
+    in property <string> chapter-title;
+    in property <string> access-label;
+    in property <string> footer;
+    in property <[ReaderLine]> lines;
+    background: Theme.paper;
+    default-font-family: root.ui-font;
+    default-font-size: 18px;
+    property <length> body-top: root.scribe ? 76px : 54px;
+    property <length> indent-width: root.font-size * (root.indent-choice == "0" ? 0px : root.indent-choice == "1" ? 1px : 2px);
+    Rectangle {
+        x: 0px; y: 0px;
+        width: root.width;
+        height: root.height;
+        Rectangle {
+            x: 0px; y: 0px; width: parent.width;
+            height: root.scribe ? 48px : 36px;
+            HorizontalLayout {
+                padding-left: root.margin * 1px;
+                padding-right: root.margin * 1px;
+                Text { text: root.book-title; font-family: root.ui-font; font-size: 14px; color: Theme.secondary; vertical-alignment: bottom; overflow: elide; horizontal-stretch: 1; }
+                Text { text: root.clock; font-family: root.ui-font; font-size: 14px; color: Theme.secondary; vertical-alignment: bottom; }
+            }
+        }
+        if root.bookmarked: Rectangle {
+            x: parent.width - root.margin * 1px - 16px;
+            y: 0px;
+            width: 16px; height: 32px; background: Theme.ink;
+        }
+        Rectangle {
+            x: root.margin * 1px;
+            y: root.body-top;
+            width: parent.width - root.margin * 2px;
+            height: parent.height - root.body-top - 48px;
+            clip: true;
+            for line[index] in root.lines: Rectangle {
+                x: 0px; width: parent.width;
+                y: line.height > 0 ? line.y * 1px : index * root.font-size * root.line-height * 1px;
+                height: line.height > 0 ? line.height * 1px : root.font-size * root.line-height * 1px;
+                Text {
+                    x: line.indent ? root.indent-width : 0px;
+                    y: 0px;
+                    width: parent.width - self.x;
+                    height: parent.height;
+                    text: line.text;
+                    horizontal-alignment: left;
+                    font-family: root.font-family;
+                    font-size: root.font-size * 1px;
+                    font-weight: root.weight;
+                    letter-spacing: line.letter-spacing * 1px;
+                    color: Theme.ink;
+                    vertical-alignment: center;
+                    overflow: clip;
+                }
+            }
+        }
+        Rectangle {
+            x: 0px; width: parent.width;
+            y: parent.height - self.height;
+            height: root.scribe ? 48px : 40px;
+            HorizontalLayout {
+                padding-left: root.margin * 1px;
+                padding-right: root.margin * 1px;
+                spacing: 16px;
+                Text { text: root.chapter-title + (root.access-label == "" ? "" : " · " + root.access-label); font-family: root.ui-font; font-size: 14px; color: Theme.secondary; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                Text { text: root.footer; font-family: root.ui-font; font-size: 14px; color: Theme.secondary; vertical-alignment: center; }
+            }
+        }
     }
 }
