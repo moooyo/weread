@@ -87,6 +87,16 @@ impl CachedProgressFormula {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct GlyphPrewarmKey {
+    book_id: String,
+    chapter_index: u32,
+    page_index: usize,
+    font_family: String,
+    weight: u16,
+    physical_px: i16,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct ReaderChapterCache {
     book_id: String,
@@ -2505,6 +2515,79 @@ impl App {
                 notes_panel: self.reader.notes_panel,
                 prepared,
             });
+        }
+    }
+
+    pub(super) fn poll_reader_glyph_prewarm(&mut self) {
+        const GLYPHS_PER_IDLE_TICK: usize = 48;
+        if !self.reader_is_active_page() || self.reader.selection.is_some() {
+            return;
+        }
+        let Route::Reader(ref book_id, chapter_index) = self.route else {
+            return;
+        };
+        let Some(ui) = self.ui.upgrade() else {
+            return;
+        };
+        let Some(font) = self.reader_font() else {
+            return;
+        };
+        let weight = self.reader.preferences.weight.clamp(100, 900) as u16;
+        let scale_factor = ui.window().scale_factor();
+        let physical_px = (self.reader.preferences.font_size as f32 * scale_factor).round() as i16;
+        if physical_px <= 0 {
+            return;
+        }
+        let Some(paginator) = self.reader.paginator.as_ref() else {
+            return;
+        };
+        let next_intra_index = paginator.current_index().saturating_add(1);
+        let (target_chapter, target_page_index, lines) = if next_intra_index < paginator.pages.len()
+        {
+            (
+                chapter_index,
+                next_intra_index,
+                paginator.pages[next_intra_index].lines.as_slice(),
+            )
+        } else if let Some(preloaded) = self.reader.preloaded_next_chapter.as_ref().filter(|p| {
+            p.book_id == *book_id
+                && p.preferences == self.reader.preferences
+                && p.viewport == self.platform.logical_viewport_size()
+                && p.notes_panel == self.reader.notes_panel
+        }) && let Some(next_paginator) = preloaded.prepared.paginator.as_ref()
+            && let Some(first_page) = next_paginator.pages.first()
+        {
+            (preloaded.chapter_index, 0, first_page.lines.as_slice())
+        } else {
+            return;
+        };
+        let key = GlyphPrewarmKey {
+            book_id: book_id.clone(),
+            chapter_index: target_chapter,
+            page_index: target_page_index,
+            font_family: font.family.clone(),
+            weight,
+            physical_px,
+        };
+        if self.reader.prewarmed_glyph_target.as_ref() == Some(&key) {
+            return;
+        }
+        let mut remaining = GLYPHS_PER_IDLE_TICK;
+        for line in lines {
+            if remaining == 0 {
+                break;
+            }
+            let rasterized = slint::platform::software_renderer::SoftwareRenderer::prewarm_text_glyphs(
+                &key.font_family,
+                key.weight,
+                key.physical_px,
+                &line.text,
+                remaining,
+            );
+            remaining = remaining.saturating_sub(rasterized);
+        }
+        if remaining > 0 {
+            self.reader.prewarmed_glyph_target = Some(key);
         }
     }
 

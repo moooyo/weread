@@ -268,6 +268,7 @@ struct ReaderState {
     chapter_cache: Option<reading::ReaderChapterCache>,
     preloaded_next_chapter: Option<reading::PreloadedNextChapter>,
     pending_next_chapter_preload: Option<(String, u32)>,
+    prewarmed_glyph_target: Option<reading::GlyphPrewarmKey>,
 }
 
 impl ReaderState {
@@ -275,6 +276,7 @@ impl ReaderState {
         self.chapter_cache = None;
         self.preloaded_next_chapter = None;
         self.pending_next_chapter_preload = None;
+        self.prewarmed_glyph_target = None;
     }
 
     fn set_context(&mut self, book_id: &str, chapter_index: u32) {
@@ -688,6 +690,7 @@ impl App {
                 chapter_cache: None,
                 preloaded_next_chapter: None,
                 pending_next_chapter_preload: None,
+                prewarmed_glyph_target: None,
             },
             article: ArticleState {
                 id: String::new(),
@@ -1047,6 +1050,7 @@ impl App {
         self.persist_session_updates()?;
         self.poll_task_wake_guard();
         self.poll_next_chapter_preload();
+        self.poll_reader_glyph_prewarm();
         if self
             .toast_until
             .is_some_and(|until| Instant::now() >= until)

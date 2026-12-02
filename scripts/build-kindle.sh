@@ -32,7 +32,7 @@ zig cc -target arm-linux-gnueabihf.2.4 -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-a
     -Wl,-z,relro,-z,now -s "$REPO_ROOT/packaging/kindle/native_query.c" -ldl \
     -o "$CARGO_TARGET_DIR/$TARGET/release/weread-native-query"
 
-mkdir -p "$STAGED_APP/config" "$STAGED_APP/licenses/fonts" "$STAGED_APP/licenses/pinyin" "$STAGED_APP/licenses/backend" "$STAGED_APP/licenses/zip" "$STAGED_APP/licenses/core" "$STAGED_APP/licenses/swash" "$STAGED_APP/licenses/zeno" "$STAGING_ROOT/documents"
+mkdir -p "$STAGED_APP/config" "$STAGED_APP/licenses/fonts" "$STAGED_APP/licenses/pinyin" "$STAGED_APP/licenses/backend" "$STAGED_APP/licenses/zip" "$STAGED_APP/licenses/core" "$STAGED_APP/licenses/renderer" "$STAGED_APP/licenses/swash" "$STAGED_APP/licenses/zeno" "$STAGING_ROOT/documents"
 # Remove the retired helper if this build reuses an older staging directory.
 rm -f -- "$STAGED_APP/weread-wifi-helper"
 install -m 755 "$CARGO_TARGET_DIR/$TARGET/release/weread" "$STAGED_APP/weread"
@@ -64,6 +64,9 @@ for notice in LICENSE UPSTREAM_REVISION PATCHES.md; do
 done
 for notice in NOTICE.md UPSTREAM_REVISION PATCHES.md SOURCE_PROVENANCE.json; do
     install -m 644 "$REPO_ROOT/vendor/i-slint-core/$notice" "$STAGED_APP/licenses/core/$notice"
+done
+for notice in NOTICE.md UPSTREAM_REVISION PATCHES.md; do
+    install -m 644 "$REPO_ROOT/vendor/i-slint-renderer-software/$notice" "$STAGED_APP/licenses/renderer/$notice"
 done
 for notice in LICENSE-MIT LICENSE-APACHE UPSTREAM_REVISION PATCHES.md SOURCE_PROVENANCE.json; do
     install -m 644 "$REPO_ROOT/vendor/swash/$notice" "$STAGED_APP/licenses/swash/$notice"

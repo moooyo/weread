@@ -454,6 +454,11 @@ fn next_chapter_preload_activates_near_chapter_end_and_consumes_on_turn() -> Res
             assert_eq!(app.reader.body, ch1_body);
             assert!(app.reader.preloaded_next_chapter.is_none());
             assert_eq!(ui.global::<ReaderModel>().get_page(), 1);
+            // Idle ticks incrementally warm the next page's glyphs and then mark it complete.
+            for _ in 0..8 {
+                app.tick()?;
+            }
+            assert!(app.reader.prewarmed_glyph_target.is_some());
         }
         application.borrow_mut().terminal_shutdown()?;
         ui.hide()?;
