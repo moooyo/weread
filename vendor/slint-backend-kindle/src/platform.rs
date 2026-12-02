@@ -118,7 +118,10 @@ pub fn render_offscreen_window_to_gray(
         renderer.render_by_line(provider);
         drawn = true;
     });
-    drawn.then_some(PreRenderedGrayFrame { spec, pixels })
+    drawn.then(|| PreRenderedGrayFrame {
+        spec,
+        pixels: Arc::from(pixels),
+    })
 }
 
 pub(crate) struct KindlePlatform {

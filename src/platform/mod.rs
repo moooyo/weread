@@ -91,9 +91,10 @@ pub struct FrameRenderSpec {
 }
 
 /// Tightly packed 8-bit grayscale panel frame matching `spec`.
+#[derive(Clone)]
 pub struct PreRenderedGrayFrame {
     pub spec: FrameRenderSpec,
-    pub pixels: Vec<u8>,
+    pub pixels: Arc<[u8]>,
 }
 
 /// A complete raw image rectangle in unrotated physical framebuffer pixels.

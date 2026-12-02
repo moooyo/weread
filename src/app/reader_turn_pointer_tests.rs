@@ -494,7 +494,7 @@ fn prerendered_next_page_queues_fast_frame_and_commits_position_after_present() 
             *self.rendered_calls.lock().unwrap() += 1;
             Some(PreRenderedGrayFrame {
                 spec,
-                pixels: vec![0xaa; (spec.width * spec.height) as usize],
+                pixels: Arc::from(vec![0xaa; (spec.width * spec.height) as usize]),
             })
         }
         fn queue_prerendered_frame(
@@ -607,21 +607,70 @@ fn prerendered_next_page_queues_fast_frame_and_commits_position_after_present() 
                 Some((current_chapter + 1, 1))
             );
 
-            // Turning from page 0 -> page 1 of the new chapter also uses Route B.
+            // Turning from page 0 -> page 1 of the new chapter uses Route B and
+            // retains page 0 in prerendered_prev_page with zero extra render work.
             app.dispatch("reader", "turn", "1")?;
             assert_eq!(sink.queued.lock().unwrap().len(), 3);
+            assert_eq!(
+                app.reader
+                    .prerendered_prev_page
+                    .as_ref()
+                    .map(|p| (p.key.chapter_index, p.key.page_index)),
+                Some((current_chapter + 1, 0))
+            );
             app.on_fast_frame_presented(true)?;
             assert_eq!(
                 app.reader.paginator.as_ref().unwrap().current_index(),
                 1
             );
 
-            // A backward turn syncs the full ReaderModel (clearing fast_turn_chapter_changed).
+            // Backward turn page 1 -> page 0 hits Route B directly and pre-renders
+            // the stashed previous chapter's last page inside on_fast_frame_presented.
             app.dispatch("reader", "turn", "-1")?;
+            assert_eq!(sink.queued.lock().unwrap().len(), 4);
+            assert_eq!(
+                app.reader.paginator.as_ref().unwrap().current_index(),
+                0
+            );
+            assert_eq!(
+                app.reader
+                    .prerendered_next_page
+                    .as_ref()
+                    .map(|p| (p.key.chapter_index, p.key.page_index)),
+                Some((current_chapter + 1, 1))
+            );
+            app.on_fast_frame_presented(true)?;
+            assert_eq!(
+                app.reader
+                    .prerendered_prev_page
+                    .as_ref()
+                    .map(|p| (p.key.chapter_index, p.key.page_index)),
+                Some((current_chapter, last_index))
+            );
+
+            // Cross-chapter backward turn page 0 -> previous chapter last page also hits Route B.
+            app.dispatch("reader", "turn", "-1")?;
+            assert_eq!(
+                app.route,
+                Route::Reader(POINTER_TURN_BOOK.into(), current_chapter)
+            );
+            assert_eq!(sink.queued.lock().unwrap().len(), 5);
+            assert_eq!(
+                app.reader.paginator.as_ref().unwrap().current_index(),
+                last_index
+            );
+            app.on_fast_frame_presented(true)?;
+            let saved_back = app.store.position(POINTER_TURN_BOOK)?.unwrap();
+            assert_eq!(saved_back.chapter_index, current_chapter);
+
+            // Opening the reader menu syncs the full ReaderModel (clearing stale flags).
+            app.dispatch("reader", "tap", "0.5")?;
             assert!(!app.reader.fast_turn_chapter_changed);
             assert!(!app.reader.fast_turn_model_stale);
-            assert_eq!(ui.global::<ReaderModel>().get_page(), 1);
-            assert!(ui.global::<ReaderModel>().get_show_heading());
+            assert_eq!(
+                ui.global::<ReaderModel>().get_page(),
+                last_index as i32 + 1
+            );
         }
         application.borrow_mut().terminal_shutdown()?;
         ui.hide()?;

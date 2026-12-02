@@ -138,9 +138,10 @@ pub struct FrameRenderSpec {
     pub black_and_white: bool,
 }
 
+#[derive(Clone)]
 pub struct PreRenderedGrayFrame {
     pub spec: FrameRenderSpec,
-    pub pixels: Vec<u8>,
+    pub pixels: Arc<[u8]>,
 }
 
 pub fn convert_rgb_scanline_to_gray(

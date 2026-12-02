@@ -267,14 +267,20 @@ struct ReaderState {
     session_seconds: u64,
     last_active: Instant,
     chapter_cache: Option<reading::ReaderChapterCache>,
-    preloaded_next_chapter: Option<reading::PreloadedNextChapter>,
+    preloaded_next_chapter: Option<reading::PreloadedChapter>,
     pending_next_chapter_preload: Option<(String, u32)>,
+    preloaded_prev_chapter: Option<reading::PreloadedChapter>,
+    pending_prev_chapter_preload: Option<(String, u32)>,
     prewarmed_glyph_target: Option<reading::GlyphPrewarmKey>,
     prerender_window: Option<ReaderPrerenderWindow>,
     prerendered_next_page: Option<reading::PreRenderedReaderPage>,
+    prerendered_current_page: Option<reading::PreRenderedReaderPage>,
+    prerendered_prev_page: Option<reading::PreRenderedReaderPage>,
     pending_fast_turn_commit: bool,
+    pending_fast_turn_underlines: bool,
     fast_turn_model_stale: bool,
     fast_turn_chapter_changed: bool,
+    last_turn_direction: i8,
 }
 
 impl ReaderState {
@@ -282,9 +288,20 @@ impl ReaderState {
         self.chapter_cache = None;
         self.preloaded_next_chapter = None;
         self.pending_next_chapter_preload = None;
+        self.preloaded_prev_chapter = None;
+        self.pending_prev_chapter_preload = None;
         self.prewarmed_glyph_target = None;
         self.prerendered_next_page = None;
+        self.prerendered_current_page = None;
+        self.prerendered_prev_page = None;
+        self.pending_fast_turn_underlines = false;
         self.fast_turn_chapter_changed = false;
+    }
+
+    fn clear_prerendered_frames(&mut self) {
+        self.prerendered_next_page = None;
+        self.prerendered_current_page = None;
+        self.prerendered_prev_page = None;
     }
 
     fn set_context(&mut self, book_id: &str, chapter_index: u32) {
@@ -292,11 +309,13 @@ impl ReaderState {
             if self.book_id != book_id {
                 self.book_id = book_id.to_owned();
                 self.preloaded_next_chapter = None;
+                self.preloaded_prev_chapter = None;
             }
             self.chapter_index = chapter_index;
             self.chapter_cache = None;
             self.pending_next_chapter_preload = None;
-            self.prerendered_next_page = None;
+            self.pending_prev_chapter_preload = None;
+            self.clear_prerendered_frames();
             self.underline_body_revision = self.underline_body_revision.wrapping_add(1);
             self.underline_projection.clear();
             self.thought_context = None;
@@ -309,7 +328,8 @@ impl ReaderState {
             self.chapter_index = chapter_index;
             self.chapter_cache = None;
             self.pending_next_chapter_preload = None;
-            self.prerendered_next_page = None;
+            self.pending_prev_chapter_preload = None;
+            self.clear_prerendered_frames();
             self.underline_body_revision = self.underline_body_revision.wrapping_add(1);
             self.underline_projection.clear();
             self.thought_context = None;
@@ -701,12 +721,18 @@ impl App {
                 chapter_cache: None,
                 preloaded_next_chapter: None,
                 pending_next_chapter_preload: None,
+                preloaded_prev_chapter: None,
+                pending_prev_chapter_preload: None,
                 prewarmed_glyph_target: None,
                 prerender_window: None,
                 prerendered_next_page: None,
+                prerendered_current_page: None,
+                prerendered_prev_page: None,
                 pending_fast_turn_commit: false,
+                pending_fast_turn_underlines: false,
                 fast_turn_model_stale: false,
                 fast_turn_chapter_changed: false,
+                last_turn_direction: 1,
             },
             article: ArticleState {
                 id: String::new(),
@@ -1067,7 +1093,10 @@ impl App {
         self.persist_session_updates()?;
         self.poll_task_wake_guard();
         self.poll_next_chapter_preload();
-        self.poll_reader_prerender_next_page();
+        self.poll_prev_chapter_preload();
+        if !self.poll_reader_prerender_next_page() {
+            let _ = self.poll_reader_prerender_prev_page();
+        }
         self.poll_reader_glyph_prewarm();
         if self
             .toast_until
@@ -1794,7 +1823,7 @@ impl App {
             shell.set_clock(clock.clone().into());
             ui.global::<ReaderModel>().set_clock(clock.clone().into());
             ui.global::<ArticleModel>().set_clock(clock.into());
-            self.reader.prerendered_next_page = None;
+            self.reader.clear_prerendered_frames();
             if self.reader.fast_turn_model_stale && matches!(self.route, Route::Reader(..)) {
                 if self.reader.fast_turn_chapter_changed {
                     let _ = self.render();
