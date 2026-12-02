@@ -555,6 +555,73 @@ fn prerendered_next_page_queues_fast_frame_and_commits_position_after_present() 
             assert_eq!(saved.char_offset, expected_start);
             assert_eq!(*sink.rendered_calls.lock().unwrap(), 2);
             assert!(app.reader.prerendered_next_page.is_some());
+
+            // Seed the next chapter body locally, then advance to the last page of
+            // the current chapter; tick preloads next chapter and pre-renders page 0.
+            let current_chapter = app.reader.chapter_index;
+            app.store.upsert_chapters(&[Chapter {
+                id: format!("pointer-turn-{}", current_chapter + 1),
+                book_id: POINTER_TURN_BOOK.into(),
+                index: current_chapter + 1,
+                title: format!("Public chapter {}", current_chapter + 1),
+                cached: true,
+                body: Some(body.clone()),
+                content_status: ContentStatus::Full,
+                ..Default::default()
+            }])?;
+            let last_index = app.reader.paginator.as_ref().unwrap().pages.len() - 1;
+            app.reader.paginator.as_mut().unwrap().set_page(last_index);
+            app.render()?;
+            app.tick()?;
+            assert!(app.reader.preloaded_next_chapter.is_some());
+            assert_eq!(
+                app.reader
+                    .prerendered_next_page
+                    .as_ref()
+                    .map(|p| (p.key.chapter_index, p.key.page_index)),
+                Some((current_chapter + 1, 0))
+            );
+
+            // Cross-chapter forward turn consumes the pre-rendered page 0 frame directly.
+            app.dispatch("reader", "turn", "1")?;
+            assert_eq!(
+                app.route,
+                Route::Reader(POINTER_TURN_BOOK.into(), current_chapter + 1)
+            );
+            assert_eq!(sink.queued.lock().unwrap().len(), 2);
+            assert!(app.reader.pending_fast_turn_commit);
+            assert!(app.reader.fast_turn_model_stale);
+            assert!(app.reader.fast_turn_chapter_changed);
+
+            // Post-present commits chapter + 1 position and pre-renders chapter + 1 page 1.
+            app.on_fast_frame_presented(true)?;
+            assert!(!app.reader.pending_fast_turn_commit);
+            let saved_next = app.store.position(POINTER_TURN_BOOK)?.unwrap();
+            assert_eq!(saved_next.chapter_index, current_chapter + 1);
+            assert_eq!(saved_next.char_offset, 0);
+            assert_eq!(
+                app.reader
+                    .prerendered_next_page
+                    .as_ref()
+                    .map(|p| (p.key.chapter_index, p.key.page_index)),
+                Some((current_chapter + 1, 1))
+            );
+
+            // Turning from page 0 -> page 1 of the new chapter also uses Route B.
+            app.dispatch("reader", "turn", "1")?;
+            assert_eq!(sink.queued.lock().unwrap().len(), 3);
+            app.on_fast_frame_presented(true)?;
+            assert_eq!(
+                app.reader.paginator.as_ref().unwrap().current_index(),
+                1
+            );
+
+            // A backward turn syncs the full ReaderModel (clearing fast_turn_chapter_changed).
+            app.dispatch("reader", "turn", "-1")?;
+            assert!(!app.reader.fast_turn_chapter_changed);
+            assert!(!app.reader.fast_turn_model_stale);
+            assert_eq!(ui.global::<ReaderModel>().get_page(), 1);
+            assert!(ui.global::<ReaderModel>().get_show_heading());
         }
         application.borrow_mut().terminal_shutdown()?;
         ui.hide()?;

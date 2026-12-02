@@ -247,14 +247,17 @@ export component ReaderPrerenderWindow inherits Window {
     in property <string> book-title;
     in property <string> clock;
     in property <bool> bookmarked;
+    in property <bool> show-heading;
+    in property <string> chapter-meta;
     in property <string> chapter-title;
+    in property <string> author;
     in property <string> access-label;
     in property <string> footer;
     in property <[ReaderLine]> lines;
     background: Theme.paper;
     default-font-family: root.ui-font;
     default-font-size: 18px;
-    property <length> body-top: root.scribe ? 76px : 54px;
+    property <length> body-top: root.show-heading ? (root.scribe ? 204px : 164px) : (root.scribe ? 76px : 54px);
     property <length> indent-width: root.font-size * (root.indent-choice == "0" ? 0px : root.indent-choice == "1" ? 1px : 2px);
     Rectangle {
         x: 0px; y: 0px;
@@ -274,6 +277,16 @@ export component ReaderPrerenderWindow inherits Window {
             x: parent.width - root.margin * 1px - 16px;
             y: 0px;
             width: 16px; height: 32px; background: Theme.ink;
+        }
+        if root.show-heading: VerticalLayout {
+            x: root.margin * 1px;
+            y: root.scribe ? 80px : 58px;
+            width: parent.width - root.margin * 2px;
+            height: root.scribe ? 108px : 92px;
+            spacing: 8px;
+            Text { text: root.chapter-meta; font-family: root.ui-font; font-size: 14px; color: Theme.secondary; }
+            Text { text: root.chapter-title; font-family: root.font-family; font-size: root.scribe ? 36px : 30px; font-weight: 700; overflow: elide; }
+            Text { text: root.author; font-family: root.ui-font; font-size: 16px; color: Theme.secondary; }
         }
         Rectangle {
             x: root.margin * 1px;

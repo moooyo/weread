@@ -274,6 +274,7 @@ struct ReaderState {
     prerendered_next_page: Option<reading::PreRenderedReaderPage>,
     pending_fast_turn_commit: bool,
     fast_turn_model_stale: bool,
+    fast_turn_chapter_changed: bool,
 }
 
 impl ReaderState {
@@ -283,6 +284,7 @@ impl ReaderState {
         self.pending_next_chapter_preload = None;
         self.prewarmed_glyph_target = None;
         self.prerendered_next_page = None;
+        self.fast_turn_chapter_changed = false;
     }
 
     fn set_context(&mut self, book_id: &str, chapter_index: u32) {
@@ -704,6 +706,7 @@ impl App {
                 prerendered_next_page: None,
                 pending_fast_turn_commit: false,
                 fast_turn_model_stale: false,
+                fast_turn_chapter_changed: false,
             },
             article: ArticleState {
                 id: String::new(),
@@ -1793,7 +1796,11 @@ impl App {
             ui.global::<ArticleModel>().set_clock(clock.into());
             self.reader.prerendered_next_page = None;
             if self.reader.fast_turn_model_stale && matches!(self.route, Route::Reader(..)) {
-                let _ = self.render_reader_page_turn();
+                if self.reader.fast_turn_chapter_changed {
+                    let _ = self.render();
+                } else {
+                    let _ = self.render_reader_page_turn();
+                }
             }
         }
     }

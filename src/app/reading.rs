@@ -117,6 +117,11 @@ pub(super) struct PreRenderedReaderPage {
 pub(super) struct ReaderChapterCache {
     book_id: String,
     chapter_index: u32,
+    book_title: String,
+    chapter_title: String,
+    chapter_meta: String,
+    author: String,
+    access_label: String,
     finished: bool,
     has_access_hint: bool,
     progress: CachedProgressFormula,
@@ -133,6 +138,7 @@ pub(super) struct PreloadedNextChapter {
     viewport: (u32, u32),
     notes_panel: bool,
     prepared: PreparedReaderLoad,
+    chapter_cache: Option<ReaderChapterCache>,
 }
 
 impl App {
@@ -1567,6 +1573,40 @@ impl App {
         Ok(())
     }
 
+    /// Install a preloaded next chapter in memory for an immediate pre-rendered
+    /// cross-chapter page turn without touching SQLite or Slint properties
+    /// before the EPDC update is submitted.
+    fn install_fast_cross_chapter_load(
+        &mut self,
+        prepared: PreparedReaderLoad,
+        next_cache: ReaderChapterCache,
+    ) {
+        let PreparedReaderLoad {
+            book,
+            index,
+            body,
+            preferences,
+            paginator,
+            ..
+        } = prepared;
+        self.reader.preferences = preferences;
+        self.reader.set_context(&book.id, index);
+        self.reader.replace_body(body);
+        self.route = Route::Reader(book.id, index);
+        self.reader.paginator = paginator;
+        self.reader.replace_underlines(Vec::new());
+        self.reader.remote_thoughts.clear();
+        self.reader.thought_id.clear();
+        self.reader.thought_edit_blocked = false;
+        self.reader.thought_page = 0;
+        self.reader.toc_tab = "toc".into();
+        self.reader.toc_page = index as usize / self.profile.reader_chapter_page_size();
+        self.reader.selection = None;
+        self.reader.press = None;
+        self.reader.last_active = Instant::now();
+        self.reader.chapter_cache = Some(next_cache);
+    }
+
     pub(super) fn load_reader_underlines(&mut self, request_remote: bool) -> Result<()> {
         self.load_reader_underlines_with_allowance(
             request_remote,
@@ -2083,6 +2123,7 @@ impl App {
         self.reader.preloaded_next_chapter = None;
         self.reader.prerendered_next_page = None;
         self.reader.fast_turn_model_stale = false;
+        self.reader.fast_turn_chapter_changed = false;
         let _ = self.reader_thought_editor_blocked();
         let Some(ui) = self.ui.upgrade() else {
             return Ok(());
@@ -2190,30 +2231,26 @@ impl App {
         state.set_access_offset(page.map_or(READER_ACCESS_NOTICE_GAP, |page| {
             reader_page_bottom(page) + READER_ACCESS_NOTICE_GAP
         }));
+        let chapter_meta = format!(
+            "{} {} / {}",
+            tr("catalog"),
+            chapter.index + 1,
+            book.total_chapters.max(1)
+        );
+        let author = if book.source == "demo" && book.id == "demo-0" {
+            tr(match chapter.index {
+                0 => "sample_chapter_author",
+                1 => "sample_lanting_author",
+                2 => "sample_loushi_author",
+                _ => "sample_author",
+            })
+        } else {
+            book.author.clone()
+        };
         state.set_title(book.title.clone().into());
         state.set_chapter_title(chapter.title.clone().into());
-        state.set_chapter_meta(
-            format!(
-                "{} {} / {}",
-                tr("catalog"),
-                chapter.index + 1,
-                book.total_chapters.max(1)
-            )
-            .into(),
-        );
-        state.set_author(
-            if book.source == "demo" && book.id == "demo-0" {
-                tr(match chapter.index {
-                    0 => "sample_chapter_author",
-                    1 => "sample_lanting_author",
-                    2 => "sample_loushi_author",
-                    _ => "sample_author",
-                })
-            } else {
-                book.author.clone()
-            }
-            .into(),
-        );
+        state.set_chapter_meta(chapter_meta.clone().into());
+        state.set_author(author.clone().into());
         state.set_footer(
             i18n::format(
                 "page_summary",
@@ -2333,6 +2370,11 @@ impl App {
         self.reader.chapter_cache = Some(ReaderChapterCache {
             book_id: book.id.clone(),
             chapter_index: chapter.index,
+            book_title: book.title.clone(),
+            chapter_title: chapter.title.clone(),
+            chapter_meta,
+            author,
+            access_label,
             finished: book.finished,
             has_access_hint: access_hint.is_some(),
             progress: progress_formula,
@@ -2350,6 +2392,9 @@ impl App {
     /// TOC projections, and only update changed Slint properties (shrinking the
     /// dirty region away from the static top header).
     pub(super) fn render_reader_page_turn(&mut self) -> Result<()> {
+        if self.reader.fast_turn_chapter_changed {
+            return self.render();
+        }
         let Some(cache) = self.reader.chapter_cache.clone().filter(|cache| {
             cache.book_id == self.reader.book_id && cache.chapter_index == self.reader.chapter_index
         }) else {
@@ -2512,14 +2557,10 @@ impl App {
         }
         // Only preload chapters whose body is already present locally; keep
         // memory bounded to one preloaded next chapter and ignore any error.
-        let Ok(Some(body_present)) = self
-            .store
-            .chapter_access_metadata(&book_id, next_index)
-            .map(|meta| meta.map(|m| m.body_present))
-        else {
+        let Ok(Some(access)) = self.store.chapter_access_metadata(&book_id, next_index) else {
             return;
         };
-        if !body_present {
+        if !access.body_present {
             return;
         }
         if let Ok(Some(prepared)) =
@@ -2527,6 +2568,7 @@ impl App {
             && !prepared.body.is_empty()
             && prepared.paginator.is_some()
         {
+            let chapter_cache = self.build_preloaded_chapter_cache(&book_id, &access, &prepared);
             self.reader.preloaded_next_chapter = Some(PreloadedNextChapter {
                 book_id,
                 chapter_index: next_index,
@@ -2534,8 +2576,100 @@ impl App {
                 viewport,
                 notes_panel: self.reader.notes_panel,
                 prepared,
+                chapter_cache,
             });
         }
+    }
+
+    fn build_preloaded_chapter_cache(
+        &self,
+        book_id: &str,
+        access: &crate::store::ChapterAccessMetadata,
+        prepared: &PreparedReaderLoad,
+    ) -> Option<ReaderChapterCache> {
+        let book = &prepared.book;
+        let chapter = &access.chapter;
+        let owner = if book.source == "weread" {
+            self.chapter_content_owner()
+        } else {
+            None
+        };
+        let chapters = self.store.chapter_metadata_with_presence(book_id).ok()?;
+        let content_status = library::chapter_content_status_for_access_owner(
+            &book.source,
+            access,
+            owner.as_deref(),
+        );
+        let progress = self
+            .build_cached_progress_formula_for(
+                book_id,
+                chapter.index,
+                prepared.body.chars().count() as u32,
+                &chapters,
+                content_status == ContentStatus::Full,
+            )
+            .ok()?;
+        let next_chapter_index = chapters
+            .iter()
+            .position(|entry| entry.chapter.index == chapter.index)
+            .and_then(|pos| chapters.get(pos + 1))
+            .map(|entry| entry.chapter.index);
+        let access_hint = reader_access_hint(content_status, access.body_present);
+        let access_label = if access_hint.is_some() {
+            reader_content_label(content_status, access.body_present)
+        } else {
+            String::new()
+        };
+        let chapter_meta = format!(
+            "{} {} / {}",
+            tr("catalog"),
+            chapter.index + 1,
+            book.total_chapters.max(1)
+        );
+        let author = if book.source == "demo" && book.id == "demo-0" {
+            tr(match chapter.index {
+                0 => "sample_chapter_author",
+                1 => "sample_lanting_author",
+                2 => "sample_loushi_author",
+                _ => "sample_author",
+            })
+        } else {
+            book.author.clone()
+        };
+        let annotation_count = self.store.annotation_count(book_id).ok()?;
+        let bookmark_count = self.store.bookmark_count(book_id).ok()?;
+        let has_cached_underlines = self.prefs.popular
+            && self
+                .store
+                .bounded_array_setting::<serde_json::Value>(
+                    &format!("underlines:{book_id}:{}", chapter.id),
+                    UNDERLINE_CACHE_BYTES,
+                    UNDERLINE_CACHE_RECORDS,
+                )
+                .map_or(true, |records| records.is_some_and(|v| !v.is_empty()));
+        if has_cached_underlines {
+            return None;
+        }
+        let has_images = prepared
+            .paginator
+            .as_ref()
+            .is_some_and(|p| p.pages.iter().any(|page| !page.images.is_empty()));
+        Some(ReaderChapterCache {
+            book_id: book.id.clone(),
+            chapter_index: chapter.index,
+            book_title: book.title.clone(),
+            chapter_title: chapter.title.clone(),
+            chapter_meta,
+            author,
+            access_label,
+            finished: book.finished,
+            has_access_hint: access_hint.is_some(),
+            progress,
+            next_chapter_index,
+            has_annotations: annotation_count > 0,
+            has_bookmarks: bookmark_count > 0,
+            has_images,
+        })
     }
 
     pub(super) fn poll_reader_glyph_prewarm(&mut self) {
@@ -2625,16 +2759,6 @@ impl App {
             Route::Reader(book_id, chapter_index) => (book_id.clone(), *chapter_index),
             _ => return,
         };
-        let Some(cache) = self.reader.chapter_cache.clone().filter(|cache| {
-            cache.book_id == book_id
-                && cache.chapter_index == chapter_index
-                && !cache.has_images
-                && !cache.has_annotations
-                && !cache.has_bookmarks
-                && !cache.has_access_hint
-        }) else {
-            return;
-        };
         if !self.reader_page_underlines().is_empty() {
             return;
         }
@@ -2654,20 +2778,50 @@ impl App {
         {
             return;
         }
-        let Some(paginator) = self.reader.paginator.as_ref() else {
-            return;
-        };
-        let current_index = paginator.current_index();
-        let next_index = current_index.saturating_add(1);
-        if current_index == 0 || next_index >= paginator.pages.len() {
-            return;
-        }
-        let clock = state.get_clock().to_string();
         let viewport = self.platform.logical_viewport_size();
+        let (target_chapter, target_page_index, target_cache, is_cross_chapter) = {
+            let Some(paginator) = self.reader.paginator.as_ref() else {
+                return;
+            };
+            let next_index = paginator.current_index().saturating_add(1);
+            if next_index < paginator.pages.len() {
+                let Some(cache) = self.reader.chapter_cache.clone().filter(|cache| {
+                    cache.book_id == book_id
+                        && cache.chapter_index == chapter_index
+                        && !cache.has_images
+                        && !cache.has_annotations
+                        && !cache.has_bookmarks
+                        && !cache.has_access_hint
+                }) else {
+                    return;
+                };
+                (chapter_index, next_index, cache, false)
+            } else if let Some(preloaded) = self.reader.preloaded_next_chapter.as_ref().filter(|p| {
+                p.book_id == book_id
+                    && p.preferences == self.reader.preferences
+                    && p.viewport == viewport
+                    && p.notes_panel == self.reader.notes_panel
+            }) && let Some(cache) = preloaded.chapter_cache.clone().filter(|cache| {
+                !cache.has_images
+                    && !cache.has_annotations
+                    && !cache.has_bookmarks
+                    && !cache.has_access_hint
+            }) && preloaded
+                .prepared
+                .paginator
+                .as_ref()
+                .is_some_and(|p| !p.pages.is_empty())
+            {
+                (preloaded.chapter_index, 0, cache, true)
+            } else {
+                return;
+            }
+        };
+        let clock = state.get_clock().to_string();
         let key = PreRenderedPageKey {
             book_id: book_id.clone(),
-            chapter_index,
-            page_index: next_index,
+            chapter_index: target_chapter,
+            page_index: target_page_index,
             clock: clock.clone(),
             preferences: self.reader.preferences.clone(),
             viewport,
@@ -2689,16 +2843,26 @@ impl App {
                     .clone()
             })
             .unwrap_or_default();
-        let Some(paginator) = self.reader.paginator.as_ref() else {
+        let target_paginator = if is_cross_chapter {
+            self.reader
+                .preloaded_next_chapter
+                .as_ref()
+                .and_then(|p| p.prepared.paginator.as_ref())
+        } else {
+            self.reader.paginator.as_ref()
+        };
+        let Some(paginator) = target_paginator else {
             return;
         };
-        let page = &paginator.pages[next_index];
+        let Some(page) = paginator.pages.get(target_page_index) else {
+            return;
+        };
         let pages = paginator.pages.len();
-        let fraction = cache.progress.evaluate(page.start);
+        let fraction = target_cache.progress.evaluate(page.start);
         let footer = i18n::format(
             "page_summary",
             &[
-                ("page", (next_index + 1).to_string()),
+                ("page", (target_page_index + 1).to_string()),
                 ("total", pages.to_string()),
                 ("progress", format!("{:.0}", fraction * 100.0)),
             ],
@@ -2722,9 +2886,6 @@ impl App {
                 marks: slint::ModelRc::default(),
             })
             .collect();
-        let title = state.get_title();
-        let chapter_title = state.get_chapter_title();
-        let access_label = state.get_access_label();
         let font_family = state.get_font_family();
         let font_size = state.get_font_size();
         let weight = state.get_weight();
@@ -2751,11 +2912,14 @@ impl App {
         window.set_line_height(line_height);
         window.set_margin(margin);
         window.set_indent_choice(indent_choice);
-        window.set_book_title(title);
+        window.set_book_title(target_cache.book_title.into());
         window.set_clock(clock.into());
         window.set_bookmarked(false);
-        window.set_chapter_title(chapter_title);
-        window.set_access_label(access_label);
+        window.set_show_heading(target_page_index == 0);
+        window.set_chapter_meta(target_cache.chapter_meta.into());
+        window.set_chapter_title(target_cache.chapter_title.into());
+        window.set_author(target_cache.author.into());
+        window.set_access_label(target_cache.access_label.into());
         window.set_footer(footer.into());
         window.set_lines(slint::ModelRc::new(slint::VecModel::from(rows)));
         let rendered = self
@@ -2767,9 +2931,8 @@ impl App {
         }
     }
 
-    fn try_queue_prerendered_next_page(&mut self, previous_page_index: usize) -> Result<bool> {
-        if previous_page_index == 0
-            || !self.reader_is_active_page()
+    fn try_queue_prerendered_next_page(&mut self) -> Result<bool> {
+        if !self.reader_is_active_page()
             || self.reader.notes_panel
             || self.reader.selection.is_some()
         {
@@ -2838,6 +3001,85 @@ impl App {
         Ok(false)
     }
 
+    fn can_consume_prerendered_cross_chapter(
+        &self,
+        next_chapter_index: u32,
+        next_cache: &ReaderChapterCache,
+    ) -> bool {
+        if !self.reader_is_active_page()
+            || self.reader.notes_panel
+            || self.reader.selection.is_some()
+            || next_cache.has_images
+            || next_cache.has_annotations
+            || next_cache.has_bookmarks
+            || next_cache.has_access_hint
+        {
+            return false;
+        }
+        let Some(frame_spec) = self.platform.current_frame_spec() else {
+            return false;
+        };
+        let Some(ui) = self.ui.upgrade() else {
+            return false;
+        };
+        if !ui.global::<ShellModel>().get_toast().is_empty() {
+            return false;
+        }
+        let state = ui.global::<ReaderModel>();
+        if state.get_toc_open()
+            || state.get_thought_open()
+            || state.get_menu()
+            || state.get_selection_open()
+            || state.get_writing_thought()
+            || state.get_sync_conflict()
+        {
+            return false;
+        }
+        let expected_key = PreRenderedPageKey {
+            book_id: self.reader.book_id.clone(),
+            chapter_index: next_chapter_index,
+            page_index: 0,
+            clock: state.get_clock().to_string(),
+            preferences: self.reader.preferences.clone(),
+            viewport: self.platform.logical_viewport_size(),
+            frame_spec,
+        };
+        self.reader
+            .prerendered_next_page
+            .as_ref()
+            .is_some_and(|cached| cached.key == expected_key)
+    }
+
+    fn reader_body_top(&self, show_heading: bool) -> f32 {
+        if show_heading {
+            if self.profile.is_scribe() { 204.0 } else { 164.0 }
+        } else if self.profile.is_scribe() {
+            76.0
+        } else {
+            54.0
+        }
+    }
+
+    fn adjust_reader_pointer_y(&self, (x, y): (f32, f32)) -> (f32, f32) {
+        if !self.reader.fast_turn_model_stale {
+            return (x, y);
+        }
+        let Some(ui) = self.ui.upgrade() else {
+            return (x, y);
+        };
+        let slint_heading = ui.global::<ReaderModel>().get_show_heading();
+        let actual_heading = self
+            .reader
+            .paginator
+            .as_ref()
+            .is_some_and(|p| p.current_index() == 0);
+        if slint_heading == actual_heading {
+            return (x, y);
+        }
+        let delta = self.reader_body_top(slint_heading) - self.reader_body_top(actual_heading);
+        (x, y + delta)
+    }
+
     pub(super) fn flush_pending_fast_turn_commit(&mut self) -> Result<()> {
         if !self.reader.pending_fast_turn_commit {
             return Ok(());
@@ -2845,6 +3087,15 @@ impl App {
         self.reader.pending_fast_turn_commit = false;
         self.confirm_reader_position()?;
         self.persist_reader_position()?;
+        if self.reader.fast_turn_chapter_changed
+            && self
+                .reader
+                .paginator
+                .as_ref()
+                .is_some_and(|p| p.current_index() == 0)
+        {
+            self.load_reader_underlines(true)?;
+        }
         if let Some(paginator) = self.reader.paginator.as_ref() {
             let page_index = paginator.current_index();
             let pages = paginator.pages.len();
@@ -2871,11 +3122,17 @@ impl App {
     pub fn on_fast_frame_presented(&mut self, accepted: bool) -> Result<()> {
         self.flush_pending_fast_turn_commit()?;
         if accepted {
-            // Immediately prepare the next page inside the ~298 ms EPDC refresh
-            // window so even rapid successive taps hit a pre-rendered frame.
+            // Inside the ~298 ms EPDC refresh window, preload the next chapter
+            // if we just entered the last two pages, then immediately prepare
+            // the upcoming page's grayscale frame.
+            self.poll_next_chapter_preload();
             self.poll_reader_prerender_next_page();
         } else if matches!(self.route, Route::Reader(..)) {
-            self.render_reader_page_turn()?;
+            if self.reader.fast_turn_chapter_changed {
+                self.render()?;
+            } else {
+                self.render_reader_page_turn()?;
+            }
         }
         Ok(())
     }
@@ -3501,7 +3758,7 @@ impl App {
                 self.detail_action("tab", if value == "toc" { "toc" } else { "intro" })?;
             }
             "press" => {
-                if let Some((x, y)) = pointer(value) {
+                if let Some((x, y)) = pointer(value).map(|pt| self.adjust_reader_pointer_y(pt)) {
                     let replacing_selection =
                         self.reader.press.is_some_and(ReaderPress::is_selecting);
                     if replacing_selection {
@@ -4018,11 +4275,6 @@ impl App {
         self.flush_pending_fast_turn_commit()?;
         self.invalidate_reader_press();
         let had_selection = self.reader.selection.take().is_some();
-        let previous_page_index = self
-            .reader
-            .paginator
-            .as_ref()
-            .map_or(0, |p| p.current_index());
         let turned = self.reader.paginator.as_mut().is_some_and(|p| {
             if delta > 0 {
                 p.next_page().is_some()
@@ -4031,10 +4283,7 @@ impl App {
             }
         });
         if turned {
-            if delta > 0
-                && !had_selection
-                && self.try_queue_prerendered_next_page(previous_page_index)?
-            {
+            if delta > 0 && !had_selection && self.try_queue_prerendered_next_page()? {
                 return Ok(ActionPublication::FastPreRenderedTurn);
             }
             self.confirm_reader_position()?;
@@ -4079,12 +4328,20 @@ impl App {
                 ActionPublication::Full
             });
         } else {
-            self.change_reader_chapter(delta)?;
+            self.change_reader_chapter_action(delta, had_selection)
         }
-        Ok(ActionPublication::Full)
     }
 
     fn change_reader_chapter(&mut self, delta: i32) -> Result<()> {
+        let _ = self.change_reader_chapter_action(delta, false)?;
+        Ok(())
+    }
+
+    fn change_reader_chapter_action(
+        &mut self,
+        delta: i32,
+        had_selection: bool,
+    ) -> Result<ActionPublication> {
         if delta > 0 {
             let cached_next = self
                 .reader
@@ -4104,17 +4361,34 @@ impl App {
                         && preloaded.viewport == viewport
                         && preloaded.notes_panel == self.reader.notes_panel
                     {
+                        if !had_selection
+                            && let Some(next_cache) = preloaded.chapter_cache.clone()
+                            && self.can_consume_prerendered_cross_chapter(next_index, &next_cache)
+                        {
+                            let cached = self.reader.prerendered_next_page.take().unwrap();
+                            self.install_fast_cross_chapter_load(preloaded.prepared, next_cache);
+                            self.refresh_display(RefreshReason::ReaderTurn);
+                            if self.platform.queue_prerendered_frame(cached.frame)? {
+                                self.reader.pending_fast_turn_commit = true;
+                                self.reader.fast_turn_model_stale = true;
+                                self.reader.fast_turn_chapter_changed = true;
+                                return Ok(ActionPublication::FastPreRenderedTurn);
+                            }
+                            self.confirm_reader_position()?;
+                            self.load_reader_underlines(true)?;
+                            return Ok(ActionPublication::Full);
+                        }
                         self.install_reader_load(Some(preloaded.prepared))?;
                         self.confirm_reader_position()?;
                         self.refresh_display(RefreshReason::ReaderTurn);
-                        return Ok(());
+                        return Ok(ActionPublication::Full);
                     }
                 }
                 let id = self.reader.book_id.clone();
                 self.load_reader(&id, next_index, Some(0))?;
                 self.confirm_reader_position()?;
                 self.refresh_display(RefreshReason::ReaderTurn);
-                return Ok(());
+                return Ok(ActionPublication::Full);
             }
         }
         let chapters = self.store.chapter_metadata(&self.reader.book_id)?;
@@ -4122,11 +4396,11 @@ impl App {
             .iter()
             .position(|chapter| chapter.index == self.reader.chapter_index)
         else {
-            return Ok(());
+            return Ok(ActionPublication::Full);
         };
         let next = current as i64 + if delta < 0 { -1 } else { 1 };
         if next < 0 {
-            return Ok(());
+            return Ok(ActionPublication::Full);
         }
         let Some(chapter) = chapters.get(next as usize) else {
             if delta > 0 {
@@ -4140,14 +4414,14 @@ impl App {
                                 "content_verify_required"
                             },
                         );
-                        return Ok(());
+                        return Ok(ActionPublication::Full);
                     }
                 }
                 self.store
                     .set_book_progress(&self.reader.book_id, 1.0, true)?;
                 self.show_toast("finished");
             }
-            return Ok(());
+            return Ok(ActionPublication::Full);
         };
         let id = self.reader.book_id.clone();
         self.load_reader(
@@ -4157,7 +4431,7 @@ impl App {
         )?;
         self.confirm_reader_position()?;
         self.refresh_display(RefreshReason::ReaderTurn);
-        Ok(())
+        Ok(ActionPublication::Full)
     }
 
     fn release_reader_pointer(&mut self, value: &str) -> Result<ActionPublication> {
@@ -4171,7 +4445,9 @@ impl App {
         let Some(mut press) = self.reader.press else {
             return Ok(ActionPublication::Full);
         };
-        press.latest = unbounded_pointer(value).unwrap_or(press.latest);
+        press.latest = unbounded_pointer(value)
+            .map(|pt| self.adjust_reader_pointer_y(pt))
+            .unwrap_or(press.latest);
         self.reader.press = Some(press);
         self.activate_reader_selection(None);
         if self.reader.press.is_some_and(ReaderPress::is_selecting) {
@@ -4317,7 +4593,7 @@ impl App {
         let Some(mut press) = self.reader.press else {
             return;
         };
-        let Some(point) = unbounded_pointer(value) else {
+        let Some(point) = unbounded_pointer(value).map(|pt| self.adjust_reader_pointer_y(pt)) else {
             return;
         };
         press.latest = point;
@@ -5044,14 +5320,30 @@ impl App {
         chapters: &[ChapterMetadata],
         complete: bool,
     ) -> Result<CachedProgressFormula> {
+        self.build_cached_progress_formula_for(
+            &self.reader.book_id,
+            self.reader.chapter_index,
+            self.reader.body.chars().count() as u32,
+            chapters,
+            complete,
+        )
+    }
+
+    fn build_cached_progress_formula_for(
+        &self,
+        book_id: &str,
+        chapter_index: u32,
+        characters: u32,
+        chapters: &[ChapterMetadata],
+        complete: bool,
+    ) -> Result<CachedProgressFormula> {
         let Some(rank) = chapters
             .iter()
-            .position(|entry| entry.chapter.index == self.reader.chapter_index)
+            .position(|entry| entry.chapter.index == chapter_index)
         else {
             return Ok(CachedProgressFormula::Zero);
         };
-        let characters = self.reader.body.chars().count() as u32;
-        let catalog = self.remote_catalog(&self.reader.book_id)?;
+        let catalog = self.remote_catalog(book_id)?;
         let denominator = if complete {
             characters
         } else {
@@ -5068,7 +5360,7 @@ impl App {
         if let Some((before, current_weight, total)) = weighted_book_progress_components(
             chapters.iter().map(|entry| &entry.chapter),
             &catalog,
-            self.reader.chapter_index,
+            chapter_index,
         ) {
             return Ok(CachedProgressFormula::Weighted {
                 before,

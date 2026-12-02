@@ -217,7 +217,9 @@ impl App {
         self.start_next_download()?;
         self.render_clock();
         if matches!(self.route, Route::Reader(..)) {
-            if self.reader.fast_turn_model_stale {
+            if self.reader.fast_turn_chapter_changed {
+                self.render()?;
+            } else if self.reader.fast_turn_model_stale {
                 self.render_reader_page_turn()?;
             }
             self.render_lighting();
