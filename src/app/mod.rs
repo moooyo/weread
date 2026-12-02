@@ -162,6 +162,7 @@ use crate::{
 enum ActionPublication {
     Full,
     ImageProcessingOnly,
+    ReaderPageTurn,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -264,15 +265,27 @@ struct ReaderState {
     session_started: Option<i64>,
     session_seconds: u64,
     last_active: Instant,
+    chapter_cache: Option<reading::ReaderChapterCache>,
+    preloaded_next_chapter: Option<reading::PreloadedNextChapter>,
+    pending_next_chapter_preload: Option<(String, u32)>,
 }
 
 impl ReaderState {
+    fn clear_turn_caches(&mut self) {
+        self.chapter_cache = None;
+        self.preloaded_next_chapter = None;
+        self.pending_next_chapter_preload = None;
+    }
+
     fn set_context(&mut self, book_id: &str, chapter_index: u32) {
         if self.book_id != book_id || self.chapter_index != chapter_index {
             if self.book_id != book_id {
                 self.book_id = book_id.to_owned();
+                self.preloaded_next_chapter = None;
             }
             self.chapter_index = chapter_index;
+            self.chapter_cache = None;
+            self.pending_next_chapter_preload = None;
             self.underline_body_revision = self.underline_body_revision.wrapping_add(1);
             self.underline_projection.clear();
             self.thought_context = None;
@@ -283,6 +296,8 @@ impl ReaderState {
     fn set_chapter_index(&mut self, chapter_index: u32) {
         if self.chapter_index != chapter_index {
             self.chapter_index = chapter_index;
+            self.chapter_cache = None;
+            self.pending_next_chapter_preload = None;
             self.underline_body_revision = self.underline_body_revision.wrapping_add(1);
             self.underline_projection.clear();
             self.thought_context = None;
@@ -292,6 +307,7 @@ impl ReaderState {
 
     fn replace_body(&mut self, body: String) {
         if self.body != body {
+            self.chapter_cache = None;
             self.underline_body_revision = self.underline_body_revision.wrapping_add(1);
             self.underline_projection.clear();
             self.thought_context = None;
@@ -667,6 +683,9 @@ impl App {
                 session_started: None,
                 session_seconds: 0,
                 last_active: Instant::now(),
+                chapter_cache: None,
+                preloaded_next_chapter: None,
+                pending_next_chapter_preload: None,
             },
             article: ArticleState {
                 id: String::new(),
@@ -972,6 +991,7 @@ impl App {
         match publication {
             ActionPublication::Full => self.render(),
             ActionPublication::ImageProcessingOnly => self.sync_presented_image_processing(),
+            ActionPublication::ReaderPageTurn => self.render_reader_page_turn(),
         }
     }
 
@@ -1002,6 +1022,7 @@ impl App {
         changed |= std::mem::replace(&mut self.immediate_job_changed, false);
         self.persist_session_updates()?;
         self.poll_task_wake_guard();
+        self.poll_next_chapter_preload();
         if self
             .toast_until
             .is_some_and(|until| Instant::now() >= until)
@@ -1383,6 +1404,7 @@ impl App {
         }
         if matches!(self.route, Route::Reader(..)) {
             self.finish_reading()?;
+            self.reader.clear_turn_caches();
         }
         if matches!(self.route, Route::Article(_)) {
             self.clear_article_image_work();

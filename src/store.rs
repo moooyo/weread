@@ -3531,6 +3531,38 @@ impl Store {
         Ok(())
     }
 
+    /// Persist both reading position and book progress in a single SQLite
+    /// transaction to halve WAL commit overhead on intra-chapter page turns.
+    pub fn save_position_and_progress(
+        &self,
+        position: &ReadingPosition,
+        progress: f32,
+        finished: bool,
+    ) -> Result<()> {
+        validate_identifier(&position.book_id)?;
+        validate_progress(progress)?;
+        let transaction = self.connection.unchecked_transaction()?;
+        transaction.execute(
+            "INSERT INTO positions (book_id, chapter_index, char_offset, updated_at, device) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(book_id) DO UPDATE SET chapter_index=excluded.chapter_index, char_offset=excluded.char_offset, updated_at=excluded.updated_at, device=excluded.device",
+            params![
+                position.book_id,
+                position.chapter_index,
+                position.char_offset,
+                position.updated_at,
+                position.device
+            ],
+        )?;
+        ensure!(
+            transaction.execute(
+                "UPDATE books SET progress = ?2, finished = ?3 WHERE id = ?1",
+                params![position.book_id, progress, finished]
+            )? > 0,
+            "book does not exist"
+        );
+        transaction.commit()?;
+        Ok(())
+    }
+
     pub fn position(&self, book_id: &str) -> Result<Option<ReadingPosition>> {
         if self.connection.is_autocommit() {
             let transaction = self.connection.unchecked_transaction()?;

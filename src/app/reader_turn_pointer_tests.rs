@@ -316,8 +316,8 @@ fn run_pointer_turns(purpose: PointerTurnPurpose) -> Result<()> {
                         ),
                         (0, 1)
                     );
-                    assert!(sample.catalog_projections <= 2);
-                    assert!(sample.weight_builds <= 2);
+                    assert_eq!(sample.catalog_projections, 0);
+                    assert_eq!(sample.weight_builds, 0);
                 }
                 samples.push(sample);
             }
@@ -384,4 +384,81 @@ fn qualify_ordinary_pointer_turn_frames() -> Result<()> {
     std::thread::spawn(move || run_pointer_turns(PointerTurnPurpose::Qualification(directory)))
         .join()
         .unwrap()
+}
+
+#[test]
+fn next_chapter_preload_activates_near_chapter_end_and_consumes_on_turn() -> Result<()> {
+    std::thread::spawn(|| -> Result<()> {
+        let windows = Rc::new(RefCell::new(Vec::new()));
+        slint::platform::set_platform(Box::new(ReaderTestPlatform {
+            windows: windows.clone(),
+            elapsed: Rc::new(Cell::new(Duration::ZERO)),
+        }))?;
+        let metrics = reader_test_metrics()?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let directory = tempfile::tempdir()?;
+        let (ui, application) = attach_reader_fixture(directory.path(), &metrics, &runtime)?;
+        let ch0_body: String = (0..18)
+            .map(|i| format!("Chapter 0 paragraph {i:02}: Short chapter text for preload testing.\n"))
+            .collect();
+        let ch1_body: String = (0..24)
+            .map(|i| format!("Chapter 1 paragraph {i:02}: Preloaded next chapter content ready for instant turn.\n"))
+            .collect();
+        {
+            let mut app = application.borrow_mut();
+            app.prefs.pull_on_open = false;
+            app.prefs.push_on_close = false;
+            app.prefs.report_time = false;
+            app.store.upsert_book(&Book {
+                source: "local".into(),
+                total_chapters: 2,
+                cached_chapters: 2,
+                ..Book::new("preload-book", "Preload Fixture")
+            })?;
+            app.store.upsert_chapters(&[
+                Chapter {
+                    id: "preload-ch-0".into(),
+                    book_id: "preload-book".into(),
+                    index: 0,
+                    title: "Chapter 1".into(),
+                    cached: true,
+                    body: Some(ch0_body.clone()),
+                    content_status: ContentStatus::Full,
+                    content_account_key: String::new(),
+                },
+                Chapter {
+                    id: "preload-ch-1".into(),
+                    book_id: "preload-book".into(),
+                    index: 1,
+                    title: "Chapter 2".into(),
+                    cached: true,
+                    body: Some(ch1_body.clone()),
+                    content_status: ContentStatus::Full,
+                    content_account_key: String::new(),
+                },
+            ])?;
+            app.load_local_reader("preload-book", 0, Some(0))?;
+            let last_index = app.reader.paginator.as_ref().unwrap().pages.len() - 1;
+            app.reader.paginator.as_mut().unwrap().set_page(last_index);
+            app.render()?;
+            assert!(app.reader.pending_next_chapter_preload.is_some());
+            app.tick()?;
+            assert!(app.reader.preloaded_next_chapter.is_some());
+            assert!(app.reader.pending_next_chapter_preload.is_none());
+
+            // Advancing past the last page consumes the preloaded chapter directly.
+            app.dispatch("reader", "turn", "1")?;
+            assert_eq!(app.route, Route::Reader("preload-book".into(), 1));
+            assert_eq!(app.reader.body, ch1_body);
+            assert!(app.reader.preloaded_next_chapter.is_none());
+            assert_eq!(ui.global::<ReaderModel>().get_page(), 1);
+        }
+        application.borrow_mut().terminal_shutdown()?;
+        ui.hide()?;
+        Ok(())
+    })
+    .join()
+    .unwrap()
 }

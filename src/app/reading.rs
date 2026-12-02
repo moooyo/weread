@@ -22,6 +22,93 @@ pub(super) struct PreparedReaderLoad {
     locked: bool,
 }
 
+#[derive(Clone, Debug)]
+enum CachedProgressFormula {
+    Weighted {
+        before: u64,
+        current_weight: u64,
+        total: u64,
+        characters: u32,
+        denominator: u32,
+        complete: bool,
+    },
+    Uniform {
+        rank: usize,
+        chapter_count: usize,
+        characters: u32,
+        denominator: u32,
+        complete: bool,
+    },
+    Zero,
+}
+
+impl CachedProgressFormula {
+    fn evaluate(&self, offset: u32) -> f32 {
+        match *self {
+            Self::Weighted {
+                before,
+                current_weight,
+                total,
+                characters,
+                denominator,
+                complete,
+            } => {
+                let anchor = offset.min(characters);
+                let fraction = if denominator == 0 {
+                    0.0
+                } else {
+                    f64::from(anchor.min(denominator)) / f64::from(denominator)
+                };
+                let value = ((before as f64 + current_weight as f64 * fraction) / total as f64)
+                    .clamp(0.0, 1.0) as f32;
+                if complete {
+                    value
+                } else {
+                    value.min(0.999_999)
+                }
+            }
+            Self::Uniform {
+                rank,
+                chapter_count,
+                characters,
+                denominator,
+                complete,
+            } => {
+                let fraction = if denominator == 0 {
+                    0.0
+                } else {
+                    (offset.min(characters) as f32 / denominator as f32).clamp(0.0, 1.0)
+                };
+                ((rank as f32 + fraction) / chapter_count.max(1) as f32)
+                    .clamp(0.0, if complete { 1.0 } else { 0.999_999 })
+            }
+            Self::Zero => 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ReaderChapterCache {
+    book_id: String,
+    chapter_index: u32,
+    finished: bool,
+    has_access_hint: bool,
+    progress: CachedProgressFormula,
+    next_chapter_index: Option<u32>,
+    has_annotations: bool,
+    has_bookmarks: bool,
+    has_images: bool,
+}
+
+pub(super) struct PreloadedNextChapter {
+    book_id: String,
+    chapter_index: u32,
+    preferences: ReaderPreferences,
+    viewport: (u32, u32),
+    notes_panel: bool,
+    prepared: PreparedReaderLoad,
+}
+
 impl App {
     pub(super) fn pending_reading_position(
         &self,
@@ -1634,6 +1721,8 @@ impl App {
     }
 
     fn reflow_reader_at(&mut self, anchor: u32) -> Result<()> {
+        self.reader.preloaded_next_chapter = None;
+        self.reader.pending_next_chapter_preload = None;
         let source = self.store.book_source(&self.reader.book_id)?;
         let (paginator, font) = self.prepare_reader_pagination(
             &self.reader.book_id,
@@ -1739,7 +1828,232 @@ impl App {
         Ok(())
     }
 
+    fn build_reader_page_rows(
+        &self,
+        chapter_index: u32,
+        page: Option<&Page>,
+        layout: &Layout,
+        annotations: &[AnnotationGeometry],
+        remote_ranges: &[ProjectedUnderline],
+        view_budget: &LayoutBudget,
+    ) -> Result<ModelRc<ReaderLine>> {
+        let row_count = page.map_or(0, |page| page.lines.len());
+        let additional = MAX_PAGE_MARKS
+            .checked_mul(std::mem::size_of::<ReaderMark>() + 64)
+            .and_then(|bytes| {
+                row_count
+                    .checked_mul(std::mem::size_of::<VecModel<ReaderMark>>() + 128)
+                    .and_then(|models| bytes.checked_add(models))
+            })
+            .ok_or(crate::reader::LayoutLimitError {
+                kind: crate::reader::LayoutLimitKind::Metadata,
+                used: 0,
+                requested: usize::MAX,
+                limit: crate::reader::layout_budget::DEFAULT_LAYOUT_METADATA_BYTES,
+            })?;
+        self.preflight_view_fields::<ReaderLine>(
+            view_budget,
+            row_count,
+            page.into_iter()
+                .flat_map(|page| page.lines.iter().map(|line| line.text.as_str())),
+            additional,
+        )?;
+        let mut rows =
+            crate::reader::layout_budget::LayoutVec::with_capacity(view_budget, row_count)?;
+        let mut caret_budget = self.reader_caret_budget();
+        let mut caret_failed = false;
+        let mut reservations: [Option<crate::reader::CaretReservation>;
+            crate::reader::MAX_CARET_PAGE_LINES] = std::array::from_fn(|_| None);
+        let metrics = self
+            .reader_font()
+            .map(|font| {
+                font.metrics_for_weight(self.reader.preferences.weight)
+                    .clone()
+            })
+            .unwrap_or_default();
+        if let Some(page) = page {
+            let output_plan = self.page_mark_output_plan(&page.lines, annotations, remote_ranges);
+            caret_failed =
+                page.lines.len() > crate::reader::MAX_CARET_PAGE_LINES || output_plan.is_err();
+            if !caret_failed {
+                // Reject the whole operation before computing even its first
+                // caret vector. Idle redraws of a rejected page cannot repeat
+                // an earlier line's admitted quadratic history scan.
+                for (index, line) in page.lines.iter().enumerate() {
+                    let needed =
+                        self.reader.selection.is_some_and(|(start, end)| {
+                            intersects(line.start, line.end, start, end)
+                        }) || self.prefs.mine
+                            && annotations.iter().any(|note| {
+                                note.chapter_index == chapter_index
+                                    && intersects(line.start, line.end, note.start, note.end)
+                            })
+                            || remote_ranges.iter().any(|range| {
+                                intersects(line.start, line.end, range.start, range.end)
+                            });
+                    if !needed {
+                        continue;
+                    }
+                    match caret_budget.admit(line) {
+                        Ok(admitted) => reservations[index] = Some(admitted),
+                        Err(_) => {
+                            caret_failed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            for (index, line) in page.lines.iter().enumerate() {
+                let mine = self.prefs.mine
+                    && annotations.iter().any(|note| {
+                        note.chapter_index == chapter_index
+                            && intersects(line.start, line.end, note.start, note.end)
+                    });
+                let count = remote_ranges
+                    .iter()
+                    .filter(|range| intersects(line.start, line.end, range.start, range.end))
+                    .map(|range| self.reader.underlines[range.index].count)
+                    .max()
+                    .unwrap_or(0);
+                let selection = self
+                    .reader
+                    .selection
+                    .filter(|(start, end)| intersects(line.start, line.end, *start, *end));
+                let geometry = if !caret_failed {
+                    match reservations[index].take().map(|reservation| {
+                        line.caret_geometry_with_reservation(
+                            layout,
+                            &metrics,
+                            &mut caret_budget,
+                            reservation,
+                        )
+                    }) {
+                        Some(Ok(geometry)) => Some(geometry),
+                        Some(Err(_)) => {
+                            caret_failed = true;
+                            None
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                let spacing = geometry.as_ref().map_or_else(
+                    || line.letter_spacing(layout, &metrics),
+                    |geometry| geometry.spacing,
+                );
+                let capacity = if caret_failed {
+                    0
+                } else {
+                    output_plan
+                        .as_ref()
+                        .map(|plan| plan.counts[index].iter().sum())
+                        .unwrap_or(0)
+                };
+                let mut marks =
+                    crate::reader::layout_budget::LayoutVec::with_capacity(view_budget, capacity)?;
+                if let Some(geometry) = &geometry {
+                    for note in annotations.iter().filter(|note| {
+                        self.prefs.mine
+                            && note.chapter_index == chapter_index
+                            && intersects(line.start, line.end, note.start, note.end)
+                    }) {
+                        let (mark, owner) = self.admitted_reader_mark(
+                            line,
+                            layout,
+                            geometry,
+                            note.start,
+                            note.end,
+                            // Drawing needs a short occurrence identity only;
+                            // hit testing resolves the fenced header separately.
+                            format_args!("mine-row:{}", note.rowid),
+                            true,
+                            false,
+                            0,
+                            view_budget,
+                        )?;
+                        marks.push_owned(mark, owner)?;
+                        self.record_mark_output(0);
+                    }
+                    for range in remote_ranges {
+                        if intersects(line.start, line.end, range.start, range.end) {
+                            let underline = &self.reader.underlines[range.index];
+                            let (mark, owner) = self.admitted_reader_mark(
+                                line,
+                                layout,
+                                geometry,
+                                range.start,
+                                range.end,
+                                format_args!("remote:{}", range.index),
+                                false,
+                                false,
+                                if range.end <= line.end {
+                                    underline.count
+                                } else {
+                                    0
+                                },
+                                view_budget,
+                            )?;
+                            marks.push_owned(mark, owner)?;
+                            self.record_mark_output(1);
+                        }
+                    }
+                    if let Some((start, end)) = selection {
+                        let (mark, owner) = self.admitted_reader_mark(
+                            line,
+                            layout,
+                            geometry,
+                            start,
+                            end,
+                            format_args!("selection"),
+                            true,
+                            true,
+                            0,
+                            view_budget,
+                        )?;
+                        marks.push_owned(mark, owner)?;
+                        self.record_mark_output(2);
+                    }
+                }
+                let marks = self.admitted_view_model(marks, view_budget)?;
+                let (text, owner) = self.admitted_shared_string(&line.text, view_budget)?;
+                rows.push_owned(
+                    ReaderLine {
+                        text,
+                        start: line.start as i32,
+                        end: line.end as i32,
+                        indent: line.indent,
+                        highlight: count > 0,
+                        mine,
+                        count: count.min(i32::MAX as u32) as i32,
+                        letter_spacing: spacing,
+                        gap_after: line.gap_after,
+                        paragraph_end: line.paragraph_end,
+                        y: line.y,
+                        height: line.height,
+                        marks,
+                    },
+                    owner,
+                )?;
+            }
+        }
+        self.record_reader_caret_budget(&caret_budget);
+        if caret_failed {
+            // A page allowance rejects the whole derived overlay. Source notes,
+            // current selection and drafts remain available and unchanged.
+            for row in rows.iter_mut() {
+                row.marks = ModelRc::default();
+                row.highlight = false;
+                row.mine = false;
+                row.count = 0;
+            }
+        }
+        self.admitted_view_model(rows, view_budget)
+    }
+
     pub(super) fn render_reader(&mut self) -> Result<()> {
+        self.reader.chapter_cache = None;
+        self.reader.preloaded_next_chapter = None;
         let _ = self.reader_thought_editor_blocked();
         let Some(ui) = self.ui.upgrade() else {
             return Ok(());
@@ -1791,218 +2105,15 @@ impl App {
         let view_budget = LayoutBudget::default();
         let _old_view = view_budget.hold(self.retained_layout_metadata()?)?;
         let image_rows = self.prepare_reader_image_rows(&view_budget)?;
-        let row_count = page.map_or(0, |page| page.lines.len());
-        let additional = MAX_PAGE_MARKS
-            .checked_mul(std::mem::size_of::<ReaderMark>() + 64)
-            .and_then(|bytes| {
-                row_count
-                    .checked_mul(std::mem::size_of::<VecModel<ReaderMark>>() + 128)
-                    .and_then(|models| bytes.checked_add(models))
-            })
-            .ok_or(crate::reader::LayoutLimitError {
-                kind: crate::reader::LayoutLimitKind::Metadata,
-                used: 0,
-                requested: usize::MAX,
-                limit: crate::reader::layout_budget::DEFAULT_LAYOUT_METADATA_BYTES,
-            })?;
-        self.preflight_view_fields::<ReaderLine>(
+        let chapter_has_images = slint::Model::row_count(&image_rows.rows) > 0;
+        let rows = self.build_reader_page_rows(
+            chapter.index,
+            page,
+            &layout,
+            &annotations,
+            &remote_ranges,
             &view_budget,
-            row_count,
-            page.into_iter()
-                .flat_map(|page| page.lines.iter().map(|line| line.text.as_str())),
-            additional,
         )?;
-        let mut rows =
-            crate::reader::layout_budget::LayoutVec::with_capacity(&view_budget, row_count)?;
-        let mut caret_budget = self.reader_caret_budget();
-        let mut caret_failed = false;
-        let mut reservations: [Option<crate::reader::CaretReservation>;
-            crate::reader::MAX_CARET_PAGE_LINES] = std::array::from_fn(|_| None);
-        let metrics = self
-            .reader_font()
-            .map(|font| {
-                font.metrics_for_weight(self.reader.preferences.weight)
-                    .clone()
-            })
-            .unwrap_or_default();
-        if let Some(page) = page {
-            let output_plan = self.page_mark_output_plan(&page.lines, &annotations, &remote_ranges);
-            caret_failed =
-                page.lines.len() > crate::reader::MAX_CARET_PAGE_LINES || output_plan.is_err();
-            if !caret_failed {
-                // Reject the whole operation before computing even its first
-                // caret vector. Idle redraws of a rejected page cannot repeat
-                // an earlier line's admitted quadratic history scan.
-                for (index, line) in page.lines.iter().enumerate() {
-                    let needed =
-                        self.reader.selection.is_some_and(|(start, end)| {
-                            intersects(line.start, line.end, start, end)
-                        }) || self.prefs.mine
-                            && annotations.iter().any(|note| {
-                                note.chapter_index == chapter.index
-                                    && intersects(line.start, line.end, note.start, note.end)
-                            })
-                            || remote_ranges.iter().any(|range| {
-                                intersects(line.start, line.end, range.start, range.end)
-                            });
-                    if !needed {
-                        continue;
-                    }
-                    match caret_budget.admit(line) {
-                        Ok(admitted) => reservations[index] = Some(admitted),
-                        Err(_) => {
-                            caret_failed = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            for (index, line) in page.lines.iter().enumerate() {
-                let mine = self.prefs.mine
-                    && annotations.iter().any(|note| {
-                        note.chapter_index == chapter.index
-                            && intersects(line.start, line.end, note.start, note.end)
-                    });
-                let count = remote_ranges
-                    .iter()
-                    .filter(|range| intersects(line.start, line.end, range.start, range.end))
-                    .map(|range| self.reader.underlines[range.index].count)
-                    .max()
-                    .unwrap_or(0);
-                let selection = self
-                    .reader
-                    .selection
-                    .filter(|(start, end)| intersects(line.start, line.end, *start, *end));
-                let geometry = if !caret_failed {
-                    match reservations[index].take().map(|reservation| {
-                        line.caret_geometry_with_reservation(
-                            &layout,
-                            &metrics,
-                            &mut caret_budget,
-                            reservation,
-                        )
-                    }) {
-                        Some(Ok(geometry)) => Some(geometry),
-                        Some(Err(_)) => {
-                            caret_failed = true;
-                            None
-                        }
-                        None => None,
-                    }
-                } else {
-                    None
-                };
-                let spacing = geometry.as_ref().map_or_else(
-                    || line.letter_spacing(&layout, &metrics),
-                    |geometry| geometry.spacing,
-                );
-                let capacity = if caret_failed {
-                    0
-                } else {
-                    output_plan
-                        .as_ref()
-                        .map(|plan| plan.counts[index].iter().sum())
-                        .unwrap_or(0)
-                };
-                let mut marks =
-                    crate::reader::layout_budget::LayoutVec::with_capacity(&view_budget, capacity)?;
-                if let Some(geometry) = &geometry {
-                    for note in annotations.iter().filter(|note| {
-                        self.prefs.mine
-                            && note.chapter_index == chapter.index
-                            && intersects(line.start, line.end, note.start, note.end)
-                    }) {
-                        let (mark, owner) = self.admitted_reader_mark(
-                            line,
-                            &layout,
-                            geometry,
-                            note.start,
-                            note.end,
-                            // Drawing needs a short occurrence identity only;
-                            // hit testing resolves the fenced header separately.
-                            format_args!("mine-row:{}", note.rowid),
-                            true,
-                            false,
-                            0,
-                            &view_budget,
-                        )?;
-                        marks.push_owned(mark, owner)?;
-                        self.record_mark_output(0);
-                    }
-                    for range in &remote_ranges {
-                        if intersects(line.start, line.end, range.start, range.end) {
-                            let underline = &self.reader.underlines[range.index];
-                            let (mark, owner) = self.admitted_reader_mark(
-                                line,
-                                &layout,
-                                geometry,
-                                range.start,
-                                range.end,
-                                format_args!("remote:{}", range.index),
-                                false,
-                                false,
-                                if range.end <= line.end {
-                                    underline.count
-                                } else {
-                                    0
-                                },
-                                &view_budget,
-                            )?;
-                            marks.push_owned(mark, owner)?;
-                            self.record_mark_output(1);
-                        }
-                    }
-                    if let Some((start, end)) = selection {
-                        let (mark, owner) = self.admitted_reader_mark(
-                            line,
-                            &layout,
-                            geometry,
-                            start,
-                            end,
-                            format_args!("selection"),
-                            true,
-                            true,
-                            0,
-                            &view_budget,
-                        )?;
-                        marks.push_owned(mark, owner)?;
-                        self.record_mark_output(2);
-                    }
-                }
-                let marks = self.admitted_view_model(marks, &view_budget)?;
-                let (text, owner) = self.admitted_shared_string(&line.text, &view_budget)?;
-                rows.push_owned(
-                    ReaderLine {
-                        text,
-                        start: line.start as i32,
-                        end: line.end as i32,
-                        indent: line.indent,
-                        highlight: count > 0,
-                        mine,
-                        count: count.min(i32::MAX as u32) as i32,
-                        letter_spacing: spacing,
-                        gap_after: line.gap_after,
-                        paragraph_end: line.paragraph_end,
-                        y: line.y,
-                        height: line.height,
-                        marks,
-                    },
-                    owner,
-                )?;
-            }
-        }
-        self.record_reader_caret_budget(&caret_budget);
-        if caret_failed {
-            // A page allowance rejects the whole derived overlay. Source notes,
-            // current selection and drafts remain available and unchanged.
-            for row in rows.iter_mut() {
-                row.marks = ModelRc::default();
-                row.highlight = false;
-                row.mine = false;
-                row.count = 0;
-            }
-        }
-        let rows = self.admitted_view_model(rows, &view_budget)?;
         let page_index = self
             .reader
             .paginator
@@ -2015,11 +2126,16 @@ impl App {
             &access,
             owner.as_deref(),
         );
-        let fraction = self.local_book_fraction_from_chapters(
-            page_start,
+        let progress_formula = self.build_cached_progress_formula(
             &chapters,
             content_status == ContentStatus::Full,
         )?;
+        let fraction = progress_formula.evaluate(page_start);
+        let next_chapter_index = chapters
+            .iter()
+            .position(|entry| entry.chapter.index == chapter.index)
+            .and_then(|pos| chapters.get(pos + 1))
+            .map(|entry| entry.chapter.index);
         let access_hint = reader_access_hint(content_status, access.body_present);
         let access_label = if access_hint.is_some() {
             reader_content_label(content_status, access.body_present)
@@ -2185,7 +2301,211 @@ impl App {
             &remote_ranges,
             selected_notes,
         )?;
+        self.reader.chapter_cache = Some(ReaderChapterCache {
+            book_id: book.id.clone(),
+            chapter_index: chapter.index,
+            finished: book.finished,
+            has_access_hint: access_hint.is_some(),
+            progress: progress_formula,
+            next_chapter_index,
+            has_annotations: annotation_count > 0,
+            has_bookmarks: bookmark_count > 0,
+            has_images: chapter_has_images,
+        });
+        self.schedule_next_chapter_preload(page_index, pages);
         self.publish_reader_images(image_rows)
+    }
+
+    /// Fast intra-chapter page-turn projection: reuses `ReaderChapterCache` so
+    /// ordinary page turns perform zero full-table chapter scans, skip closed
+    /// TOC projections, and only update changed Slint properties (shrinking the
+    /// dirty region away from the static top header).
+    pub(super) fn render_reader_page_turn(&mut self) -> Result<()> {
+        let Some(cache) = self.reader.chapter_cache.clone().filter(|cache| {
+            cache.book_id == self.reader.book_id && cache.chapter_index == self.reader.chapter_index
+        }) else {
+            return self.render();
+        };
+        let Some(ui) = self.ui.upgrade() else {
+            return Ok(());
+        };
+        let state = ui.global::<ReaderModel>();
+        if state.get_toc_open()
+            || state.get_thought_open()
+            || state.get_menu()
+            || state.get_selection_open()
+            || state.get_writing_thought()
+            || state.get_sync_conflict()
+        {
+            return self.render();
+        }
+        let remote_ranges = self.reader_page_underlines();
+        self.retire_unadmitted_remote_thought(&state, &remote_ranges);
+        let (layout, _) = self.reader_geometry();
+        let page = self.reader.paginator.as_ref().map(|p| p.current_page());
+        let page_start = page.map_or(0, |p| p.start);
+        let page_end = page.map_or(0, |p| p.end);
+        let annotations = if self.prefs.mine && cache.has_annotations {
+            self.note_geometry(&cache.book_id, cache.chapter_index, page_start, page_end)?
+        } else {
+            Vec::new()
+        };
+        let bookmarks = if cache.has_bookmarks {
+            if let Some(page) = page {
+                self.store.bookmark_geometry_for_range(
+                    &cache.book_id,
+                    cache.chapter_index,
+                    page.start,
+                    page.end.max(page.start.saturating_add(1)),
+                )?
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let view_budget = LayoutBudget::default();
+        let _old_view = view_budget.hold(self.retained_layout_metadata()?)?;
+        let image_rows = if cache.has_images {
+            Some(self.prepare_reader_image_rows(&view_budget)?)
+        } else {
+            None
+        };
+        let rows = self.build_reader_page_rows(
+            cache.chapter_index,
+            page,
+            &layout,
+            &annotations,
+            &remote_ranges,
+            &view_budget,
+        )?;
+        let page_index = self
+            .reader
+            .paginator
+            .as_ref()
+            .map_or(0, |p| p.current_index());
+        let pages = self.reader.paginator.as_ref().map_or(1, |p| p.pages.len());
+        let fraction = cache.progress.evaluate(page_start);
+
+        let show_heading = page_index == 0;
+        if state.get_show_heading() != show_heading {
+            state.set_show_heading(show_heading);
+        }
+        let access_notice = cache.has_access_hint && page_index + 1 == pages;
+        if state.get_access_notice() != access_notice {
+            state.set_access_notice(access_notice);
+        }
+        if access_notice {
+            state.set_access_offset(page.map_or(READER_ACCESS_NOTICE_GAP, |page| {
+                reader_page_bottom(page) + READER_ACCESS_NOTICE_GAP
+            }));
+        }
+        let bookmarked = bookmarks.iter().any(|mark| {
+            mark.chapter_index == cache.chapter_index
+                && mark.char_offset >= page_start
+                && mark.char_offset < page_end.max(page_start + 1)
+        });
+        if state.get_bookmarked() != bookmarked {
+            state.set_bookmarked(bookmarked);
+        }
+        state.set_lines(rows);
+        #[cfg(test)]
+        render_tests::record_reader_model_publication();
+        state.set_footer(
+            i18n::format(
+                "page_summary",
+                &[
+                    ("page", (page_index + 1).to_string()),
+                    ("total", pages.to_string()),
+                    ("progress", format!("{:.0}", fraction * 100.0)),
+                ],
+            )
+            .into(),
+        );
+        state.set_page(page_index as i32 + 1);
+        state.set_progress(fraction);
+        if self.reader.notes_panel {
+            self.render_reader_thoughts(
+                &state,
+                &annotations,
+                page_start,
+                page_end,
+                &remote_ranges,
+                0,
+            )?;
+        }
+        self.schedule_next_chapter_preload(page_index, pages);
+        if let Some(image_rows) = image_rows {
+            self.publish_reader_images(image_rows)?;
+        }
+        self.sync_presented_image_processing()
+    }
+
+    fn schedule_next_chapter_preload(&mut self, page_index: usize, pages: usize) {
+        if page_index + 2 < pages {
+            return;
+        }
+        let Some(cache) = self.reader.chapter_cache.as_ref() else {
+            return;
+        };
+        let Some(next_index) = cache.next_chapter_index else {
+            return;
+        };
+        if self.reader.preloaded_next_chapter.as_ref().is_some_and(|p| {
+            p.book_id == cache.book_id
+                && p.chapter_index == next_index
+                && p.preferences == self.reader.preferences
+                && p.viewport == self.platform.logical_viewport_size()
+                && p.notes_panel == self.reader.notes_panel
+        }) {
+            return;
+        }
+        self.reader.pending_next_chapter_preload = Some((cache.book_id.clone(), next_index));
+    }
+
+    pub(super) fn poll_next_chapter_preload(&mut self) {
+        let Some((book_id, next_index)) = self.reader.pending_next_chapter_preload.take() else {
+            return;
+        };
+        if !matches!(&self.route, Route::Reader(active_id, _) if *active_id == book_id) {
+            return;
+        }
+        let viewport = self.platform.logical_viewport_size();
+        if self.reader.preloaded_next_chapter.as_ref().is_some_and(|p| {
+            p.book_id == book_id
+                && p.chapter_index == next_index
+                && p.preferences == self.reader.preferences
+                && p.viewport == viewport
+                && p.notes_panel == self.reader.notes_panel
+        }) {
+            return;
+        }
+        // Only preload chapters whose body is already present locally; keep
+        // memory bounded to one preloaded next chapter and ignore any error.
+        let Ok(Some(body_present)) = self
+            .store
+            .chapter_access_metadata(&book_id, next_index)
+            .map(|meta| meta.map(|m| m.body_present))
+        else {
+            return;
+        };
+        if !body_present {
+            return;
+        }
+        if let Ok(Some(prepared)) =
+            self.prepare_reader_load(&book_id, next_index, Some(0), false, false, false)
+            && !prepared.body.is_empty()
+            && prepared.paginator.is_some()
+        {
+            self.reader.preloaded_next_chapter = Some(PreloadedNextChapter {
+                book_id,
+                chapter_index: next_index,
+                preferences: self.reader.preferences.clone(),
+                viewport,
+                notes_panel: self.reader.notes_panel,
+                prepared,
+            });
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2884,7 +3204,7 @@ impl App {
                     if self.reader.preferences.tap_mode == "mirrored" {
                         delta = -delta;
                     }
-                    self.turn_reader(delta)?;
+                    return self.turn_reader_action(delta);
                 }
             }
             "turn" => {
@@ -2893,7 +3213,7 @@ impl App {
                     return Ok(ActionPublication::Full);
                 }
                 self.invalidate_reader_press();
-                self.turn_reader(value.parse().unwrap_or(0))?;
+                return self.turn_reader_action(value.parse().unwrap_or(0));
             }
             "chapter" => self.change_reader_chapter(value.parse().unwrap_or(0))?,
             "menu" => self.set_reader_flag("menu", value != "false"),
@@ -3300,6 +3620,8 @@ impl App {
     }
 
     fn save_reader_preferences(&mut self) -> Result<()> {
+        self.reader.preloaded_next_chapter = None;
+        self.reader.pending_next_chapter_preload = None;
         let key = format!("reader.preferences:{}", self.reader.book_id);
         if self.reader.preferences.book_only {
             self.store.set_setting(&key, &self.reader.preferences)?;
@@ -3312,11 +3634,16 @@ impl App {
     }
 
     fn turn_reader(&mut self, delta: i32) -> Result<()> {
+        let _ = self.turn_reader_action(delta)?;
+        Ok(())
+    }
+
+    fn turn_reader_action(&mut self, delta: i32) -> Result<ActionPublication> {
         if delta == 0 {
-            return Ok(());
+            return Ok(ActionPublication::Full);
         }
         self.invalidate_reader_press();
-        self.reader.selection = None;
+        let had_selection = self.reader.selection.take().is_some();
         let turned = self.reader.paginator.as_mut().is_some_and(|p| {
             if delta > 0 {
                 p.next_page().is_some()
@@ -3347,13 +3674,64 @@ impl App {
                     self.enqueue_download(&id, vec![next.index])?;
                 }
             }
+            let can_use_fast_turn = !had_selection
+                && self.reader.chapter_cache.as_ref().is_some_and(|cache| {
+                    cache.book_id == self.reader.book_id
+                        && cache.chapter_index == self.reader.chapter_index
+                })
+                && self.ui.upgrade().is_some_and(|ui| {
+                    let state = ui.global::<ReaderModel>();
+                    !state.get_toc_open()
+                        && !state.get_thought_open()
+                        && !state.get_menu()
+                        && !state.get_selection_open()
+                        && !state.get_writing_thought()
+                        && !state.get_sync_conflict()
+                });
+            return Ok(if can_use_fast_turn {
+                ActionPublication::ReaderPageTurn
+            } else {
+                ActionPublication::Full
+            });
         } else {
             self.change_reader_chapter(delta)?;
         }
-        Ok(())
+        Ok(ActionPublication::Full)
     }
 
     fn change_reader_chapter(&mut self, delta: i32) -> Result<()> {
+        if delta > 0 {
+            let cached_next = self
+                .reader
+                .chapter_cache
+                .as_ref()
+                .filter(|cache| {
+                    cache.book_id == self.reader.book_id
+                        && cache.chapter_index == self.reader.chapter_index
+                })
+                .and_then(|cache| cache.next_chapter_index);
+            if let Some(next_index) = cached_next {
+                let viewport = self.platform.logical_viewport_size();
+                if let Some(preloaded) = self.reader.preloaded_next_chapter.take() {
+                    if preloaded.book_id == self.reader.book_id
+                        && preloaded.chapter_index == next_index
+                        && preloaded.preferences == self.reader.preferences
+                        && preloaded.viewport == viewport
+                        && preloaded.notes_panel == self.reader.notes_panel
+                    {
+                        self.install_reader_load(Some(preloaded.prepared))?;
+                        self.confirm_reader_position()?;
+                        self.refresh_display(RefreshReason::ReaderTurn);
+                        return Ok(());
+                    }
+                }
+                let id = self.reader.book_id.clone();
+                self.load_reader(&id, next_index, Some(0))?;
+                self.confirm_reader_position()?;
+                self.refresh_display(RefreshReason::ReaderTurn);
+                return Ok(());
+            }
+        }
         let chapters = self.store.chapter_metadata(&self.reader.book_id)?;
         let Some(current) = chapters
             .iter()
@@ -4276,17 +4654,16 @@ impl App {
         self.local_book_fraction_from_chapters(offset, &chapters, complete)
     }
 
-    fn local_book_fraction_from_chapters(
+    fn build_cached_progress_formula(
         &self,
-        offset: u32,
         chapters: &[ChapterMetadata],
         complete: bool,
-    ) -> Result<f32> {
+    ) -> Result<CachedProgressFormula> {
         let Some(rank) = chapters
             .iter()
             .position(|entry| entry.chapter.index == self.reader.chapter_index)
         else {
-            return Ok(0.0);
+            return Ok(CachedProgressFormula::Zero);
         };
         let characters = self.reader.body.chars().count() as u32;
         let catalog = self.remote_catalog(&self.reader.book_id)?;
@@ -4303,26 +4680,38 @@ impl App {
                 words.max(characters.saturating_add(1))
             }
         };
-        if let Some(fraction) = weighted_book_fraction(
+        if let Some((before, current_weight, total)) = weighted_book_progress_components(
             chapters.iter().map(|entry| &entry.chapter),
             &catalog,
             self.reader.chapter_index,
-            offset.min(characters),
-            denominator,
         ) {
-            return Ok(if complete {
-                fraction
-            } else {
-                fraction.min(0.999_999)
+            return Ok(CachedProgressFormula::Weighted {
+                before,
+                current_weight,
+                total,
+                characters,
+                denominator,
+                complete,
             });
         }
-        let fraction = if denominator == 0 {
-            0.0
-        } else {
-            (offset.min(characters) as f32 / denominator as f32).clamp(0.0, 1.0)
-        };
-        Ok(((rank as f32 + fraction) / chapters.len().max(1) as f32)
-            .clamp(0.0, if complete { 1.0 } else { 0.999_999 }))
+        Ok(CachedProgressFormula::Uniform {
+            rank,
+            chapter_count: chapters.len(),
+            characters,
+            denominator,
+            complete,
+        })
+    }
+
+    fn local_book_fraction_from_chapters(
+        &self,
+        offset: u32,
+        chapters: &[ChapterMetadata],
+        complete: bool,
+    ) -> Result<f32> {
+        Ok(self
+            .build_cached_progress_formula(chapters, complete)?
+            .evaluate(offset))
     }
 
     pub(super) fn persist_reader_position(&self) -> Result<()> {
@@ -4334,6 +4723,28 @@ impl App {
             .paginator
             .as_ref()
             .map_or(0, |p| p.current_page().start);
+        if self.reader.position_confirmed
+            && let Some(cache) = self.reader.chapter_cache.as_ref().filter(|cache| {
+                cache.book_id == self.reader.book_id
+                    && cache.chapter_index == self.reader.chapter_index
+            })
+        {
+            let position = ReadingPosition {
+                book_id: self.reader.book_id.clone(),
+                chapter_index: self.reader.chapter_index,
+                char_offset: offset,
+                updated_at: Utc::now().timestamp(),
+                device: self.profile.name().into(),
+            };
+            let progress = if cache.finished {
+                1.0
+            } else {
+                cache.progress.evaluate(offset)
+            };
+            return self
+                .store
+                .save_position_and_progress(&position, progress, cache.finished);
+        }
         let updated_at = if self.reader.position_confirmed {
             Utc::now().timestamp()
         } else {
@@ -4371,9 +4782,11 @@ impl App {
     pub(super) fn finish_reading(&mut self) -> Result<()> {
         // A later library exit must not make an old, unchanged position newer.
         if self.reader.session_started.is_none() {
+            self.reader.clear_turn_caches();
             return Ok(());
         }
         self.persist_reader_position()?;
+        self.reader.clear_turn_caches();
         self.store
             .delete_setting(&format!("progress.request:{}", self.reader.book_id))?;
         let Some(started) = self.reader.session_started else {
@@ -4904,13 +5317,11 @@ fn cloud_chapter_index(
         .map(|chapter| chapter.index)
 }
 
-fn weighted_book_fraction<'a, Chapters>(
+fn weighted_book_progress_components<'a, Chapters>(
     chapters: Chapters,
     catalog: &[source::RemoteChapter],
     current: u32,
-    anchor: u32,
-    characters: u32,
-) -> Option<f32>
+) -> Option<(u64, u64, u64)>
 where
     Chapters: IntoIterator<Item = &'a Chapter>,
     Chapters::IntoIter: Clone,
@@ -4988,6 +5399,23 @@ where
     if total == 0 {
         return None;
     }
+    Some((before, current_weight, total))
+}
+
+#[cfg(test)]
+fn weighted_book_fraction<'a, Chapters>(
+    chapters: Chapters,
+    catalog: &[source::RemoteChapter],
+    current: u32,
+    anchor: u32,
+    characters: u32,
+) -> Option<f32>
+where
+    Chapters: IntoIterator<Item = &'a Chapter>,
+    Chapters::IntoIter: Clone,
+{
+    let (before, current_weight, total) =
+        weighted_book_progress_components(chapters, catalog, current)?;
     let fraction = if characters == 0 {
         0.0
     } else {
