@@ -51,6 +51,38 @@ thread_local! {
     static OFFSCREEN_WINDOW: RefCell<Option<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(None) };
 }
 
+struct DirectFbLineProvider<'a> {
+    width: usize,
+    stride: usize,
+    rgb_line: Vec<Rgb8Pixel>,
+    fb_slice: &'a mut [u8],
+    convert: fn(&[Rgb8Pixel], &mut [u8]),
+}
+
+impl LineBufferProvider for DirectFbLineProvider<'_> {
+    type TargetPixel = Rgb8Pixel;
+
+    fn process_line(
+        &mut self,
+        line: usize,
+        range: std::ops::Range<usize>,
+        render_fn: impl FnOnce(&mut [Self::TargetPixel]),
+    ) {
+        let end = range.end.min(self.width);
+        let start = range.start.min(end);
+        if start == end {
+            return;
+        }
+        let rgb = &mut self.rgb_line[start..end];
+        render_fn(rgb);
+        let dst_start = line * self.stride + start;
+        (self.convert)(
+            rgb,
+            &mut self.fb_slice[dst_start..dst_start + (end - start)],
+        );
+    }
+}
+
 struct GrayLineProvider<'a> {
     width: usize,
     rgb_line: Vec<Rgb8Pixel>,
@@ -422,11 +454,11 @@ impl Platform for KindlePlatform {
         self.synchronize_dithering_eligibility(&frame_buffer);
 
         let width = frame_buffer.width as usize;
-        // Allocate zeroed pages lazily so startup avoids a 13.8 MB pre-fill
-        // before Slint's full-frame NewBuffer render overwrites every pixel.
-        // If managed sleep arrives while `initial_scene_pending` is still true,
-        // `prepare_native_display` fills the panel with paper directly.
-        let mut rgb_buffer = vec![Rgb8Pixel::default(); width * frame_buffer.height as usize];
+        // Defer allocating the 13.8 MB RGB888 buffer until a partial-repaint or
+        // raw-image frame actually needs it; clean full-screen 8bpp frames
+        // (including the initial Library frame) render line-by-line straight
+        // into `/dev/fb0` via a 5.5 KB L1-hot scratch line.
+        let mut rgb_buffer: Vec<Rgb8Pixel> = Vec::new();
         let mut gray_renderer = GrayRenderer::new(width, initial_mode);
         let mut rendered_image_scene = RenderedImageScene::default();
 
@@ -871,10 +903,10 @@ impl Platform for KindlePlatform {
             }
             let mut dirty_region = None;
             let mut did_render = false;
+            let mut wrote_fb_directly = false;
             let mut observed_frame = None;
             let mut draw_start = None;
-            let force_new_buffer = force_full || observed_frame.is_some() || slint_needs_new_buffer;
-            let _ = force_new_buffer;
+            let previous_raw_images = !rendered_image_scene.regions.is_empty();
             self.window.draw_if_needed(|renderer| {
                 did_render = true;
                 observed_frame = prepare_startup_frame(&mut startup_frame, || {
@@ -889,9 +921,14 @@ impl Platform for KindlePlatform {
                     _ => RenderingRotation::NoRotation,
                 };
                 renderer.set_rendering_rotation(rotation);
+                let use_direct_gray = (force_full || observed_frame.is_some())
+                    && !previous_raw_images
+                    && image_snapshot.regions.is_empty()
+                    && sleep_presentation_token.is_none()
+                    && frame_buffer.is_8bpp_direct();
                 let use_new_buffer =
-                    force_full || observed_frame.is_some() || slint_needs_new_buffer;
-                if use_new_buffer {
+                    force_full || observed_frame.is_some() || slint_needs_new_buffer || rgb_buffer.is_empty();
+                if use_new_buffer || use_direct_gray {
                     renderer.set_repaint_buffer_type(RepaintBufferType::NewBuffer);
                 }
                 draw_start = crate::startup_timing::FirstDraw::begin(
@@ -902,6 +939,40 @@ impl Platform for KindlePlatform {
                     applied_rotation,
                     rotation,
                 );
+                if use_direct_gray {
+                    let convert = output_mode.scanline_converter();
+                    let drawn = frame_buffer.with_8bpp_rows(
+                        0..panel_height as usize,
+                        |fb_slice, stride| {
+                            let provider = DirectFbLineProvider {
+                                width,
+                                stride,
+                                rgb_line: vec![Rgb8Pixel::default(); width],
+                                fb_slice,
+                                convert,
+                            };
+                            renderer.render_by_line(provider);
+                        },
+                    );
+                    if draw_start.is_some() {
+                        crate::startup_timing::mark("first_application_frame_render_done");
+                    }
+                    if drawn {
+                        wrote_fb_directly = true;
+                        gray_renderer.set_applied_mode(output_mode);
+                        slint_needs_new_buffer = true;
+                        dirty_region = Some(PhysicalRect {
+                            x: 0,
+                            y: 0,
+                            width: panel_width,
+                            height: panel_height,
+                        });
+                        return;
+                    }
+                }
+                if rgb_buffer.is_empty() {
+                    rgb_buffer.resize(width * panel_height as usize, Rgb8Pixel::default());
+                }
                 let dirty = renderer.render(&mut rgb_buffer, width);
                 if draw_start.is_some() {
                     crate::startup_timing::mark("first_application_frame_render_done");
@@ -930,7 +1001,6 @@ impl Platform for KindlePlatform {
                         .into(),
                 ));
             }
-            let previous_raw_images = !rendered_image_scene.regions.is_empty();
             if did_render {
                 crate::startup_timing::arm_first_application_frame();
                 rendered_image_scene = RenderedImageScene::capture(
@@ -963,14 +1033,24 @@ impl Platform for KindlePlatform {
             } else {
                 &[]
             };
-            let written = gray_renderer.write_frame_to_framebuffer(
-                &mut frame_buffer,
-                &rgb_buffer,
-                dirty_region,
-                output_mode,
-                force_full || mode_changed || observed_frame.is_some(),
-                software_regions,
-            );
+            let written = if wrote_fb_directly {
+                crate::render_control::FrameWrite {
+                    region: dirty_region,
+                    mode_changed,
+                }
+            } else {
+                if rgb_buffer.is_empty() {
+                    rgb_buffer.resize(width * panel_height as usize, Rgb8Pixel::default());
+                }
+                gray_renderer.write_frame_to_framebuffer(
+                    &mut frame_buffer,
+                    &rgb_buffer,
+                    dirty_region,
+                    output_mode,
+                    force_full || mode_changed || observed_frame.is_some(),
+                    software_regions,
+                )
+            };
             if draw_start.is_some() {
                 crate::startup_timing::mark("first_application_frame_fb_write_done");
             }
@@ -1621,6 +1701,23 @@ fn prepare_native_display(
     };
     if initial_scene_pending {
         framebuffer.fill(mode.paper());
+        renderer.set_applied_mode(mode);
+    } else if rgb.is_empty() {
+        // The last frame was rendered line-by-line straight into `/dev/fb0`.
+        // Only invert the existing 8bpp pixels in place if the native sleep
+        // snapshot flipped dark-mode polarity.
+        if mode.dark_mode != renderer.mode().dark_mode {
+            let panel_width = framebuffer.width as usize;
+            let panel_height = framebuffer.height as usize;
+            let _ = framebuffer.with_8bpp_rows(0..panel_height, |fb_slice, stride| {
+                for row in 0..panel_height {
+                    let start = row * stride;
+                    for pixel in &mut fb_slice[start..start + panel_width] {
+                        *pixel = !*pixel;
+                    }
+                }
+            });
+        }
         renderer.set_applied_mode(mode);
     } else {
         renderer.write_frame_to_framebuffer(

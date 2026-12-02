@@ -338,7 +338,7 @@ impl GrayMode {
         self.grayscale(luminance(pixel))
     }
 
-    fn scanline_converter(self) -> fn(&[Rgb8Pixel], &mut [u8]) {
+    pub(crate) fn scanline_converter(self) -> fn(&[Rgb8Pixel], &mut [u8]) {
         match (self.dark_mode, self.black_and_white) {
             (false, false) => convert_scanline::<false, false>,
             (false, true) => convert_scanline::<false, true>,

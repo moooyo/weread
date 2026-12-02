@@ -471,6 +471,10 @@ impl Framebuffer {
     /// mmap so callers can convert RGB directly into the panel buffer without
     /// an intermediate scanline copy. Returns `false` for 32bpp framebuffers
     /// or after a latched delivery failure.
+    pub(crate) fn is_8bpp_direct(&self) -> bool {
+        self.dithering_delivery_failure.get().is_none() && self.bytes_per_pixel == 1
+    }
+
     pub(crate) fn with_8bpp_rows<F>(&mut self, y_range: Range<usize>, f: F) -> bool
     where
         F: FnOnce(&mut [u8], usize),
