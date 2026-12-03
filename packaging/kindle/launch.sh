@@ -396,6 +396,21 @@ application_command_matches() {
         grep -F -x -- "$APP_DIR/weread" >/dev/null
 }
 
+# Verify a forked subshell child of this launcher without spawning tr/grep on
+# the cold startup hot path. Falls back to tr/grep when exe identity differs.
+subshell_matches_launcher() {
+    [ -r "/proc/$1/cmdline" ] || return 1
+    if [ "/proc/$1/exe" -ef "/proc/$$/exe" ] 2>/dev/null; then
+        subshell_self_cmd=''
+        subshell_child_cmd=''
+        IFS= read -r subshell_self_cmd </proc/$$/cmdline 2>/dev/null || :
+        IFS= read -r subshell_child_cmd <"/proc/$1/cmdline" 2>/dev/null || :
+        [ -n "$subshell_self_cmd" ] && [ "$subshell_child_cmd" = "$subshell_self_cmd" ] && return 0
+    fi
+    tr '\000' '\n' <"/proc/$1/cmdline" |
+        grep -F -x -- "$0" >/dev/null
+}
+
 signal_owned_process() {
     process_matches "$1" "$2" "$3" || return 1
     kill "-$4" "$1" 2>/dev/null
@@ -527,12 +542,10 @@ capture_application_identity() {
 capture_runner_identity() {
     [ -n "$APP_RUNNER_PID" ] || return 1
     [ -z "$APP_RUNNER_BIRTH" ] || return 0
-    [ "$(process_parent "$APP_RUNNER_PID" 2>/dev/null || :)" = "$$" ] || return 1
+    read_process_identity "$APP_RUNNER_PID" 2>/dev/null && [ "$PROCESS_PARENT" = "$$" ] || return 1
     # A supervisor signal can interrupt the first birth read immediately
     # after fork. Recover it only for this launcher's own shell job.
-    [ -r "/proc/$APP_RUNNER_PID/cmdline" ] &&
-        tr '\000' '\n' <"/proc/$APP_RUNNER_PID/cmdline" |
-        grep -F -x -- "$0" >/dev/null || return 1
+    subshell_matches_launcher "$APP_RUNNER_PID" || return 1
     capture_wrapper_child_birth "$APP_RUNNER_PID" "$$" 2>/dev/null || return 1
     APP_RUNNER_BIRTH=$WRAPPER_CHILD_BIRTH
     [ -n "$APP_RUNNER_BIRTH" ]
@@ -716,23 +729,14 @@ frame_guard_is_current() {
 
 frame_guard_ready_matches() {
     [ -f "$LOCK_DIR/frame-guard-ready" ] && [ ! -L "$LOCK_DIR/frame-guard-ready" ] || return 1
-    guard_ready_bytes=$(wc -c <"$LOCK_DIR/frame-guard-ready" 2>/dev/null) || return 1
-    guard_ready_bytes=${guard_ready_bytes#"${guard_ready_bytes%%[![:space:]]*}"}
-    guard_ready_bytes=${guard_ready_bytes%"${guard_ready_bytes##*[![:space:]]}"}
-    case "$guard_ready_bytes" in *[!0-9]*|'') return 1 ;; esac
-    [ "$guard_ready_bytes" -gt 0 ] && [ "$guard_ready_bytes" -le 128 ] || return 1
     single_record_matches "$LOCK_DIR/frame-guard-ready" "$1:$2:$LAUNCH_TOKEN:$FRAME_GUARD_PID:$FRAME_GUARD_BIRTH"
 }
 
 capture_frame_guard_window() {
     frame_guard_is_current || return 1
     [ -f "$LOCK_DIR/frame-guard-window" ] && [ ! -L "$LOCK_DIR/frame-guard-window" ] || return 1
-    guard_window_bytes=$(wc -c <"$LOCK_DIR/frame-guard-window" 2>/dev/null) || return 1
-    guard_window_bytes=${guard_window_bytes#"${guard_window_bytes%%[![:space:]]*}"}
-    guard_window_bytes=${guard_window_bytes%"${guard_window_bytes##*[![:space:]]}"}
-    case "$guard_window_bytes" in *[!0-9]*|'') return 1 ;; esac
-    [ "$guard_window_bytes" -gt 0 ] && [ "$guard_window_bytes" -le 128 ] || return 1
     read_single_record "$LOCK_DIR/frame-guard-window" || return 1
+    [ "${#SINGLE_RECORD}" -gt 0 ] && [ "${#SINGLE_RECORD}" -lt 128 ] || return 1
     guard_window_prefix="$LAUNCH_TOKEN:$FRAME_GUARD_PID:$FRAME_GUARD_BIRTH:"
     case "$SINGLE_RECORD" in "$guard_window_prefix"*) guard_window_id=${SINGLE_RECORD#"$guard_window_prefix"} ;; *) return 1 ;; esac
     case "$guard_window_id" in 0x*) ;; *) return 1 ;; esac
@@ -2019,7 +2023,10 @@ spawn_application_runner() {
     begin_owned_registration
     run_application "$APP_GENERATION" "$1" "$2" "$3" "$4" 6>&- 8>&- &
     APP_RUNNER_PID=$!
-    APP_RUNNER_BIRTH=$(process_birth "$APP_RUNNER_PID" 2>/dev/null || :)
+    APP_RUNNER_BIRTH=''
+    if read_process_identity "$APP_RUNNER_PID" 2>/dev/null && [ "$PROCESS_PARENT" = "$$" ]; then
+        APP_RUNNER_BIRTH=$PROCESS_BIRTH
+    fi
     if [ -z "$APP_RUNNER_BIRTH" ]; then capture_runner_identity || :; fi
     finish_owned_registration
 }
@@ -2316,7 +2323,7 @@ observe_power() {
     observer_relay_running=1
     while IFS= read -r observer_power_event <&4; do
         [ "$observer_stopping" -eq 0 ] || break
-        [ "$(process_birth "$observer_owner" 2>/dev/null || :)" = "$observer_owner_birth" ] || exit 1
+        read_process_identity "$observer_owner" 2>/dev/null && [ "$PROCESS_BIRTH" = "$observer_owner_birth" ] || exit 1
         publish_native_theme_power_interrupt "$observer_power_event" || exit 1
         printf '%s\n' "$observer_power_event" >&3 || exit 1
     done
@@ -2347,9 +2354,7 @@ capture_power_observer_identity() {
     fi
     # Called only during startup, before Main can create any replacement work.
     # The fork's original shell job and live parent pin this first birth sample.
-    [ -r "/proc/$EVENT_SOURCE_PID/cmdline" ] &&
-        tr '\000' '\n' <"/proc/$EVENT_SOURCE_PID/cmdline" |
-        grep -F -x -- "$0" >/dev/null || return 1
+    subshell_matches_launcher "$EVENT_SOURCE_PID" || return 1
     capture_wrapper_child_birth "$EVENT_SOURCE_PID" "$$" 2>/dev/null || return 1
     EVENT_SOURCE_BIRTH=$WRAPPER_CHILD_BIRTH
 }
@@ -2600,10 +2605,8 @@ probe_wake_later() {
 capture_wake_probe_identity() {
     [ -n "$WAKE_PROBE_PID" ] || return 1
     [ -z "$WAKE_PROBE_BIRTH" ] || return 0
-    [ "$(process_parent "$WAKE_PROBE_PID" 2>/dev/null || :)" = "$$" ] || return 1
-    [ -r "/proc/$WAKE_PROBE_PID/cmdline" ] &&
-        tr '\000' '\n' <"/proc/$WAKE_PROBE_PID/cmdline" |
-        grep -F -x -- "$0" >/dev/null || return 1
+    read_process_identity "$WAKE_PROBE_PID" 2>/dev/null && [ "$PROCESS_PARENT" = "$$" ] || return 1
+    subshell_matches_launcher "$WAKE_PROBE_PID" || return 1
     capture_wrapper_child_birth "$WAKE_PROBE_PID" "$$" 2>/dev/null || return 1
     WAKE_PROBE_BIRTH=$WRAPPER_CHILD_BIRTH
 }

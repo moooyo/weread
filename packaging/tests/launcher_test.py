@@ -5176,7 +5176,9 @@ class LauncherLifecycleTests(unittest.TestCase):
         )
         self.launcher.write_text(
             self.launcher.read_text().replace(
-                '    APP_RUNNER_BIRTH=$(process_birth "$APP_RUNNER_PID" 2>/dev/null || :)\n',
+                '    if read_process_identity "$APP_RUNNER_PID" 2>/dev/null && [ "$PROCESS_PARENT" = "$$" ]; then\n'
+                '        APP_RUNNER_BIRTH=$PROCESS_BIRTH\n'
+                '    fi\n',
                 "    APP_RUNNER_BIRTH=''\n",
                 1,
             )
