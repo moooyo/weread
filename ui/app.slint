@@ -3,7 +3,7 @@ import { Strings } from "strings.slint";
 import { ActionButton, IconButton, Icon, RadioChoiceRow, ProgressTrack, PressArea, Toast } from "widgets.slint";
 import { LibraryScreen, LibraryModel, DetailScreen, DetailModel } from "bookstore.slint";
 import { LoginScreen, LoginModel, SearchScreen, SearchModel } from "auth.slint";
-import { ReaderScreen, ReaderModel, ReaderLine, ArticleScreen, ArticleModel } from "reader.slint";
+import { ReaderScreen, ReaderModel, ReaderLine, DashedUnderline, ArticleScreen, ArticleModel } from "reader.slint";
 import { PublicationScreen, StatisticsScreen, SettingsScreen, AuxiliaryModel } from "auxiliary.slint";
 import { SleepScreen, SleepScreenModel } from "sleep-screen.slint";
 
@@ -247,6 +247,8 @@ export component ReaderPrerenderWindow inherits Window {
     in property <string> book-title;
     in property <string> clock;
     in property <bool> bookmarked;
+    in property <bool> mine;
+    in property <bool> popular;
     in property <bool> show-heading;
     in property <string> chapter-meta;
     in property <string> chapter-title;
@@ -312,6 +314,33 @@ export component ReaderPrerenderWindow inherits Window {
                     color: Theme.ink;
                     vertical-alignment: center;
                     overflow: clip;
+                }
+                for mark in line.marks: Rectangle {
+                    x: mark.x * 1px;
+                    y: min(parent.height - self.height - 1px, (parent.height + root.font-size * 1px) / 2 + 1px);
+                    width: mark.width * 1px;
+                    height: mark.selected ? 3px : 2px;
+                    background: mark.selected || (mark.mine && root.mine) ? Theme.ink : transparent;
+                    if mark.selected: Rectangle {
+                        x: 0px; y: -5px; width: 3px; height: 8px;
+                        background: Theme.ink;
+                    }
+                    if mark.selected: Rectangle {
+                        x: max(0px, parent.width - 3px); y: -5px; width: 3px; height: 8px;
+                        background: Theme.ink;
+                    }
+                    if !mark.selected && !mark.mine && root.popular: DashedUnderline { }
+                    if !mark.selected && !mark.mine && root.popular && mark.count > 0: Text {
+                        x: max(0px, parent.width - 36px);
+                        y: -(line.height > 0 ? line.height * 1px : root.font-size * root.line-height * 1px) + 5px;
+                        width: 36px;
+                        height: 20px;
+                        text: mark.count;
+                        font-family: root.ui-font;
+                        font-size: 14px;
+                        horizontal-alignment: right;
+                        color: Theme.secondary;
+                    }
                 }
             }
         }

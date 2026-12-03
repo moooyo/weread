@@ -2660,6 +2660,7 @@ impl App {
                         self.store
                             .delete_annotation(value.trim_start_matches("delete-note:"))?;
                         self.reader.selection = None;
+                        self.reader.bump_marks_revision();
                     }
                     "exit" => {
                         self.request_exit()?;

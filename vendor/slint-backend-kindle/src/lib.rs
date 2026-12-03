@@ -79,6 +79,7 @@ struct UiCallbacks {
     startup_frame: Option<Box<dyn StartupFrameObserver>>,
     first_frame_completed: Option<Box<dyn FnOnce()>>,
     fast_frame_presented: Option<Box<dyn FnMut(bool)>>,
+    frame_presented: Option<Box<dyn FnMut()>>,
 }
 
 /// How often to wake from suspend-to-RAM and how long to stay awake afterwards.
@@ -138,6 +139,14 @@ impl<State> KindleBackend<State> {
     /// mode/geometry change (`false`, before Slint falls back to rendering).
     pub fn on_fast_frame_presented(&self, callback: impl FnMut(bool) + 'static) {
         self.callbacks.borrow_mut().fast_frame_presented = Some(Box::new(callback));
+    }
+
+    /// Run a callback immediately after a normal Slint-rendered frame submits
+    /// its refresh update to the EPDC, so deferred work (such as persisting
+    /// reading position or pre-rendering the next page) overlaps with the
+    /// physical panel refresh window.
+    pub fn on_frame_presented(&self, callback: impl FnMut() + 'static) {
+        self.callbacks.borrow_mut().frame_presented = Some(Box::new(callback));
     }
 
     /// Hand off startup resources (opened framebuffer and verified portrait

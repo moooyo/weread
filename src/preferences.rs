@@ -1,10 +1,12 @@
+use std::io::Read;
 use std::path::Path;
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_DOWNLOAD_CONCURRENCY: u32 = 8;
 pub const MAX_DOWNLOAD_CONCURRENCY: u32 = 16;
+const STARTUP_DARK_MODE_HINT_FILE: &str = "startup-dark-mode";
+const MAX_STARTUP_HINT_BYTES: u64 = 16;
 
 /// A requested image policy, separate from a device's effective processing.
 /// Off preserves the application's existing sixteen-level, non-Bayer default.
@@ -37,42 +39,47 @@ impl ImageDithering {
 }
 
 /// Read a best-effort startup appearance hint before mutable application state
-/// is opened. The existing database is opened read-only without migration or
-/// creation. SQLite may maintain its required WAL shared-memory bookkeeping.
-/// The normal Store remains authoritative and loads preferences after startup.
+/// is opened. Only inspects the tiny sidecar hint file so cold startup never
+/// opens SQLite or faults in database code before the splash screen is ready.
+/// The normal Store remains authoritative and synchronizes this hint when
+/// preferences are loaded or saved.
 pub fn startup_dark_mode(data_dir: &Path) -> bool {
     startup_dark_mode_hint(data_dir).unwrap_or(false)
 }
 
 /// Preserve the distinction between an explicit light preference and first use.
 pub fn startup_dark_mode_hint(data_dir: &Path) -> Option<bool> {
-    read_startup_dark_mode(data_dir)
-}
-
-fn read_startup_dark_mode(data_dir: &Path) -> Option<bool> {
-    let connection = open_startup_preferences(data_dir)?;
-    let stored: String = connection
-        .query_row(
-            "SELECT value FROM settings WHERE key = ?1",
-            ["preferences"],
-            |row| row.get(0),
-        )
+    let mut file = std::fs::File::open(data_dir.join(STARTUP_DARK_MODE_HINT_FILE)).ok()?;
+    let mut raw = Vec::with_capacity(MAX_STARTUP_HINT_BYTES as usize);
+    file.by_ref()
+        .take(MAX_STARTUP_HINT_BYTES + 1)
+        .read_to_end(&mut raw)
         .ok()?;
-    Some(
-        serde_json::from_str::<AppPreferences>(&stored)
-            .ok()?
-            .dark_mode,
-    )
+    if raw.len() as u64 > MAX_STARTUP_HINT_BYTES {
+        return None;
+    }
+    match std::str::from_utf8(&raw).ok()?.trim() {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
 }
 
-fn open_startup_preferences(data_dir: &Path) -> Option<rusqlite::Connection> {
-    let connection = rusqlite::Connection::open_with_flags(
-        data_dir.join("library.sqlite"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
-    connection.busy_timeout(Duration::ZERO).ok()?;
-    Some(connection)
+/// Synchronize the lightweight startup appearance hint file after authoritative
+/// preferences are loaded or persisted. Best-effort: avoids rewriting when
+/// already up to date.
+pub fn sync_startup_dark_mode_hint(data_dir: &Path, dark_mode: bool) {
+    if startup_dark_mode_hint(data_dir) == Some(dark_mode) {
+        return;
+    }
+    let path = data_dir.join(STARTUP_DARK_MODE_HINT_FILE);
+    let tmp = data_dir.join(format!("{STARTUP_DARK_MODE_HINT_FILE}.tmp"));
+    let payload: &[u8] = if dark_mode { b"1\n" } else { b"0\n" };
+    if std::fs::write(&tmp, payload).is_ok() {
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
 }
 
 /// Device-independent preferences. Display values are rendered by the locale layer.
@@ -528,164 +535,59 @@ fn step_options(value: u32, delta: i32, options: &[u32]) -> u32 {
 mod tests {
     use super::*;
 
-    fn user_record_snapshot(connection: &rusqlite::Connection) -> (Vec<(String, String)>, i64) {
-        let mut statement = connection
-            .prepare("SELECT key, value FROM settings ORDER BY key")
-            .unwrap();
-        let rows = statement
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        let version = connection
-            .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
-            .unwrap();
-        (rows, version)
+    #[test]
+    fn startup_appearance_round_trips_hint_file_without_touching_database() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("library.sqlite");
+        std::fs::write(&database, b"untouched database bytes").unwrap();
+
+        assert_eq!(startup_dark_mode_hint(directory.path()), None);
+        assert!(!startup_dark_mode(directory.path()));
+
+        sync_startup_dark_mode_hint(directory.path(), true);
+        assert_eq!(startup_dark_mode_hint(directory.path()), Some(true));
+        assert!(startup_dark_mode(directory.path()));
+
+        sync_startup_dark_mode_hint(directory.path(), false);
+        assert_eq!(startup_dark_mode_hint(directory.path()), Some(false));
+        assert!(!startup_dark_mode(directory.path()));
+
+        assert_eq!(std::fs::read(&database).unwrap(), b"untouched database bytes");
     }
 
     #[test]
-    fn startup_appearance_reads_clean_and_committed_wal_without_changing_user_records() {
-        for dark_mode in [false, true] {
-            for keep_wal_open in [false, true] {
-                let directory = tempfile::tempdir().unwrap();
-                let connection =
-                    rusqlite::Connection::open(directory.path().join("library.sqlite")).unwrap();
-                connection
-                    .pragma_update(None, "journal_mode", "WAL")
-                    .unwrap();
-                connection.execute_batch(
-                    "CREATE TABLE settings (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
-                     INSERT INTO settings VALUES ('unrelated.preference', 'preserved value');
-                     PRAGMA user_version=9;",
-                ).unwrap();
-                let mut preferences = AppPreferences::default();
-                preferences.dark_mode = dark_mode;
-                connection
-                    .execute(
-                        "INSERT INTO settings (key, value) VALUES ('preferences', ?1)",
-                        [serde_json::to_string(&preferences).unwrap()],
-                    )
-                    .unwrap();
-                let before = user_record_snapshot(&connection);
-                let writer = if keep_wal_open {
-                    Some(connection)
-                } else {
-                    drop(connection);
-                    None
-                };
-                assert_eq!(startup_dark_mode(directory.path()), dark_mode);
-                let reader = open_startup_preferences(directory.path()).unwrap();
-                assert_eq!(user_record_snapshot(&reader), before);
-                drop(reader);
-                drop(writer);
-            }
-        }
-    }
-
-    #[test]
-    fn startup_appearance_falls_back_to_light_without_creating_or_migrating_state() {
+    fn startup_appearance_falls_back_to_light_without_creating_state() {
         let directory = tempfile::tempdir().unwrap();
         let missing = directory.path().join("missing");
+        assert_eq!(startup_dark_mode_hint(&missing), None);
         assert!(!startup_dark_mode(&missing));
         assert!(!missing.exists());
+        assert_eq!(startup_dark_mode_hint(directory.path()), None);
         assert!(!startup_dark_mode(directory.path()));
-        assert!(!directory.path().join("library.sqlite").exists());
         assert!(
             std::fs::read_dir(directory.path())
                 .unwrap()
                 .next()
                 .is_none()
         );
-
-        let database = directory.path().join("library.sqlite");
-        std::fs::write(&database, b"invalid SQLite database").unwrap();
-        let before = std::fs::read(&database).unwrap();
-        assert!(!startup_dark_mode(directory.path()));
-        assert_eq!(std::fs::read(&database).unwrap(), before);
     }
 
     #[test]
-    fn startup_appearance_requires_a_valid_boolean_in_the_existing_preferences() {
+    fn startup_appearance_rejects_malformed_or_oversized_hint_files() {
         let directory = tempfile::tempdir().unwrap();
-        let connection =
-            rusqlite::Connection::open(directory.path().join("library.sqlite")).unwrap();
-        connection
-            .execute_batch(
-                "CREATE TABLE settings (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);",
-            )
-            .unwrap();
-        assert!(!startup_dark_mode(directory.path()));
-        for stored in [
-            "{}",
-            r#"{"dark_mode":false}"#,
-            r#"{"dark_mode":"true"}"#,
-            "invalid JSON",
+        let hint = directory.path().join(STARTUP_DARK_MODE_HINT_FILE);
+        for invalid in [
+            b"".as_slice(),
+            b"true",
+            b"false",
+            b"2\n",
+            b"\xff\xfe",
+            b"11111111111111111111",
         ] {
-            connection
-                .execute(
-                    "INSERT INTO settings (key, value) VALUES ('preferences', ?1)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    [stored],
-                )
-                .unwrap();
-            let before = user_record_snapshot(&connection);
+            std::fs::write(&hint, invalid).unwrap();
+            assert_eq!(startup_dark_mode_hint(directory.path()), None);
             assert!(!startup_dark_mode(directory.path()));
-            assert_eq!(user_record_snapshot(&connection), before);
         }
-    }
-
-    #[test]
-    fn startup_preferences_connection_rejects_writes_and_leaves_the_schema_version_unchanged() {
-        let directory = tempfile::tempdir().unwrap();
-        let before =
-            {
-                let connection =
-                    rusqlite::Connection::open(directory.path().join("library.sqlite")).unwrap();
-                connection.execute_batch(
-                "CREATE TABLE settings (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
-                 PRAGMA user_version=9;",
-            ).unwrap();
-                let preferences = AppPreferences {
-                    dark_mode: true,
-                    ..AppPreferences::default()
-                };
-                connection
-                    .execute(
-                        "INSERT INTO settings (key,value) VALUES ('preferences',?1)",
-                        [serde_json::to_string(&preferences).unwrap()],
-                    )
-                    .unwrap();
-                user_record_snapshot(&connection)
-            };
-        let connection = open_startup_preferences(directory.path()).unwrap();
-        let error = connection
-            .execute(
-                "UPDATE settings SET value = '{\"dark_mode\":false}' WHERE key = 'preferences'",
-                [],
-            )
-            .unwrap_err();
-        assert!(matches!(error, rusqlite::Error::SqliteFailure(code, _)
-            if code.code == rusqlite::ErrorCode::ReadOnly));
-        let version: u32 = connection
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, 9);
-        let stored: String = connection
-            .query_row(
-                "SELECT value FROM settings WHERE key = 'preferences'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert!(
-            serde_json::from_str::<AppPreferences>(&stored)
-                .unwrap()
-                .dark_mode
-        );
-        assert!(startup_dark_mode(directory.path()));
-        assert_eq!(user_record_snapshot(&connection), before);
     }
 
     #[test]

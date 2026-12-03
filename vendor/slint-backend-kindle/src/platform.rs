@@ -165,7 +165,7 @@ struct DirectFbLineProvider<'a> {
     stride: usize,
     // Keep the 1-byte/pixel scanline in L1-cached RAM so alpha blending never
     // reads from uncached or write-combining `/dev/fb0` mappings.
-    gray_line: Vec<DirectGray8>,
+    gray_line: &'a mut [DirectGray8],
     fb_slice: &'a mut [u8],
     invert: bool,
     black_and_white: bool,
@@ -567,11 +567,12 @@ impl Platform for KindlePlatform {
         self.synchronize_dithering_eligibility(&frame_buffer);
 
         let width = frame_buffer.width as usize;
-        // Defer allocating the 13.8 MB RGB888 buffer until a partial-repaint or
-        // raw-image frame actually needs it; clean full-screen 8bpp frames
-        // (including the initial Library frame) render line-by-line straight
-        // into `/dev/fb0` via a 5.5 KB L1-hot scratch line.
+        // Defer allocating the 13.8 MB RGB888 buffer until a raw-image or
+        // non-8bpp frame actually needs it; clean 8bpp frames (both full-screen
+        // and partial ReusedBuffer redraws) render line-by-line straight into
+        // `/dev/fb0` via a 1.8 KB L1-hot DirectGray8 scratch line.
         let mut rgb_buffer: Vec<Rgb8Pixel> = Vec::new();
+        let mut direct_gray_line: Vec<DirectGray8> = Vec::new();
         let mut gray_renderer = GrayRenderer::new(width, initial_mode);
         let mut rendered_image_scene = RenderedImageScene::default();
 
@@ -599,7 +600,9 @@ impl Platform for KindlePlatform {
         let mut presentation_barrier = true;
         let mut post_frame_input = PostFrameInputGate::default();
         let mut slint_needs_new_buffer = false;
+        let mut direct_fb_active = false;
         let mut fast_frame_presented = self.callbacks.borrow_mut().fast_frame_presented.take();
+        let mut frame_presented = self.callbacks.borrow_mut().frame_presented.take();
 
         loop {
             if self.quit_flag.load(Ordering::SeqCst) {
@@ -998,6 +1001,10 @@ impl Platform for KindlePlatform {
                             frame_buffer.refresh_planned(refresh);
                         }
                         slint_needs_new_buffer = true;
+                        direct_fb_active = false;
+                        if !rgb_buffer.is_empty() {
+                            rgb_buffer.clear();
+                        }
                         last_interaction = Instant::now();
                         if let Some(callback) = fast_frame_presented.as_mut() {
                             callback(true);
@@ -1009,6 +1016,7 @@ impl Platform for KindlePlatform {
                     callback(false);
                 }
                 slint_needs_new_buffer = true;
+                direct_fb_active = false;
                 self.window.request_redraw();
             }
             if !pending.is_empty() {
@@ -1034,16 +1042,11 @@ impl Platform for KindlePlatform {
                     _ => RenderingRotation::NoRotation,
                 };
                 renderer.set_rendering_rotation(rotation);
-                let use_direct_gray = (force_full || observed_frame.is_some())
-                    && !previous_raw_images
+                let use_direct_gray = !previous_raw_images
                     && image_snapshot.regions.is_empty()
                     && sleep_presentation_token.is_none()
                     && frame_buffer.is_8bpp_direct();
-                let use_new_buffer =
-                    force_full || observed_frame.is_some() || slint_needs_new_buffer || rgb_buffer.is_empty();
-                if use_new_buffer || use_direct_gray {
-                    renderer.set_repaint_buffer_type(RepaintBufferType::NewBuffer);
-                }
+                let force_direct_full = force_full || observed_frame.is_some() || mode_changed;
                 draw_start = crate::startup_timing::FirstDraw::begin(
                     initial_scene_pending
                         && !restore_full_frame
@@ -1053,19 +1056,30 @@ impl Platform for KindlePlatform {
                     rotation,
                 );
                 if use_direct_gray {
+                    let use_new_buffer =
+                        force_direct_full || slint_needs_new_buffer || !direct_fb_active;
+                    renderer.set_repaint_buffer_type(if use_new_buffer {
+                        RepaintBufferType::NewBuffer
+                    } else {
+                        RepaintBufferType::ReusedBuffer
+                    });
+                    if direct_gray_line.len() < width {
+                        direct_gray_line.resize(width, DirectGray8::default());
+                    }
+                    let mut direct_dirty = None;
                     let drawn = frame_buffer.with_8bpp_rows(
                         0..panel_height as usize,
                         |fb_slice, stride| {
                             let provider = DirectFbLineProvider {
                                 width,
                                 stride,
-                                gray_line: vec![DirectGray8::default(); width],
+                                gray_line: &mut direct_gray_line[..width],
                                 fb_slice,
                                 invert: output_mode.dark_mode,
                                 black_and_white: output_mode.black_and_white,
                                 mark_first_line: draw_start.is_some(),
                             };
-                            renderer.render_by_line(provider);
+                            direct_dirty = Some(renderer.render_by_line(provider));
                         },
                     );
                     if draw_start.is_some() {
@@ -1074,15 +1088,43 @@ impl Platform for KindlePlatform {
                     if drawn {
                         wrote_fb_directly = true;
                         gray_renderer.set_applied_mode(output_mode);
-                        slint_needs_new_buffer = true;
-                        dirty_region = Some(PhysicalRect {
-                            x: 0,
-                            y: 0,
-                            width: panel_width,
-                            height: panel_height,
-                        });
+                        if use_new_buffer {
+                            renderer.set_repaint_buffer_type(RepaintBufferType::ReusedBuffer);
+                        }
+                        slint_needs_new_buffer = false;
+                        direct_fb_active = true;
+                        if !rgb_buffer.is_empty() {
+                            rgb_buffer.clear();
+                        }
+                        dirty_region = if force_direct_full {
+                            Some(PhysicalRect {
+                                x: 0,
+                                y: 0,
+                                width: panel_width,
+                                height: panel_height,
+                            })
+                        } else {
+                            direct_dirty.and_then(|dirty| {
+                                let origin = dirty.bounding_box_origin();
+                                let size = dirty.bounding_box_size();
+                                (size.width > 0 && size.height > 0).then_some(PhysicalRect {
+                                    x: origin.x,
+                                    y: origin.y,
+                                    width: size.width,
+                                    height: size.height,
+                                })
+                            })
+                        };
                         return;
                     }
+                }
+                let use_new_buffer = force_full
+                    || observed_frame.is_some()
+                    || slint_needs_new_buffer
+                    || direct_fb_active
+                    || rgb_buffer.is_empty();
+                if use_new_buffer {
+                    renderer.set_repaint_buffer_type(RepaintBufferType::NewBuffer);
                 }
                 if rgb_buffer.is_empty() {
                     rgb_buffer.resize(width * panel_height as usize, Rgb8Pixel::default());
@@ -1095,6 +1137,7 @@ impl Platform for KindlePlatform {
                     renderer.set_repaint_buffer_type(RepaintBufferType::ReusedBuffer);
                     slint_needs_new_buffer = false;
                 }
+                direct_fb_active = false;
                 let origin = dirty.bounding_box_origin();
                 let size = dirty.bounding_box_size();
                 dirty_region = Some(PhysicalRect {
@@ -1147,7 +1190,7 @@ impl Platform for KindlePlatform {
             } else {
                 &[]
             };
-            let written = if wrote_fb_directly {
+            let written = if wrote_fb_directly || !framebuffer_write_pending {
                 crate::render_control::FrameWrite {
                     region: dirty_region,
                     mode_changed,
@@ -1291,6 +1334,9 @@ impl Platform for KindlePlatform {
                         .map_err(y4_platform_error)?;
                 } else {
                     frame_buffer.refresh_planned(refresh);
+                }
+                if did_render && let Some(callback) = frame_presented.as_mut() {
+                    callback();
                 }
             }
         }

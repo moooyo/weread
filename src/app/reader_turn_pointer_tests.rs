@@ -671,6 +671,68 @@ fn prerendered_next_page_queues_fast_frame_and_commits_position_after_present() 
                 ui.global::<ReaderModel>().get_page(),
                 last_index as i32 + 1
             );
+
+            // Bookmarks, personal annotations, and popular underlines must still
+            // allow Route B pre-rendering on text pages and invalidate cleanly.
+            app.dispatch("reader", "menu", "false")?;
+            app.reader.paginator.as_mut().unwrap().set_page(0);
+            app.confirm_reader_position()?;
+            let next_page = app.reader.paginator.as_ref().unwrap().pages[1].clone();
+            app.store.save_bookmark(&crate::domain::Bookmark {
+                id: "bm-route-b".into(),
+                book_id: POINTER_TURN_BOOK.into(),
+                chapter_index: current_chapter,
+                char_offset: next_page.start,
+                label: "Bookmark".into(),
+                created_at: 1,
+            })?;
+            app.store.save_annotation(&crate::domain::Annotation {
+                id: "note-route-b".into(),
+                book_id: POINTER_TURN_BOOK.into(),
+                chapter_index: current_chapter,
+                start: next_page.start,
+                end: (next_page.start + 12).min(next_page.end),
+                quote: "Paragraph".into(),
+                note: String::new(),
+                created_at: 1,
+            })?;
+            app.reader.replace_underlines(vec![crate::source::RemoteUnderline {
+                range: format!(
+                    "{}-{}",
+                    next_page.start,
+                    (next_page.start + 15).min(next_page.end)
+                ),
+                text: "Clean text page".into(),
+                count: 42,
+                thoughts: 3,
+            }]);
+            app.prefs.mine = true;
+            app.prefs.popular = true;
+            app.reader.bump_marks_revision();
+            app.render()?;
+            assert!(app.reader.chapter_cache.as_ref().unwrap().has_bookmarks);
+            assert!(app.reader.chapter_cache.as_ref().unwrap().has_annotations);
+
+            let renders_before = *sink.rendered_calls.lock().unwrap();
+            let queued_before = sink.queued.lock().unwrap().len();
+            app.tick()?;
+            assert_eq!(*sink.rendered_calls.lock().unwrap(), renders_before + 1);
+            assert_eq!(
+                app.reader
+                    .prerendered_next_page
+                    .as_ref()
+                    .map(|p| (p.key.chapter_index, p.key.page_index, p.key.mine, p.key.popular)),
+                Some((current_chapter, 1, true, true))
+            );
+            let cached_marks_rev = app.reader.prerendered_next_page.as_ref().unwrap().key.marks_revision;
+            app.dispatch("reader", "turn", "1")?;
+            assert_eq!(sink.queued.lock().unwrap().len(), queued_before + 1);
+            app.on_fast_frame_presented(true)?;
+
+            // Toggling a bookmark bumps marks_revision and clears cached frames.
+            app.dispatch("reader", "bookmark", "")?;
+            assert_ne!(app.reader.marks_revision, cached_marks_rev);
+            assert!(app.reader.prerendered_next_page.is_none());
         }
         application.borrow_mut().terminal_shutdown()?;
         ui.hide()?;

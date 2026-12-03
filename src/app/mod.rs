@@ -235,6 +235,7 @@ struct ReaderState {
     underlines: Vec<RemoteUnderline>,
     underline_body_revision: u64,
     underline_revision: u64,
+    marks_revision: u64,
     underline_projection: underline_projection::UnderlineProjection,
     thought_id: String,
     // Local read-only view ownership is separate from the retained draft.
@@ -304,6 +305,12 @@ impl ReaderState {
         self.prerendered_prev_page = None;
     }
 
+    fn bump_marks_revision(&mut self) {
+        self.marks_revision = self.marks_revision.wrapping_add(1);
+        self.chapter_cache = None;
+        self.clear_prerendered_frames();
+    }
+
     fn set_context(&mut self, book_id: &str, chapter_index: u32) {
         if self.book_id != book_id || self.chapter_index != chapter_index {
             if self.book_id != book_id {
@@ -350,10 +357,35 @@ impl ReaderState {
     }
 
     fn replace_underlines(&mut self, underlines: Vec<RemoteUnderline>) {
+        let changed = !(self.underlines.is_empty() && underlines.is_empty());
         self.underlines = underlines;
-        self.underline_revision = self.underline_revision.wrapping_add(1);
         self.underline_projection.clear();
         self.thought_context = None;
+        if changed {
+            self.underline_revision = self.underline_revision.wrapping_add(1);
+            let current_chapter = self.chapter_index;
+            if self
+                .prerendered_next_page
+                .as_ref()
+                .is_some_and(|p| p.key.chapter_index == current_chapter)
+            {
+                self.prerendered_next_page = None;
+            }
+            if self
+                .prerendered_current_page
+                .as_ref()
+                .is_some_and(|p| p.key.chapter_index == current_chapter)
+            {
+                self.prerendered_current_page = None;
+            }
+            if self
+                .prerendered_prev_page
+                .as_ref()
+                .is_some_and(|p| p.key.chapter_index == current_chapter)
+            {
+                self.prerendered_prev_page = None;
+            }
+        }
     }
 }
 
@@ -627,6 +659,7 @@ impl App {
             .setting::<AppPreferences>("preferences")?
             .unwrap_or_else(|| AppPreferences::for_device(options.profile.is_scribe()));
         prefs.normalize_for_device(options.profile.is_scribe());
+        crate::preferences::sync_startup_dark_mode_hint(&data_dir, prefs.dark_mode);
         lighting::restore_dark_mode(&platform, &prefs)?;
         let pending = if let Some(owner) = content_owner.as_deref() {
             store.pending_tasks_for_owner(owner)
@@ -688,6 +721,7 @@ impl App {
                 underlines: vec![],
                 underline_body_revision: 0,
                 underline_revision: 0,
+                marks_revision: 0,
                 underline_projection: underline_projection::UnderlineProjection::default(),
                 thought_id: String::new(),
                 thought_edit_blocked: false,
@@ -1090,6 +1124,7 @@ impl App {
             return Err(error);
         }
         changed |= std::mem::replace(&mut self.immediate_job_changed, false);
+        self.flush_pending_fast_turn_commit()?;
         self.persist_session_updates()?;
         self.poll_task_wake_guard();
         self.poll_next_chapter_preload();
@@ -1328,7 +1363,9 @@ impl App {
         }
     }
     fn save_preferences(&self) -> Result<()> {
-        self.store.set_setting("preferences", &self.prefs)
+        self.store.set_setting("preferences", &self.prefs)?;
+        crate::preferences::sync_startup_dark_mode_hint(&self.data_dir, self.prefs.dark_mode);
+        Ok(())
     }
 
     fn refresh_display(&self, reason: RefreshReason) {

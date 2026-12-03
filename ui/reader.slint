@@ -281,7 +281,7 @@ component ToolButton inherits Rectangle {
     touch := PressArea { enabled: root.enabled; clicked => { root.clicked(); } }
 }
 
-component DashedUnderline inherits Rectangle {
+export component DashedUnderline inherits Rectangle {
     in property <color> line-color: Theme.ink;
     height: 1px;
     clip: true;

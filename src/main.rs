@@ -654,6 +654,14 @@ fn run(arguments: Arguments) -> Result<()> {
                 weread::diagnostic!("Fast page-turn post-present failed: {error:#}");
             }
         });
+        let frame_presented_app = Rc::downgrade(&application);
+        backend.on_frame_presented(move || {
+            if let Some(app) = frame_presented_app.upgrade()
+                && let Err(error) = app.borrow_mut().on_frame_presented()
+            {
+                weread::diagnostic!("Frame post-present failed: {error:#}");
+            }
+        });
     }
     #[cfg(all(feature = "kindle", target_os = "linux"))]
     if let (Some(backend), Some(request)) = (_kindle_backend.as_ref(), frame_request) {
