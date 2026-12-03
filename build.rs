@@ -157,9 +157,16 @@ fn main() {
     }
     translations.push_str("}\n");
     fs::write(output.join("strings.slint"), translations).expect("Write generated translations");
+    let scale_factor = if env::var_os("CARGO_FEATURE_KINDLE").is_some() {
+        2.0
+    } else {
+        1.0
+    };
     let configuration = slint_build::CompilerConfiguration::new()
         .with_include_paths(vec![output])
-        .with_style("fluent".into());
+        .with_style("fluent".into())
+        .embed_resources(slint_build::EmbedResourcesKind::EmbedForSoftwareRenderer)
+        .with_scale_factor(scale_factor);
     slint_build::compile_with_config("ui/app.slint", configuration)
         .expect("Compile the application interface");
 }
