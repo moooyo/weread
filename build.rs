@@ -32,21 +32,45 @@ fn prepare_bundled_fonts(output: &Path) {
     let directory = output.join("fonts");
     fs::create_dir_all(&directory).expect("Create generated font directory");
     let mut declarations = String::new();
+    println!("cargo:rerun-if-changed=assets/fonts/manifest.json");
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &fs::read("assets/fonts/manifest.json").expect("Read the bundled font manifest"),
+    )
+    .expect("Parse the bundled font manifest");
+    let mut startup_digests = Vec::new();
+    for file in [
+        "NotoSansSC-Regular.otf",
+        "NotoSansSC-Bold.otf",
+        "NotoSerifSC-Bold.otf",
+    ] {
+        let entry = manifest["fonts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|font| font["decompressed_file"] == file)
+            .expect("Missing startup bundled font manifest entry");
+        startup_digests.push(
+            entry["decompressed_sha256"]
+                .as_str()
+                .expect("Missing decompressed_sha256"),
+        );
+    }
+    writeln!(
+        declarations,
+        "const BUNDLED_STARTUP_FONT_DIGESTS: &str = \"{}\";",
+        startup_digests.join(":")
+    )
+    .unwrap();
     #[cfg(feature = "bundled-font-preflight")]
-    let (manifest, mut charges) = {
+    let mut charges = {
         for path in [
-            "assets/fonts/manifest.json",
             "src/main_font_budget.rs",
             "src/main_glyph_budget.rs",
             "src/main_glyph_cff.rs",
         ] {
             println!("cargo:rerun-if-changed={path}");
         }
-        let manifest: serde_json::Value = serde_json::from_slice(
-            &fs::read("assets/fonts/manifest.json").expect("Read the bundled font manifest"),
-        )
-        .expect("Parse the bundled font manifest");
-        (manifest, String::new())
+        String::new()
     };
     for &(symbol, name) in BUNDLED_FONT_FILES {
         let source = format!("assets/fonts/{name}.gz");

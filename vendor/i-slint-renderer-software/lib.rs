@@ -553,6 +553,27 @@ impl SoftwareRenderer {
         )
     }
 
+    /// Pre-populate the thread-local vector glyph cache with serialized
+    /// startup glyphs mapped to the active runtime font blob IDs.
+    #[cfg(feature = "systemfonts")]
+    pub fn load_cached_glyphs(
+        font_blob_ids: &[u64],
+        entries: &[(u8, u16, i16, u16, i16, i16, u16, u16, &[u8])],
+    ) -> usize {
+        fonts::vectorfont::load_cached_glyphs(font_blob_ids, entries)
+    }
+
+    /// Snapshot cached vector glyphs belonging to `font_blob_ids` along with
+    /// the number of rasterization misses observed since `load_cached_glyphs`.
+    #[cfg(feature = "systemfonts")]
+    pub fn snapshot_cached_glyphs(
+        font_blob_ids: &[u64],
+        max_entries: usize,
+        max_bytes: usize,
+    ) -> (alloc::vec::Vec<(u8, u16, i16, u16, i16, i16, u16, u16, alloc::vec::Vec<u8>)>, usize) {
+        fonts::vectorfont::snapshot_cached_glyphs(font_blob_ids, max_entries, max_bytes)
+    }
+
     /// Render the window to the given frame buffer.
     ///
     /// The renderer uses a cache internally and will only render the part of the window

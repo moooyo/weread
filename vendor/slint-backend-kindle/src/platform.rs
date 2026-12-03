@@ -57,6 +57,7 @@ struct DirectFbLineProvider<'a> {
     rgb_line: Vec<Rgb8Pixel>,
     fb_slice: &'a mut [u8],
     convert: fn(&[Rgb8Pixel], &mut [u8]),
+    mark_first_line: bool,
 }
 
 impl LineBufferProvider for DirectFbLineProvider<'_> {
@@ -68,6 +69,10 @@ impl LineBufferProvider for DirectFbLineProvider<'_> {
         range: std::ops::Range<usize>,
         render_fn: impl FnOnce(&mut [Self::TargetPixel]),
     ) {
+        if self.mark_first_line {
+            self.mark_first_line = false;
+            crate::startup_timing::mark("first_application_frame_first_line");
+        }
         let end = range.end.min(self.width);
         let start = range.start.min(end);
         if start == end {
@@ -950,6 +955,7 @@ impl Platform for KindlePlatform {
                                 rgb_line: vec![Rgb8Pixel::default(); width],
                                 fb_slice,
                                 convert,
+                                mark_first_line: draw_start.is_some(),
                             };
                             renderer.render_by_line(provider);
                         },

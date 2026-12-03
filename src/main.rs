@@ -205,6 +205,7 @@ struct RegisteredFace {
     family: String,
     index: u32,
     weight: f32,
+    blob_id: u64,
 }
 
 type FontBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
@@ -563,8 +564,23 @@ fn run(arguments: Arguments) -> Result<()> {
     startup_mark("window_created");
     platform::configure_window(ui.window(), &platform)?;
     let defer_secondary_fonts = arguments.kindle && initial_screen.is_empty();
-    let (mut font_records, deferred_fonts) =
+    let (mut font_records, deferred_fonts, startup_font_blob_ids) =
         initialize_startup_fonts(&ui, fonts, data_dir.clone(), arguments.kindle)?;
+    let glyph_cache_active = arguments.kindle && !arguments.demo && initial_screen.is_empty();
+    let glyph_cache_path = data_dir.join("glyph-cache.bin");
+    let glyph_cache_fingerprint = weread::glyph_cache::compute_fingerprint(
+        BUNDLED_STARTUP_FONT_DIGESTS,
+        &format!("{:?}", arguments.device),
+        ui.window().scale_factor(),
+    );
+    #[cfg_attr(not(all(feature = "kindle", target_os = "linux")), allow(unused_variables))]
+    let glyph_cache_loaded = glyph_cache_active
+        && weread::glyph_cache::load_into_renderer(
+            &glyph_cache_path,
+            &glyph_cache_fingerprint,
+            &startup_font_blob_ids,
+        )
+        .is_some();
     let deferred_fonts = if defer_secondary_fonts {
         Some(deferred_fonts)
     } else {
@@ -612,7 +628,18 @@ fn run(arguments: Arguments) -> Result<()> {
     #[cfg(all(feature = "kindle", target_os = "linux"))]
     if let Some(backend) = _kindle_backend.as_ref() {
         let deferred_app = Rc::downgrade(&application);
+        let save_glyph_cache_path = glyph_cache_path.clone();
         backend.on_first_frame_completed(move || {
+            if glyph_cache_active
+                && let Err(error) = weread::glyph_cache::save_from_renderer_if_needed(
+                    &save_glyph_cache_path,
+                    &glyph_cache_fingerprint,
+                    &startup_font_blob_ids,
+                    glyph_cache_loaded,
+                )
+            {
+                weread::diagnostic!("Save startup glyph cache failed: {error:#}");
+            }
             if let Some(app) = deferred_app.upgrade()
                 && let Err(error) = app.borrow_mut().run_deferred_startup_work()
             {
@@ -1002,6 +1029,7 @@ fn prepare_font_payload(
                 family: family.to_owned(),
                 index: font.index(),
                 weight: font.weight().value(),
+                blob_id: 0,
             });
         }
     }
@@ -1235,10 +1263,15 @@ fn lookup_preloaded_sans_regular() -> Option<RegisteredFace> {
         .fonts()
         .iter()
         .find(|font| (font.weight().value() - 400.0).abs() < 1.0)?;
+    let blob_id = match font.source().kind() {
+        fontique::SourceKind::Memory(blob) => blob.id(),
+        _ => return None,
+    };
     Some(RegisteredFace {
         family: family_name,
         index: font.index(),
         weight: font.weight().value(),
+        blob_id,
     })
 }
 
@@ -1251,7 +1284,9 @@ fn register_bundled_font_direct(
     expected_weight: f32,
 ) -> Result<RegisteredFace> {
     let mut shared = slint::fontique_010::shared_collection();
-    let registered = shared.register_fonts(fontique::Blob::new(Arc::new(bytes)), None);
+    let blob = fontique::Blob::new(Arc::new(bytes));
+    let blob_id = blob.id();
+    let registered = shared.register_fonts(blob, None);
     for (family_id, fonts) in registered {
         let Some(family) = shared.family_name(family_id) else {
             continue;
@@ -1267,6 +1302,7 @@ fn register_bundled_font_direct(
                 family: family.to_owned(),
                 index: font.index(),
                 weight: font.weight().value(),
+                blob_id,
             });
         }
     }
@@ -1398,7 +1434,7 @@ fn initialize_startup_fonts(
     fonts: BundledFonts,
     data_dir: PathBuf,
     sans_regular_preloaded: bool,
-) -> Result<(Vec<FontRecord>, DeferredFontRegistration)> {
+) -> Result<(Vec<FontRecord>, DeferredFontRegistration, [u64; 3])> {
     // The software renderer reads this same shared Fontique collection.
     // On Kindle, SlintContext already registered `fonts.sans_regular` as the
     // default SansSerif family, so we reuse it directly without re-parsing.
@@ -1416,6 +1452,7 @@ fn initialize_startup_fonts(
     };
     let sans_bold = register_bundled_font_direct(fonts.sans_bold, Some(&sans.family), 700.0)?;
     let serif_bold = register_bundled_font_direct(fonts.serif_bold, None, 700.0)?;
+    let startup_blob_ids = [sans.blob_id, sans_bold.blob_id, serif_bold.blob_id];
     ui.global::<Theme>().set_ui_font(sans.family.clone().into());
     ui.global::<Theme>()
         .set_serif_font(serif_bold.family.clone().into());
@@ -1455,7 +1492,7 @@ fn initialize_startup_fonts(
         data_dir,
         budget: FontBudget::default(),
     };
-    Ok((records, deferred))
+    Ok((records, deferred, startup_blob_ids))
 }
 
 fn load_custom_fonts(

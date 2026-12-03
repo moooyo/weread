@@ -48,6 +48,129 @@ i_slint_core::thread_local!(static GLYPH_CACHE: core::cell::RefCell<GlyphCache> 
     )
 );
 
+i_slint_core::thread_local!(static GLYPH_CACHE_TRACKED_MISSES: core::cell::Cell<usize> =
+    const { core::cell::Cell::new(0) }
+);
+
+/// Borrowed record `(font_slot, font_index, pixel_size, glyph_id, left, top, width, height, alpha_map)`.
+pub(crate) type BorrowedGlyphRecord<'a> = (u8, u16, i16, u16, i16, i16, u16, u16, &'a [u8]);
+
+/// Owned record `(font_slot, font_index, pixel_size, glyph_id, left, top, width, height, alpha_map)`.
+pub(crate) type OwnedGlyphRecord = (u8, u16, i16, u16, i16, i16, u16, u16, Vec<u8>);
+
+pub(crate) fn load_cached_glyphs(
+    font_blob_ids: &[u64],
+    entries: &[BorrowedGlyphRecord<'_>],
+) -> usize {
+    let coords_hash = hash_coords(&[]);
+    let mut loaded = 0usize;
+    GLYPH_CACHE_TRACKED_MISSES.with(|misses| misses.set(0));
+    GLYPH_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        for &(font_slot, font_index, pixel_size, glyph_id, left, top, width, height, alpha) in
+            entries
+        {
+            let Some(&blob_id) = font_blob_ids.get(font_slot as usize) else {
+                continue;
+            };
+            let Some(glyph_id) = NonZeroU16::new(glyph_id) else {
+                continue;
+            };
+            if pixel_size <= 0 || width > i16::MAX as u16 || height > i16::MAX as u16 {
+                continue;
+            }
+            let expected_len = (width as usize).saturating_mul(height as usize);
+            if alpha.len() != expected_len {
+                continue;
+            }
+            let cache_key = (
+                blob_id,
+                u32::from(font_index),
+                PhysicalLength::new(pixel_size),
+                glyph_id,
+                coords_hash,
+            );
+            let alpha_map: Rc<[u8]> = alpha.into();
+            let glyph = RenderableVectorGlyph {
+                x: Fixed::from_integer(i32::from(left)),
+                y: Fixed::from_integer(i32::from(top) - i32::from(height)),
+                width: PhysicalLength::new(width as i16),
+                height: PhysicalLength::new(height as i16),
+                alpha_map,
+                pixel_stride: width,
+                glyph_origin_x: f32::from(left),
+            };
+            if cache.put_with_weight(cache_key, glyph).is_ok() {
+                loaded += 1;
+            }
+        }
+    });
+    loaded
+}
+
+pub(crate) fn snapshot_cached_glyphs(
+    font_blob_ids: &[u64],
+    max_entries: usize,
+    max_bytes: usize,
+) -> (Vec<OwnedGlyphRecord>, usize) {
+    let coords_hash = hash_coords(&[]);
+    let misses = GLYPH_CACHE_TRACKED_MISSES.with(|m| m.get());
+    let mut entries = Vec::new();
+    let mut total_bytes = 0usize;
+    GLYPH_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        for (&(blob_id, font_index, pixel_size, glyph_id, entry_coords_hash), glyph) in cache.iter()
+        {
+            if entries.len() >= max_entries {
+                break;
+            }
+            if entry_coords_hash != coords_hash {
+                continue;
+            }
+            let Some(font_slot) = font_blob_ids.iter().position(|&id| id == blob_id) else {
+                continue;
+            };
+            let Ok(font_slot) = u8::try_from(font_slot) else {
+                continue;
+            };
+            let Ok(font_index) = u16::try_from(font_index) else {
+                continue;
+            };
+            let Ok(width) = u16::try_from(glyph.width.get()) else {
+                continue;
+            };
+            let Ok(height) = u16::try_from(glyph.height.get()) else {
+                continue;
+            };
+            let left_i32 = glyph.x.truncate();
+            let top_i32 = glyph.y.truncate() + i32::from(height);
+            let (Ok(left), Ok(top)) = (i16::try_from(left_i32), i16::try_from(top_i32)) else {
+                continue;
+            };
+            let expected_len = (width as usize).saturating_mul(height as usize);
+            if glyph.alpha_map.len() != expected_len || glyph.pixel_stride != width {
+                continue;
+            }
+            if total_bytes.saturating_add(expected_len) > max_bytes {
+                continue;
+            }
+            total_bytes += expected_len;
+            entries.push((
+                font_slot,
+                font_index,
+                pixel_size.get(),
+                glyph_id.get(),
+                left,
+                top,
+                width,
+                height,
+                glyph.alpha_map.to_vec(),
+            ));
+        }
+    });
+    (entries, misses)
+}
+
 pub struct VectorFont {
     font_index: u32,
     font_blob: fontique::Blob<u8>,
@@ -224,6 +347,7 @@ pub(crate) fn render_vector_glyph_direct(
         };
 
         if let Some(ref glyph) = glyph {
+            GLYPH_CACHE_TRACKED_MISSES.with(|m| m.set(m.get().saturating_add(1)));
             cache.put_with_weight(cache_key, glyph.clone()).ok();
         }
         glyph

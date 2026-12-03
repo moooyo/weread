@@ -177,8 +177,11 @@ fn startup_font_registration_defers_secondary_serif_weights_until_completion() {
     let ui = AppWindow::new().unwrap();
     let directory = tempfile::tempdir().unwrap();
     let fonts = BundledFonts::load().unwrap();
-    let (mut records, deferred) =
+    let (mut records, deferred, startup_blob_ids) =
         initialize_startup_fonts(&ui, fonts, directory.path().to_path_buf(), false).unwrap();
+    assert_ne!(startup_blob_ids[0], startup_blob_ids[1]);
+    assert_ne!(startup_blob_ids[1], startup_blob_ids[2]);
+    assert_ne!(startup_blob_ids[0], startup_blob_ids[2]);
     assert_eq!(
         (
             deferred.budget.shared_registrations,

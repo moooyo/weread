@@ -472,6 +472,78 @@ fn create_text_paragraphs(
     paragraphs
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct EllipsisCacheKey {
+    blob_id: u64,
+    font_index: u32,
+    pixel_size_bits: u32,
+    letter_spacing_bits: u32,
+    scale_factor_bits: u32,
+    italic: bool,
+    text_wrap: u8,
+}
+
+std::thread_local! {
+    static ELLIPSIS_CACHE: std::cell::RefCell<
+        std::collections::HashMap<EllipsisCacheKey, (parley::layout::Glyph, parley::FontData)>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn cached_ellipsis_glyph(
+    layout_builder: &LayoutWithoutLineBreaksBuilder,
+    font_context: &mut parley::FontContext,
+) -> Option<(parley::layout::Glyph, parley::FontData)> {
+    let cache_key = layout_builder.font_request.as_ref().and_then(|req| {
+        let font =
+            req.clone().query_fontique(&mut font_context.collection, &mut font_context.source_cache)?;
+        if !font.synthesis.variation_settings().is_empty() {
+            return None;
+        }
+        Some(EllipsisCacheKey {
+            blob_id: font.blob.id(),
+            font_index: font.index,
+            pixel_size_bits: layout_builder.pixel_size.get().to_bits(),
+            letter_spacing_bits: req.letter_spacing.map_or(0, |s| s.get().to_bits()),
+            scale_factor_bits: layout_builder.scale_factor.get().to_bits(),
+            italic: req.italic,
+            text_wrap: match layout_builder.text_wrap {
+                TextWrap::NoWrap => 0,
+                TextWrap::WordWrap => 1,
+                TextWrap::CharWrap => 2,
+            },
+        })
+    });
+
+    if let Some(ref key) = cache_key {
+        if let Some(hit) = ELLIPSIS_CACHE.with(|cache| cache.borrow().get(key).cloned()) {
+            return Some(hit);
+        }
+    }
+
+    let mut layout = layout_builder.build(font_context, "…", None, None, None);
+    layout.break_all_lines(None);
+    let line = layout.lines().next()?;
+    let item = line.items().next()?;
+    let run = match item {
+        parley::layout::PositionedLayoutItem::GlyphRun(run) => Some(run),
+        _ => None,
+    }?;
+    let glyph = run.positioned_glyphs().next()?;
+    let result = (glyph, run.run().font().clone());
+
+    if let Some(key) = cache_key {
+        ELLIPSIS_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.len() >= 64 {
+                cache.clear();
+            }
+            cache.insert(key, result.clone());
+        });
+    }
+
+    Some(result)
+}
+
 /// Note: parley currently uses `WordBreak` while shaping via `analyze_text()`,
 /// so shaped paragraphs aren't identical across wrap modes. This is why `text_size()`
 /// doesn't use the `TextLayoutCache` — it would be incorrect to share cached paragraphs
@@ -485,30 +557,6 @@ fn layout(
 ) -> Layout {
     let max_physical_width = options.max_width.map(|max_width| max_width * scale_factor);
     let max_physical_height = options.max_height.map(|max_height| max_height * scale_factor);
-
-    // Returned None if failed to get the ellipsis glyph for some rare reason.
-    let get_ellipsis_glyph = |font_context: &mut parley::FontContext| {
-        let mut layout = layout_builder.build(font_context, "…", None, None, None);
-        layout.break_all_lines(None);
-        let line = layout.lines().next()?;
-        let item = line.items().next()?;
-        let run = match item {
-            parley::layout::PositionedLayoutItem::GlyphRun(run) => Some(run),
-            _ => return None,
-        }?;
-        let glyph = run.positioned_glyphs().next()?;
-        Some((glyph, run.run().font().clone()))
-    };
-
-    let elision_info = if let (TextOverflow::Elide, Some(max_physical_width)) =
-        (options.text_overflow, max_physical_width)
-    {
-        get_ellipsis_glyph(font_context).map(|(ellipsis_glyph, font_for_ellipsis_glyph)| {
-            ElisionInfo { ellipsis_glyph, font_for_ellipsis_glyph, max_physical_width }
-        })
-    } else {
-        None
-    };
 
     let mut para_y = 0.0;
     for para in paragraphs.iter_mut() {
@@ -548,6 +596,38 @@ fn layout(
         (Some(max_height), TextVerticalAlignment::Center) => (max_height - height) / 2.0,
         (Some(max_height), TextVerticalAlignment::Bottom) => max_height - height,
         (None, _) | (Some(_), TextVerticalAlignment::Top) => PhysicalLength::new(0.0),
+    };
+
+    // Lazily shape the ellipsis glyph only when `overflow: elide` actually
+    // overflows horizontally or vertically, avoiding redundant Parley layouts
+    // for every elided label that already fits its box.
+    let elision_info = if let (TextOverflow::Elide, Some(max_physical_width)) =
+        (options.text_overflow, max_physical_width)
+    {
+        let horiz_overflow = max_width > max_physical_width;
+        let vert_overflow = max_physical_height.is_some_and(|max_h| {
+            paragraphs.iter().any(|para| {
+                let para_y = y_offset + para.y;
+                para.layout.lines().any(|line| {
+                    let m = line.metrics();
+                    !line_fits_height(para_y.get() + m.block_max_coord, max_h)
+                        || para_y.get() + m.block_min_coord < -0.5
+                })
+            })
+        });
+        if horiz_overflow || vert_overflow {
+            cached_ellipsis_glyph(layout_builder, font_context).map(
+                |(ellipsis_glyph, font_for_ellipsis_glyph)| ElisionInfo {
+                    ellipsis_glyph,
+                    font_for_ellipsis_glyph,
+                    max_physical_width,
+                },
+            )
+        } else {
+            None
+        }
+    } else {
+        None
     };
 
     Layout { paragraphs, y_offset, elision_info, max_width, height, max_physical_height }
