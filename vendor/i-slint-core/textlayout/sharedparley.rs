@@ -55,7 +55,15 @@ impl FontContext {
     }
 }
 
-type InnerTextLayoutCache = crate::item_rendering::ItemCache<Vec<TextParagraph>>;
+struct CachedTextParagraphs {
+    wrap: TextWrap,
+    stroke: Option<TextStrokeStyle>,
+    /// `None` for plain text (where link color is unused); `Some(color)` for styled text.
+    link_color: Option<Color>,
+    paragraphs: Vec<TextParagraph>,
+}
+
+type InnerTextLayoutCache = crate::item_rendering::ItemCache<CachedTextParagraphs>;
 
 /// Cache for shaped text paragraphs (before line breaking), keyed by ItemRc.
 pub struct TextLayoutCache {
@@ -227,6 +235,29 @@ impl LayoutWithoutLineBreaksBuilder {
             let font = font_request
                 .clone()
                 .query_fontique(&mut font_ctx.collection, &mut font_ctx.source_cache)?;
+            let unvaried = font.synthesis.variation_settings().is_empty();
+            if unvaried {
+                let key = (font.blob.id(), font.index);
+                if let Some(cached) =
+                    LINE_HEIGHT_RATIO_CACHE.with(|cache| cache.borrow().get(&key).copied())
+                {
+                    return cached;
+                }
+                let face = skrifa::FontRef::from_index(font.blob.data(), font.index).ok()?;
+                let location = face.axes().location(font.synthesis.variation_settings());
+                let metrics = face.metrics(skrifa::instance::Size::unscaled(), &location);
+                let units_per_em = metrics.units_per_em as f32;
+                let ratio = (units_per_em > 0.0)
+                    .then(|| (metrics.ascent - metrics.descent + metrics.leading) / units_per_em);
+                LINE_HEIGHT_RATIO_CACHE.with(|cache| {
+                    let mut cache = cache.borrow_mut();
+                    if cache.len() >= 64 {
+                        cache.clear();
+                    }
+                    cache.insert(key, ratio);
+                });
+                return ratio;
+            }
             let face = skrifa::FontRef::from_index(font.blob.data(), font.index).ok()?;
             let location = face.axes().location(font.synthesis.variation_settings());
             let metrics = face.metrics(skrifa::instance::Size::unscaled(), &location);
@@ -487,6 +518,9 @@ std::thread_local! {
     static ELLIPSIS_CACHE: std::cell::RefCell<
         std::collections::HashMap<EllipsisCacheKey, (parley::layout::Glyph, parley::FontData)>,
     > = std::cell::RefCell::new(std::collections::HashMap::new());
+    static LINE_HEIGHT_RATIO_CACHE: std::cell::RefCell<
+        std::collections::HashMap<(u64, u32), Option<f32>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
 fn cached_ellipsis_glyph(
@@ -636,13 +670,13 @@ fn layout(
 /// RAII guard: takes Vec out of the cache on creation, puts it back on drop.
 struct CachedParagraphsGuard<'a> {
     paragraphs: Option<Vec<TextParagraph>>,
-    container: Option<std::cell::RefMut<'a, Vec<TextParagraph>>>,
+    container: Option<std::cell::RefMut<'a, CachedTextParagraphs>>,
 }
 
 impl Drop for CachedParagraphsGuard<'_> {
     fn drop(&mut self) {
         if let (Some(paragraphs), Some(container)) = (self.paragraphs.take(), &mut self.container) {
-            **container = paragraphs;
+            container.paragraphs = paragraphs;
         }
     }
 }
@@ -652,16 +686,26 @@ fn shape_paragraphs(
     item_rc: Option<&crate::item_tree::ItemRc>,
     scale_factor: ScaleFactor,
     font_context: &mut parley::FontContext,
-) -> Vec<TextParagraph> {
+) -> CachedTextParagraphs {
     let (stroke_brush, _, stroke_style) = text.stroke();
-    let has_stroke = !stroke_brush.is_transparent();
+    let stroke = (!stroke_brush.is_transparent()).then_some(stroke_style);
+    let wrap = text.wrap();
+    let content = text.text();
+    let link_color = matches!(content, PlainOrStyledText::Styled(_)).then(|| text.link_color());
     let builder = LayoutWithoutLineBreaksBuilder::new(
         item_rc.map(|irc| text.font_request(irc)),
-        text.wrap(),
-        has_stroke.then_some(stroke_style),
+        wrap,
+        stroke,
         scale_factor,
     );
-    create_text_paragraphs(&builder, font_context, text.text(), None, text.link_color())
+    let paragraphs = create_text_paragraphs(
+        &builder,
+        font_context,
+        content,
+        None,
+        link_color.unwrap_or_default(),
+    );
+    CachedTextParagraphs { wrap, stroke, link_color, paragraphs }
 }
 
 fn get_or_create_text_paragraphs<'a>(
@@ -677,11 +721,22 @@ fn get_or_create_text_paragraphs<'a>(
             cache.cache_miss_count.set(cache.cache_miss_count.get() + 1);
             shape_paragraphs(text, Some(item_rc), scale_factor, font_context)
         });
-        let paragraphs = std::mem::take(&mut *entry);
+        let (stroke_brush, _, stroke_style) = text.stroke();
+        let wanted_stroke = (!stroke_brush.is_transparent()).then_some(stroke_style);
+        let wanted_wrap = text.wrap();
+        let link_mismatch = entry.link_color.is_some_and(|c| c != text.link_color());
+        if entry.wrap != wanted_wrap || entry.stroke != wanted_stroke || link_mismatch {
+            #[cfg(feature = "testing")]
+            cache.cache_miss_count.set(cache.cache_miss_count.get() + 1);
+            *entry = shape_paragraphs(text, Some(item_rc), scale_factor, font_context);
+        }
+        let paragraphs = std::mem::take(&mut entry.paragraphs);
         CachedParagraphsGuard { paragraphs: Some(paragraphs), container: Some(entry) }
     } else {
         CachedParagraphsGuard {
-            paragraphs: Some(shape_paragraphs(text, item_rc, scale_factor, font_context)),
+            paragraphs: Some(
+                shape_paragraphs(text, item_rc, scale_factor, font_context).paragraphs,
+            ),
             container: None,
         }
     }
@@ -1597,9 +1652,110 @@ pub fn text_size(
     item_rc: &crate::item_tree::ItemRc,
     max_width: Option<LogicalLength>,
     text_wrap: TextWrap,
-    _cache: Option<&TextLayoutCache>,
+    cache: Option<&TextLayoutCache>,
 ) -> Option<LogicalSize> {
     let scale_factor = renderer.scale_factor()?;
+    let ctx = renderer.slint_context()?;
+
+    if let Some(cache) = cache {
+        let mut entry = cache.inner.get_or_update_cache_entry_ref(item_rc, || {
+            // Evaluate properties before borrowing font_context: both font_request()
+            // and text() can trigger property bindings that re-enter text_size for
+            // other elements, which would panic on a second borrow_mut().
+            let font_request = text_item.font_request(item_rc);
+            let text = text_item.text();
+            let link_color = matches!(text, PlainOrStyledText::Styled(_)).then(Color::default);
+            let layout_builder = LayoutWithoutLineBreaksBuilder::new(
+                Some(font_request),
+                text_wrap,
+                None,
+                scale_factor,
+            );
+            #[cfg(feature = "testing")]
+            cache.cache_miss_count.set(cache.cache_miss_count.get() + 1);
+            let mut font_ctx = ctx.font_context().borrow_mut();
+            let paragraphs = create_text_paragraphs(
+                &layout_builder,
+                &mut font_ctx,
+                text,
+                None,
+                Color::default(),
+            );
+            CachedTextParagraphs { wrap: text_wrap, stroke: None, link_color, paragraphs }
+        });
+        let can_reuse = entry.wrap == text_wrap && entry.stroke.is_none();
+        if can_reuse {
+            let paragraphs = std::mem::take(&mut entry.paragraphs);
+            let mut guard = CachedParagraphsGuard {
+                paragraphs: Some(paragraphs),
+                container: Some(entry),
+            };
+            let dummy_builder =
+                LayoutWithoutLineBreaksBuilder::new(None, text_wrap, None, scale_factor);
+            let mut font_ctx = ctx.font_context().borrow_mut();
+            let layout = layout(
+                &dummy_builder,
+                &mut font_ctx,
+                guard.paragraphs.take().unwrap_or_default(),
+                scale_factor,
+                LayoutOptions {
+                    max_width,
+                    max_height: None,
+                    horizontal_align: TextHorizontalAlignment::Left,
+                    vertical_align: TextVerticalAlignment::Top,
+                    text_overflow: TextOverflow::Clip,
+                },
+            );
+            let size = PhysicalSize::from_lengths(layout.max_width, layout.height) / scale_factor;
+            guard.paragraphs = Some(layout.paragraphs);
+            return Some(size);
+        }
+        // Release the ItemCache RefMut before evaluating properties for a
+        // wrap-mode re-shape so any re-entrant property bindings stay safe.
+        let need_replace = entry.stroke.is_none();
+        drop(entry);
+        let font_request = text_item.font_request(item_rc);
+        let text = text_item.text();
+        let link_color = matches!(text, PlainOrStyledText::Styled(_)).then(Color::default);
+        let layout_builder =
+            LayoutWithoutLineBreaksBuilder::new(Some(font_request), text_wrap, None, scale_factor);
+        let mut font_ctx = ctx.font_context().borrow_mut();
+        let paragraphs =
+            create_text_paragraphs(&layout_builder, &mut font_ctx, text, None, Color::default());
+        let layout = layout(
+            &layout_builder,
+            &mut font_ctx,
+            paragraphs,
+            scale_factor,
+            LayoutOptions {
+                max_width,
+                max_height: None,
+                horizontal_align: TextHorizontalAlignment::Left,
+                vertical_align: TextVerticalAlignment::Top,
+                text_overflow: TextOverflow::Clip,
+            },
+        );
+        let size = PhysicalSize::from_lengths(layout.max_width, layout.height) / scale_factor;
+        if need_replace {
+            let mut replacement = Some(CachedTextParagraphs {
+                wrap: text_wrap,
+                stroke: None,
+                link_color,
+                paragraphs: layout.paragraphs,
+            });
+            let mut entry = cache.inner.get_or_update_cache_entry_ref(item_rc, || {
+                let _ = text_item.font_request(item_rc);
+                let _ = text_item.text();
+                replacement.take().expect("replacement available for cache update")
+            });
+            if let Some(fresh) = replacement {
+                *entry = fresh;
+            }
+            #[cfg(feature = "testing")]
+            cache.cache_miss_count.set(cache.cache_miss_count.get() + 1);
+        }
+        return Some(size);
+    }
 
     // Evaluate properties before borrowing font_context: both font_request()
     // and text() can trigger property bindings that re-enter text_size for
@@ -1607,7 +1763,6 @@ pub fn text_size(
     let font_request = text_item.font_request(item_rc);
     let text = text_item.text();
 
-    let ctx = renderer.slint_context()?;
     let mut font_ctx = ctx.font_context().borrow_mut();
 
     let layout_builder =

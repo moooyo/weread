@@ -834,6 +834,18 @@ impl RendererSealed for SoftwareRenderer {
         max_width: Option<LogicalLength>,
         text_wrap: TextWrap,
     ) -> LogicalSize {
+        #[cfg(feature = "systemfonts")]
+        if !fonts::has_pixel_fonts() && !parley_disabled() {
+            return sharedparley::text_size(
+                self,
+                text_item,
+                item_rc,
+                max_width,
+                text_wrap,
+                Some(&self.text_layout_cache),
+            )
+            .unwrap_or_default();
+        }
         let Some(scale_factor) = self.scale_factor() else {
             return LogicalSize::default();
         };
