@@ -231,7 +231,6 @@ default-features = false
 
 [dependencies.parley]
 version = "0.10.0"
-features = ["complex-scripts"]
 optional = true
 
 [dependencies.pin-project]
