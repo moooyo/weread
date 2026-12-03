@@ -43,6 +43,37 @@ pub(super) fn startup_native_output_inverted() -> Option<bool> {
 }
 
 #[cfg(target_os = "linux")]
+pub(super) fn wait_for_startup_display_ready(stop_requested: &std::sync::atomic::AtomicBool) -> bool {
+    let Some(generation) = std::env::var("WEREAD_LAUNCH_GENERATION").ok() else {
+        return false;
+    };
+    let Some(nonce) = std::env::var("WEREAD_LAUNCH_TOKEN").ok() else {
+        return false;
+    };
+    let lock_root = std::env::var_os("WEREAD_LAUNCH_CONTEXT_DIR")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp/weread-launcher.lock"));
+    // SAFETY: geteuid has no pointer arguments and only reads the process identity.
+    let owner = unsafe { libc::geteuid() };
+    linux::wait_for_display_ready_in(
+        &lock_root,
+        std::path::Path::new("/proc"),
+        &generation,
+        &nonce,
+        std::process::id(),
+        owner,
+        stop_requested,
+        std::time::Duration::from_secs(15),
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn wait_for_startup_display_ready(_stop_requested: &std::sync::atomic::AtomicBool) -> bool {
+    true
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn owns_ordinary_first_generation() -> bool {
     let variable = |name| std::env::var(name).ok();
     let generation = variable("WEREAD_LAUNCH_GENERATION");
@@ -96,6 +127,145 @@ mod linux {
             "native-epdc-mode",
             |record| parse_mode_record(record, generation, nonce),
         )
+    }
+
+    pub(super) fn read_validated_display_ready(
+        lock_root: &Path,
+        proc_root: &Path,
+        generation: &str,
+        nonce: &str,
+        process: u32,
+        owner: u32,
+    ) -> bool {
+        read_validated_payload(
+            lock_root,
+            proc_root,
+            generation,
+            nonce,
+            process,
+            owner,
+            "display-ready",
+            |record| {
+                (record == format!("{generation}:{nonce}:ready")).then_some(())
+            },
+        )
+        .is_some()
+    }
+
+    pub(super) fn wait_for_display_ready_in(
+        lock_root: &Path,
+        proc_root: &Path,
+        generation: &str,
+        nonce: &str,
+        process: u32,
+        owner: u32,
+        stop_requested: &std::sync::atomic::AtomicBool,
+        timeout: std::time::Duration,
+    ) -> bool {
+        use std::os::unix::fs::FileTypeExt;
+        use std::sync::atomic::Ordering;
+        use std::time::Instant;
+
+        if !valid_generation(generation) || !valid_nonce(nonce) || process == 0 {
+            return false;
+        }
+        if stop_requested.load(Ordering::Acquire) {
+            return false;
+        }
+        if read_validated_display_ready(lock_root, proc_root, generation, nonce, process, owner) {
+            return true;
+        }
+        let Ok(directory) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(lock_root)
+        else {
+            return false;
+        };
+        let Ok(directory_metadata) = directory.metadata() else {
+            return false;
+        };
+        if !private_directory(&directory_metadata, owner)
+            || !directory_matches(lock_root, &directory_metadata, owner)
+        {
+            return false;
+        }
+        let Ok(signal_name) = CString::new("display-ready-signal") else {
+            return false;
+        };
+        // SAFETY: directory owns a valid directory fd and signal_name is NUL-terminated.
+        // O_NONBLOCK avoids hanging on a FIFO with no writer; O_NOFOLLOW rejects symlinks.
+        let descriptor = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                signal_name.as_ptr(),
+                libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if descriptor < 0 {
+            return read_validated_display_ready(
+                lock_root, proc_root, generation, nonce, process, owner,
+            );
+        }
+        // SAFETY: openat returned a newly allocated descriptor owned exclusively here.
+        let mut signal_fifo = unsafe { File::from_raw_fd(descriptor) };
+        let Ok(fifo_meta) = signal_fifo.metadata() else {
+            return false;
+        };
+        if !fifo_meta.file_type().is_fifo()
+            || fifo_meta.uid() != owner
+            || fifo_meta.mode() & 0o077 != 0
+        {
+            return false;
+        }
+        // Close the TOCTOU window between the initial file check and opening the FIFO.
+        if read_validated_display_ready(lock_root, proc_root, generation, nonce, process, owner) {
+            return true;
+        }
+        let started = Instant::now();
+        let mut pfd = libc::pollfd {
+            fd: signal_fifo.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let mut discard = [0u8; 64];
+        loop {
+            if stop_requested.load(Ordering::Acquire) {
+                return false;
+            }
+            let elapsed = started.elapsed();
+            if elapsed >= timeout {
+                return read_validated_display_ready(
+                    lock_root, proc_root, generation, nonce, process, owner,
+                );
+            }
+            let remaining_ms = timeout
+                .saturating_sub(elapsed)
+                .as_millis()
+                .min(50) as libc::c_int;
+            pfd.revents = 0;
+            // SAFETY: pfd points to one initialized pollfd referencing our open FIFO fd.
+            let ready = unsafe { libc::poll(&mut pfd, 1, remaining_ms.max(1)) };
+            if ready < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return false;
+            }
+            if ready > 0 {
+                if read_validated_display_ready(
+                    lock_root, proc_root, generation, nonce, process, owner,
+                ) {
+                    return true;
+                }
+                if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                    return false;
+                }
+                if (pfd.revents & libc::POLLIN) != 0 {
+                    let _ = signal_fifo.read(&mut discard);
+                }
+            }
+        }
     }
 
     pub(super) fn read_validated_portrait(
@@ -649,6 +819,125 @@ mod linux {
             std::fs::remove_file(&path).unwrap();
             std::fs::create_dir(&path).unwrap();
             assert_eq!(fixture.read(), None);
+        }
+
+        #[test]
+        fn display_ready_fast_path_and_fifo_wakeup_require_matching_identity() {
+            use std::io::Write;
+            use std::sync::Arc;
+            use std::sync::atomic::AtomicBool;
+            use std::time::Duration;
+
+            let fixture = Fixture::new();
+            let stop = AtomicBool::new(false);
+            // Already-present matching record returns immediately without a FIFO.
+            fixture.record("display-ready", &format!("{GENERATION}:{NONCE}:ready\n"));
+            assert!(wait_for_display_ready_in(
+                &fixture.lock,
+                &fixture.proc_root,
+                GENERATION,
+                NONCE,
+                PROCESS,
+                fixture.owner,
+                &stop,
+                Duration::from_secs(2),
+            ));
+
+            // Wrong nonce in display-ready must not unlock the barrier.
+            fixture.record("display-ready", &format!("{GENERATION}:00000000000000000000000000000000:ready\n"));
+            assert!(!wait_for_display_ready_in(
+                &fixture.lock,
+                &fixture.proc_root,
+                GENERATION,
+                NONCE,
+                PROCESS,
+                fixture.owner,
+                &stop,
+                Duration::from_millis(50),
+            ));
+
+            // FIFO wakeup path: record published + 1 byte written wakes blocked waiter.
+            std::fs::remove_file(fixture.lock.join("display-ready")).unwrap();
+            let fifo_path = fixture.lock.join("display-ready-signal");
+            let c_fifo = CString::new(fifo_path.to_str().unwrap()).unwrap();
+            // SAFETY: c_fifo is a valid NUL-terminated path inside our tempdir.
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            let writer_fd = unsafe {
+                libc::open(
+                    c_fifo.as_ptr(),
+                    libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            assert!(writer_fd >= 0);
+            // SAFETY: writer_fd is newly opened and uniquely owned here.
+            let mut writer = unsafe { File::from_raw_fd(writer_fd) };
+            let lock_copy = fixture.lock.clone();
+            let proc_copy = fixture.proc_root.clone();
+            let owner = fixture.owner;
+            let stop_arc = Arc::new(AtomicBool::new(false));
+            let stop_child = stop_arc.clone();
+            let handle = std::thread::spawn(move || {
+                wait_for_display_ready_in(
+                    &lock_copy,
+                    &proc_copy,
+                    GENERATION,
+                    NONCE,
+                    PROCESS,
+                    owner,
+                    &stop_child,
+                    Duration::from_secs(5),
+                )
+            });
+            std::thread::sleep(Duration::from_millis(40));
+            fixture.record("display-ready", &format!("{GENERATION}:{NONCE}:ready\n"));
+            writer.write_all(b"1\n").unwrap();
+            assert!(handle.join().unwrap());
+            drop(writer);
+        }
+
+        #[test]
+        fn display_ready_fifo_eof_without_grant_aborts_immediately() {
+            use std::sync::Arc;
+            use std::sync::atomic::AtomicBool;
+            use std::time::{Duration, Instant};
+
+            let fixture = Fixture::new();
+            let fifo_path = fixture.lock.join("display-ready-signal");
+            let c_fifo = CString::new(fifo_path.to_str().unwrap()).unwrap();
+            // SAFETY: c_fifo is a valid NUL-terminated path inside our tempdir.
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            let writer_fd = unsafe {
+                libc::open(
+                    c_fifo.as_ptr(),
+                    libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            assert!(writer_fd >= 0);
+            // SAFETY: writer_fd is newly opened and uniquely owned here.
+            let writer = unsafe { File::from_raw_fd(writer_fd) };
+            let lock_copy = fixture.lock.clone();
+            let proc_copy = fixture.proc_root.clone();
+            let owner = fixture.owner;
+            let stop_arc = Arc::new(AtomicBool::new(false));
+            let stop_child = stop_arc.clone();
+            let started = Instant::now();
+            let handle = std::thread::spawn(move || {
+                wait_for_display_ready_in(
+                    &lock_copy,
+                    &proc_copy,
+                    GENERATION,
+                    NONCE,
+                    PROCESS,
+                    owner,
+                    &stop_child,
+                    Duration::from_secs(5),
+                )
+            });
+            std::thread::sleep(Duration::from_millis(40));
+            // Closing writer without publishing display-ready must abort immediately via POLLHUP.
+            drop(writer);
+            assert!(!handle.join().unwrap());
+            assert!(started.elapsed() < Duration::from_secs(1));
         }
     }
 }

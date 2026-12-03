@@ -278,6 +278,16 @@ fn query_native_portrait_probe() -> Result<(bool, u32)> {
 
 fn main() -> std::process::ExitCode {
     startup_mark("main_enter");
+    #[cfg(all(feature = "kindle", target_os = "linux"))]
+    if std::env::var("WEREAD_DISPLAY_READY_WAIT").ok().as_deref() == Some("1") {
+        // Yield CPU to launch.sh, frame_guard, Xorg/awesome, and statusbar while
+        // overlapping read-only pre-display initialization on dual-core Kindles.
+        // Priority is restored to 0 as soon as display ownership is granted.
+        // SAFETY: PRIO_PROCESS with who=0 targets only the current process.
+        unsafe {
+            libc::setpriority(libc::PRIO_PROCESS, 0, 15);
+        }
+    }
     let arguments = Arguments::parse();
     #[cfg(all(
         feature = "kindle",
@@ -463,11 +473,17 @@ fn run(arguments: Arguments) -> Result<()> {
         .unwrap_or_else(default_data_dir)?;
     let actions = load_actions(arguments.actions.as_deref())?;
     let deadline = automatic_deadline(&arguments, &actions)?;
+    let wait_display_ready = arguments.kindle
+        && std::env::var("WEREAD_DISPLAY_READY_WAIT").ok().as_deref() == Some("1");
     #[cfg(all(feature = "kindle", target_os = "linux"))]
-    let frame_request = arguments
-        .kindle
-        .then(platform::LibraryFrameRequest::claim)
-        .flatten();
+    let mut frame_request = if wait_display_ready {
+        None
+    } else {
+        arguments
+            .kindle
+            .then(platform::LibraryFrameRequest::claim)
+            .flatten()
+    };
     let platform = Arc::new(Platform::new(arguments.device, arguments.kindle)?);
     startup_mark("platform_ready");
     install_shutdown_signals(arguments.kindle)?;
@@ -478,17 +494,24 @@ fn run(arguments: Arguments) -> Result<()> {
     };
     let startup_dark_mode =
         weread::preferences::startup_dark_mode_hint(&startup_data_dir).unwrap_or(false);
-    let startup = platform::StartupScreen::show(&platform, startup_dark_mode)
-        .context("Show the native startup screen")?;
-    startup_mark("startup_feedback_ready");
-    startup.set_stage(platform::StartupStage::Fonts);
+    let mut startup = if wait_display_ready {
+        None
+    } else {
+        let screen = platform::StartupScreen::show(&platform, startup_dark_mode)
+            .context("Show the native startup screen")?;
+        startup_mark("startup_feedback_ready");
+        screen.set_stage(platform::StartupStage::Fonts);
+        Some(screen)
+    };
     let fonts = BundledFonts::load()?;
     startup_mark("fonts_loaded");
     if STOP_REQUESTED.load(Ordering::Relaxed) {
         return Ok(());
     }
 
-    startup.set_stage(platform::StartupStage::Display);
+    if let Some(screen) = startup.as_ref() {
+        screen.set_stage(platform::StartupStage::Display);
+    }
     #[cfg(all(feature = "kindle", target_os = "linux"))]
     let _kindle_backend = if arguments.kindle {
         Some(platform::install_kindle_backend(fonts.sans_regular)?)
@@ -506,20 +529,22 @@ fn run(arguments: Arguments) -> Result<()> {
         platform.set_refresh_sink(Arc::new(platform::KindleRefreshSink::new(
             backend.refresh_handle(),
         )))?;
-        let render_sink = match platform.native_output_inverted() {
-            Some(inverted) => platform::KindleRenderSink::new_with_native_inversion(
-                render_handle.clone(),
-                inverted,
-            ),
-            None => platform::KindleRenderSink::new(render_handle),
-        };
-        platform.set_render_sink(Arc::new(
-            render_sink.with_native_orientation(backend.native_orientation_handle()),
-        ))?;
-        if let Some(calibration) = platform::startup_native_portrait_calibration() {
-            // Optional calibration must not block an otherwise valid startup.
-            if let Err(error) = platform.set_native_portrait_calibration(calibration) {
-                weread::diagnostic!("Configure native portrait observation failed: {error}");
+        if !wait_display_ready {
+            let render_sink = match platform.native_output_inverted() {
+                Some(inverted) => platform::KindleRenderSink::new_with_native_inversion(
+                    render_handle.clone(),
+                    inverted,
+                ),
+                None => platform::KindleRenderSink::new(render_handle),
+            };
+            platform.set_render_sink(Arc::new(
+                render_sink.with_native_orientation(backend.native_orientation_handle()),
+            ))?;
+            if let Some(calibration) = platform::startup_native_portrait_calibration() {
+                // Optional calibration must not block an otherwise valid startup.
+                if let Err(error) = platform.set_native_portrait_calibration(calibration) {
+                    weread::diagnostic!("Configure native portrait observation failed: {error}");
+                }
             }
         }
     }
@@ -591,13 +616,54 @@ fn run(arguments: Arguments) -> Result<()> {
     if STOP_REQUESTED.load(Ordering::Relaxed) {
         return Ok(());
     }
-    startup.set_stage(platform::StartupStage::Library);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("weread-network")
         .enable_all()
         .build()
         .context("Create background workers")?;
+    if wait_display_ready {
+        startup_mark("display_ready_wait_begin");
+        if !platform::wait_for_startup_display_ready(&STOP_REQUESTED) {
+            return Ok(());
+        }
+        startup_mark("display_ready_granted");
+        #[cfg(all(feature = "kindle", target_os = "linux"))]
+        // SAFETY: PRIO_PROCESS with who=0 restores normal priority for this process.
+        unsafe {
+            libc::setpriority(libc::PRIO_PROCESS, 0, 0);
+        }
+        platform.refresh_startup_native_output();
+        #[cfg(all(feature = "kindle", target_os = "linux"))]
+        {
+            if let Some(backend) = _kindle_backend.as_ref() {
+                let render_handle = backend.render_handle();
+                let render_sink = match platform.native_output_inverted() {
+                    Some(inverted) => platform::KindleRenderSink::new_with_native_inversion(
+                        render_handle.clone(),
+                        inverted,
+                    ),
+                    None => platform::KindleRenderSink::new(render_handle),
+                };
+                platform.set_render_sink(Arc::new(
+                    render_sink.with_native_orientation(backend.native_orientation_handle()),
+                ))?;
+                if let Some(calibration) = platform::startup_native_portrait_calibration()
+                    && let Err(error) = platform.set_native_portrait_calibration(calibration)
+                {
+                    weread::diagnostic!("Configure native portrait observation failed: {error}");
+                }
+            }
+            frame_request = platform::LibraryFrameRequest::claim();
+        }
+        let screen = platform::StartupScreen::show(&platform, startup_dark_mode)
+            .context("Show the native startup screen")?;
+        startup_mark("startup_feedback_ready");
+        startup = Some(screen);
+    }
+    if let Some(screen) = startup.as_ref() {
+        screen.set_stage(platform::StartupStage::Library);
+    }
     App::begin_state_open().context("Mark application state initialization")?;
     startup_mark("application_attach_begin");
     let application = App::attach_with_startup(
@@ -799,13 +865,17 @@ fn run(arguments: Arguments) -> Result<()> {
         // The normal backend opens and writes the panel only after this join.
         #[cfg(all(feature = "kindle", target_os = "linux"))]
         {
-            let handoff = startup.finish().context("Finish native startup feedback")?;
-            if let Some(backend) = _kindle_backend.as_ref() {
-                backend.attach_startup_handoff(handoff);
+            if let Some(screen) = startup {
+                let handoff = screen.finish().context("Finish native startup feedback")?;
+                if let Some(backend) = _kindle_backend.as_ref() {
+                    backend.attach_startup_handoff(handoff);
+                }
             }
         }
         #[cfg(not(all(feature = "kindle", target_os = "linux")))]
-        startup.finish().context("Finish native startup feedback")?;
+        if let Some(screen) = startup {
+            screen.finish().context("Finish native startup feedback")?;
+        }
         startup_mark("startup_feedback_finished");
         ui.show()?;
         startup_mark("software_ready");

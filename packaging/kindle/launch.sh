@@ -265,6 +265,7 @@ POWER_OWNER_BIRTH=''
 LAUNCH_REGISTRATION_ACTIVE=0
 LAUNCH_STARTUP_SIGNAL=0
 EVENT_FD_OPEN=0
+DISPLAY_READY_FD_OPEN=0
 CLEANUP_RUNNING=0
 CLEANUP_FAILED=0
 WAKE_PROBE_PID=''
@@ -755,7 +756,7 @@ register_frame_guard_processes() {
     FRAME_GUARD_SEQUENCE=0
     "$APP_DIR/weread-frame-guard" --context "$LOCK_DIR" --token "$LAUNCH_TOKEN" \
         --owner "$$" --owner-birth "$POWER_OWNER_BIRTH" --profile "$PROFILE" \
-        --command-fd 6 >&7 7>&- 2>"$DATA_DIR/logs/frame-guard-bootstrap.log" </dev/null 3>&- &
+        --command-fd 6 >&7 7>&- 2>"$DATA_DIR/logs/frame-guard-bootstrap.log" </dev/null 3>&- 8>&- &
     FRAME_GUARD_PID=$!
     FRAME_GUARD_BIRTH=''
     capture_wrapper_child_birth "$FRAME_GUARD_PID" "$$" 2>/dev/null || return 1
@@ -764,7 +765,7 @@ register_frame_guard_processes() {
     # exit. Redirection opens the read side before closing the inherited anchor.
     "$APP_DIR/weread-frame-guard" --context "$LOCK_DIR" --token "$LAUNCH_TOKEN" \
         --owner "$$" --owner-birth "$POWER_OWNER_BIRTH" --watch-helper "$FRAME_GUARD_PID" \
-        --helper-birth "$FRAME_GUARD_BIRTH" --lifetime-fd 0 <"$LOCK_DIR/frame-guard-lifetime" 7>&- 6>&- 3>&- >/dev/null 2>"$DATA_DIR/logs/frame-guard-watcher.log" &
+        --helper-birth "$FRAME_GUARD_BIRTH" --lifetime-fd 0 <"$LOCK_DIR/frame-guard-lifetime" 7>&- 6>&- 3>&- 8>&- >/dev/null 2>"$DATA_DIR/logs/frame-guard-watcher.log" &
     FRAME_GUARD_RELAY_PID=$!
     FRAME_GUARD_RELAY_BIRTH=''
     capture_wrapper_child_birth "$FRAME_GUARD_RELAY_PID" "$$" 2>/dev/null || return 1
@@ -1014,7 +1015,7 @@ start_startup_snapshot_command() {
         printf "%s\n" "$command_status" >"$completed.pending"
         mv -f "$completed.pending" "$completed"
         while :; do sleep 1; done
-    ' sh "$LOCK_DIR/native-snapshot-done" "$LOCK_DIR/native-snapshot-go" "$NATIVE_SNAPSHOT_COMMAND_SEQUENCE" "$LAUNCH_TOKEN" "$NATIVE_COMMAND_FILE_BLOCKS" "$@" >"$LOCK_DIR/native-snapshot-output" 2>/dev/null </dev/null 3>&- 6>&- &
+    ' sh "$LOCK_DIR/native-snapshot-done" "$LOCK_DIR/native-snapshot-go" "$NATIVE_SNAPSHOT_COMMAND_SEQUENCE" "$LAUNCH_TOKEN" "$NATIVE_COMMAND_FILE_BLOCKS" "$@" >"$LOCK_DIR/native-snapshot-output" 2>/dev/null </dev/null 3>&- 6>&- 8>&- &
     NATIVE_SNAPSHOT_COMMAND_PID=$!
     NATIVE_SNAPSHOT_COMMAND_BIRTH=''
     if read_process_identity "$NATIVE_SNAPSHOT_COMMAND_PID"; then
@@ -1228,7 +1229,7 @@ owned_native_command() {
         mv -f "$completed.pending" "$completed"
         # Retain this private group anchor until its supervisor reaps it.
         while :; do sleep 1; done
-    ' sh "$LOCK_DIR/native-theme-done" "$LOCK_DIR/native-theme-go" "$NATIVE_THEME_COMMAND_SEQUENCE" "$LAUNCH_TOKEN" "$NATIVE_COMMAND_FILE_BLOCKS" "$@" >"$LOCK_DIR/native-theme-output" 2>/dev/null </dev/null 3>&- 6>&- &
+    ' sh "$LOCK_DIR/native-theme-done" "$LOCK_DIR/native-theme-go" "$NATIVE_THEME_COMMAND_SEQUENCE" "$LAUNCH_TOKEN" "$NATIVE_COMMAND_FILE_BLOCKS" "$@" >"$LOCK_DIR/native-theme-output" 2>/dev/null </dev/null 3>&- 6>&- 8>&- &
     NATIVE_THEME_COMMAND_PID=$!
     NATIVE_THEME_COMMAND_BIRTH=''
     if read_process_identity "$NATIVE_THEME_COMMAND_PID"; then
@@ -1949,7 +1950,7 @@ run_application() {
     capture_wrapper_identity || exit 1
     # Do not let an inherited resume variable turn an ordinary start into a
     # recovery. Only this supervisor's completed sleep cycle can request one.
-    WEREAD_LAUNCH_CONTEXT_DIR=$LOCK_DIR WEREAD_LAUNCH_GENERATION=$1 WEREAD_LAUNCH_TOKEN=$LAUNCH_TOKEN WEREAD_RESUME_SESSION=$2 WEREAD_NATIVE_RETURN=$3 WEREAD_NATIVE_RETURN_RESULT=$4 "$APP_DIR/weread" --kindle --device "$PROFILE" --data-dir "$DATA_DIR" >"$DATA_DIR/logs/application-bootstrap.log" 2>&1 3>&- 6>&- &
+    WEREAD_LAUNCH_CONTEXT_DIR=$LOCK_DIR WEREAD_LAUNCH_GENERATION=$1 WEREAD_LAUNCH_TOKEN=$LAUNCH_TOKEN WEREAD_RESUME_SESSION=$2 WEREAD_NATIVE_RETURN=$3 WEREAD_NATIVE_RETURN_RESULT=$4 WEREAD_DISPLAY_READY_WAIT=${5:-0} "$APP_DIR/weread" --kindle --device "$PROFILE" --data-dir "$DATA_DIR" >"$DATA_DIR/logs/application-bootstrap.log" 2>&1 3>&- 6>&- 8>&- &
     runner_child=$!
     runner_child_parent=$WRAPPER_PID
     if capture_wrapper_child_birth "$runner_child" 2>/dev/null; then
@@ -1985,6 +1986,66 @@ run_application() {
     exit "$runner_status"
 }
 
+close_display_ready_signal() {
+    if [ "$DISPLAY_READY_FD_OPEN" -eq 1 ]; then
+        if { exec 8>&-; }; then
+            DISPLAY_READY_FD_OPEN=0
+        else
+            return 1
+        fi
+    fi
+    return 0
+}
+
+spawn_application_runner() {
+    begin_owned_registration
+    run_application "$APP_GENERATION" "$1" "$2" "$3" "$4" 6>&- 8>&- &
+    APP_RUNNER_PID=$!
+    APP_RUNNER_BIRTH=$(process_birth "$APP_RUNNER_PID" 2>/dev/null || :)
+    if [ -z "$APP_RUNNER_BIRTH" ]; then capture_runner_identity || :; fi
+    finish_owned_registration
+}
+
+prewarm_application() {
+    APP_GENERATION=$((APP_GENERATION + 1))
+    APP_PHASE=prewarming
+    APP_RESUME_INTENT=$1
+    APP_NATIVE_RETURN_INTENT=0
+    APP_NATIVE_RETURN_RESULT=closed
+    APP_CHILD_PID=''
+    APP_CHILD_BIRTH=''
+    MANAGED_FROZEN=0
+    MANAGED_SLEEP_CYCLE=0
+    APP_SLEEP_COVER=0
+    close_display_ready_signal || return 1
+    rm -f "$LOCK_DIR/application-pid" "$LOCK_DIR/application-birth" "$LOCK_DIR/application-owned" "$LOCK_DIR/sleep-request" "$LOCK_DIR/resume-ready" "$LOCK_DIR/ordinary-exit" "$LOCK_DIR/state-open" "$LOCK_DIR/state-open.pending" "$LOCK_DIR/native-wifi-request" "$LOCK_DIR/native-quick-request" "$LOCK_DIR/native-return" "$LOCK_DIR/native-wifi-available" "$LOCK_DIR/native-quick-available" "$LOCK_DIR/managed-sleep-available" "$LOCK_DIR/managed-sleep-available.pending" "$LOCK_DIR/managed-sleep-request" "$LOCK_DIR/managed-sleep-request.pending" "$LOCK_DIR/managed-sleep-ready" "$LOCK_DIR/managed-sleep-ready.pending" "$LOCK_DIR/managed-cover-request" "$LOCK_DIR/managed-cover-request.pending" "$LOCK_DIR/managed-cover-ready" "$LOCK_DIR/managed-cover-ready.pending" "$LOCK_DIR/managed-wake-request" "$LOCK_DIR/managed-wake-request.pending" "$LOCK_DIR/managed-wake-ready" "$LOCK_DIR/managed-wake-ready.pending" "$LOCK_DIR/native-epdc-mode" "$LOCK_DIR/native-epdc-mode.pending" "$LOCK_DIR/native-portrait-calibration" "$LOCK_DIR/native-portrait-calibration.pending" "$LOCK_DIR/managed-native-epdc-mode" "$LOCK_DIR/managed-native-epdc-mode.pending" "$LOCK_DIR/managed-native-portrait-calibration" "$LOCK_DIR/managed-native-portrait-calibration.pending" "$LOCK_DIR/native-dark-target" "$LOCK_DIR/native-dark-target.pending" "$LOCK_DIR/display-ready" "$LOCK_DIR/display-ready.pending" "$LOCK_DIR/display-ready-signal"
+    # Retire the former system-theme handshake on every normal/cold start.
+    # App night mode never grants native IPC or window-manager ownership.
+    rm -f "$LOCK_DIR/native-theme-available" "$LOCK_DIR/native-theme-available.pending" "$LOCK_DIR/native-theme-request" "$LOCK_DIR/native-theme-request.pending" "$LOCK_DIR/native-theme-result" "$LOCK_DIR/native-theme-result.pending" "$LOCK_DIR/native-theme-ready" "$LOCK_DIR/native-theme-ready.pending" "$LOCK_DIR/native-theme-interrupt" "$LOCK_DIR/native-theme-interrupt.pending" "$LOCK_DIR/native-theme-portrait-calibration" "$LOCK_DIR/native-theme-portrait-calibration.pending"
+    printf '%s:%s\n' "$APP_GENERATION" "$LAUNCH_TOKEN" >"$LOCK_DIR/generation"
+    mkfifo "$LOCK_DIR/display-ready-signal" || return 1
+    { exec 8<>"$LOCK_DIR/display-ready-signal"; } || return 1
+    DISPLAY_READY_FD_OPEN=1
+    spawn_application_runner "$1" 0 closed 1
+}
+
+grant_application_display() {
+    [ "$APP_PHASE" = prewarming ] && [ -n "$APP_RUNNER_PID" ] || return 1
+    owned_child_is_running "$APP_RUNNER_PID" "$APP_RUNNER_BIRTH" "$$" || return 1
+    publish_native_epdc_mode native-epdc-mode
+    if ! publish_native_portrait_calibration native-portrait-calibration; then
+        launcher_log '%s\n' 'weread: Native portrait record publication failed; keeping fixed orientation.'
+    fi
+    printf '%s:%s:ready\n' "$APP_GENERATION" "$LAUNCH_TOKEN" >"$LOCK_DIR/display-ready.pending" || return 1
+    mv -f "$LOCK_DIR/display-ready.pending" "$LOCK_DIR/display-ready" || return 1
+    if [ "$DISPLAY_READY_FD_OPEN" -eq 1 ]; then
+        printf '1\n' >&8 2>/dev/null || :
+        close_display_ready_signal || :
+    fi
+    APP_PHASE=running
+    return 0
+}
+
 start_application() {
     APP_GENERATION=$((APP_GENERATION + 1))
     APP_PHASE=running
@@ -1996,7 +2057,8 @@ start_application() {
     MANAGED_FROZEN=0
     MANAGED_SLEEP_CYCLE=0
     APP_SLEEP_COVER=0
-    rm -f "$LOCK_DIR/application-pid" "$LOCK_DIR/application-birth" "$LOCK_DIR/application-owned" "$LOCK_DIR/sleep-request" "$LOCK_DIR/resume-ready" "$LOCK_DIR/ordinary-exit" "$LOCK_DIR/state-open" "$LOCK_DIR/state-open.pending" "$LOCK_DIR/native-wifi-request" "$LOCK_DIR/native-quick-request" "$LOCK_DIR/native-return" "$LOCK_DIR/native-wifi-available" "$LOCK_DIR/native-quick-available" "$LOCK_DIR/managed-sleep-available" "$LOCK_DIR/managed-sleep-available.pending" "$LOCK_DIR/managed-sleep-request" "$LOCK_DIR/managed-sleep-request.pending" "$LOCK_DIR/managed-sleep-ready" "$LOCK_DIR/managed-sleep-ready.pending" "$LOCK_DIR/managed-cover-request" "$LOCK_DIR/managed-cover-request.pending" "$LOCK_DIR/managed-cover-ready" "$LOCK_DIR/managed-cover-ready.pending" "$LOCK_DIR/managed-wake-request" "$LOCK_DIR/managed-wake-request.pending" "$LOCK_DIR/managed-wake-ready" "$LOCK_DIR/managed-wake-ready.pending" "$LOCK_DIR/native-epdc-mode" "$LOCK_DIR/native-epdc-mode.pending" "$LOCK_DIR/native-portrait-calibration" "$LOCK_DIR/native-portrait-calibration.pending" "$LOCK_DIR/managed-native-epdc-mode" "$LOCK_DIR/managed-native-epdc-mode.pending" "$LOCK_DIR/managed-native-portrait-calibration" "$LOCK_DIR/managed-native-portrait-calibration.pending" "$LOCK_DIR/native-dark-target" "$LOCK_DIR/native-dark-target.pending"
+    close_display_ready_signal || :
+    rm -f "$LOCK_DIR/application-pid" "$LOCK_DIR/application-birth" "$LOCK_DIR/application-owned" "$LOCK_DIR/sleep-request" "$LOCK_DIR/resume-ready" "$LOCK_DIR/ordinary-exit" "$LOCK_DIR/state-open" "$LOCK_DIR/state-open.pending" "$LOCK_DIR/native-wifi-request" "$LOCK_DIR/native-quick-request" "$LOCK_DIR/native-return" "$LOCK_DIR/native-wifi-available" "$LOCK_DIR/native-quick-available" "$LOCK_DIR/managed-sleep-available" "$LOCK_DIR/managed-sleep-available.pending" "$LOCK_DIR/managed-sleep-request" "$LOCK_DIR/managed-sleep-request.pending" "$LOCK_DIR/managed-sleep-ready" "$LOCK_DIR/managed-sleep-ready.pending" "$LOCK_DIR/managed-cover-request" "$LOCK_DIR/managed-cover-request.pending" "$LOCK_DIR/managed-cover-ready" "$LOCK_DIR/managed-cover-ready.pending" "$LOCK_DIR/managed-wake-request" "$LOCK_DIR/managed-wake-request.pending" "$LOCK_DIR/managed-wake-ready" "$LOCK_DIR/managed-wake-ready.pending" "$LOCK_DIR/native-epdc-mode" "$LOCK_DIR/native-epdc-mode.pending" "$LOCK_DIR/native-portrait-calibration" "$LOCK_DIR/native-portrait-calibration.pending" "$LOCK_DIR/managed-native-epdc-mode" "$LOCK_DIR/managed-native-epdc-mode.pending" "$LOCK_DIR/managed-native-portrait-calibration" "$LOCK_DIR/managed-native-portrait-calibration.pending" "$LOCK_DIR/native-dark-target" "$LOCK_DIR/native-dark-target.pending" "$LOCK_DIR/display-ready" "$LOCK_DIR/display-ready.pending" "$LOCK_DIR/display-ready-signal"
     printf '%s:%s\n' "$APP_GENERATION" "$LAUNCH_TOKEN" >"$LOCK_DIR/generation"
     publish_native_epdc_mode native-epdc-mode
     # Retire the former system-theme handshake on every normal/cold start.
@@ -2008,12 +2070,7 @@ start_application() {
     if [ "$APP_NATIVE_RETURN_INTENT" -eq 1 ]; then
         printf '%s:%s\n' "$APP_GENERATION" "$LAUNCH_TOKEN" >"$LOCK_DIR/native-return"
     fi
-    begin_owned_registration
-    run_application "$APP_GENERATION" "$1" "$APP_NATIVE_RETURN_INTENT" "$APP_NATIVE_RETURN_RESULT" 6>&- &
-    APP_RUNNER_PID=$!
-    APP_RUNNER_BIRTH=$(process_birth "$APP_RUNNER_PID" 2>/dev/null || :)
-    if [ -z "$APP_RUNNER_BIRTH" ]; then capture_runner_identity || :; fi
-    finish_owned_registration
+    spawn_application_runner "$1" "$APP_NATIVE_RETURN_INTENT" "$APP_NATIVE_RETURN_RESULT" 0
 }
 
 stop_application() {
@@ -2195,7 +2252,7 @@ observe_power() {
     # OutOfSS requests native screen-saver dismissal; ExitingSS completes it.
     # The child closes the duplicate FIFO descriptor and cannot exec liblipc
     # until Main has captured its original birth and live wrapper ancestry.
-    power_subscriber "$observer_owner" "$observer_owner_birth" "$WRAPPER_PID" "$WRAPPER_BIRTH" >"$LOCK_DIR/observer-events" 2>/dev/null 3>&- 4<&- 5>&- &
+    power_subscriber "$observer_owner" "$observer_owner_birth" "$WRAPPER_PID" "$WRAPPER_BIRTH" >"$LOCK_DIR/observer-events" 2>/dev/null 3>&- 4<&- 5>&- 8>&- &
     observer_child=$!
     if capture_wrapper_child_birth "$observer_child" 2>/dev/null; then
         observer_child_birth=$WRAPPER_CHILD_BIRTH
@@ -2303,7 +2360,7 @@ start_power_observer() {
     # capture. They preserve the first signal's original exit status.
     if capture_wrapper_identity && [ "$WRAPPER_PID" = "$$" ]; then
         POWER_OWNER_BIRTH=$WRAPPER_BIRTH
-        observe_power "$$" "$POWER_OWNER_BIRTH" &
+        observe_power "$$" "$POWER_OWNER_BIRTH" 8>&- &
         EVENT_SOURCE_PID=$!
         if capture_power_observer_identity; then
             managed_wait_budget 3
@@ -3195,6 +3252,7 @@ cleanup() {
     # Conditional calls suppress POSIX errexit inside a function. These helpers
     # use explicit ownership/permission gates, and each reports its own failure
     # after attempting independent child and record cleanup.
+    if ! close_display_ready_signal; then note_cleanup_failure 'display ready descriptor'; fi
     if ! stop_startup_snapshot_command; then note_cleanup_failure 'native snapshot helper'; fi
     if ! stop_native_theme_command; then note_cleanup_failure 'native theme helper'; fi
     if ! stop_wake_probe; then note_cleanup_failure 'wake probe'; fi
@@ -3221,7 +3279,7 @@ cleanup() {
     if ! rm -f "$LOCK_DIR/pid" "$LOCK_DIR/power-events" "$LOCK_DIR/nonce" "$LOCK_DIR/generation" "$LOCK_DIR/sleep-request" "$LOCK_DIR/resume-ready" "$LOCK_DIR/ordinary-exit" "$LOCK_DIR/state-open" "$LOCK_DIR/resume-ready.pending" "$LOCK_DIR/ordinary-exit.pending" "$LOCK_DIR/state-open.pending" "$LOCK_DIR/state-open.pending" "$LOCK_DIR/native-wifi-request" "$LOCK_DIR/native-quick-request" "$LOCK_DIR/native-wifi-request.pending" "$LOCK_DIR/native-quick-request.pending" "$LOCK_DIR/native-return" "$LOCK_DIR/native-wifi-available" "$LOCK_DIR/native-quick-available" "$LOCK_DIR/native-baseline" "$LOCK_DIR/native-current" "$LOCK_DIR/native-active-app" "$LOCK_DIR/native-active-view" "$LOCK_DIR/native-return-check" "$LOCK_DIR/application-birth" "$LOCK_DIR/application-owned" "$LOCK_DIR/managed-sleep-available" "$LOCK_DIR/managed-sleep-available.pending" "$LOCK_DIR/managed-sleep-request" "$LOCK_DIR/managed-sleep-request.pending" "$LOCK_DIR/managed-sleep-ready" "$LOCK_DIR/managed-sleep-ready.pending" "$LOCK_DIR/managed-cover-request" "$LOCK_DIR/managed-cover-request.pending" "$LOCK_DIR/managed-cover-ready" "$LOCK_DIR/managed-cover-ready.pending" "$LOCK_DIR/managed-wake-request" "$LOCK_DIR/managed-wake-request.pending" "$LOCK_DIR/managed-wake-ready" "$LOCK_DIR/managed-wake-ready.pending" "$LOCK_DIR/native-epdc-mode" "$LOCK_DIR/native-epdc-mode.pending" "$LOCK_DIR/native-portrait-calibration" "$LOCK_DIR/native-portrait-calibration.pending" "$LOCK_DIR/managed-native-epdc-mode" "$LOCK_DIR/managed-native-epdc-mode.pending" "$LOCK_DIR/managed-native-portrait-calibration" "$LOCK_DIR/managed-native-portrait-calibration.pending" "$LOCK_DIR/native-dark-target" "$LOCK_DIR/native-dark-target.pending" "$LOCK_DIR/native-theme-output" "$LOCK_DIR/native-theme-done" "$LOCK_DIR/native-theme-done.pending"; then
         note_cleanup_failure 'launcher records'
     fi
-    if ! rm -f "$LOCK_DIR/native-theme-go" "$LOCK_DIR/native-theme-go.pending" "$LOCK_DIR/native-portrait-step" "$LOCK_DIR/native-portrait-step.pending" "$LOCK_DIR/native-statusbar-seen" "$LOCK_DIR/native-snapshot-output" "$LOCK_DIR/native-snapshot-done" "$LOCK_DIR/native-snapshot-done.pending" "$LOCK_DIR/native-snapshot-go" "$LOCK_DIR/native-snapshot-go.pending"; then note_cleanup_failure 'native theme permission records'; fi
+    if ! rm -f "$LOCK_DIR/native-theme-go" "$LOCK_DIR/native-theme-go.pending" "$LOCK_DIR/native-portrait-step" "$LOCK_DIR/native-portrait-step.pending" "$LOCK_DIR/native-statusbar-seen" "$LOCK_DIR/native-snapshot-output" "$LOCK_DIR/native-snapshot-done" "$LOCK_DIR/native-snapshot-done.pending" "$LOCK_DIR/native-snapshot-go" "$LOCK_DIR/native-snapshot-go.pending" "$LOCK_DIR/display-ready" "$LOCK_DIR/display-ready.pending" "$LOCK_DIR/display-ready-signal"; then note_cleanup_failure 'native theme permission records'; fi
     if ! rm -f "$LOCK_DIR/wake-probe-child" "$LOCK_DIR/wake-probe-child.pending"; then note_cleanup_failure 'wake probe records'; fi
     if ! rm -f "$LOCK_DIR/native-theme-available" "$LOCK_DIR/native-theme-available.pending" "$LOCK_DIR/native-theme-request" "$LOCK_DIR/native-theme-request.pending" "$LOCK_DIR/native-theme-result" "$LOCK_DIR/native-theme-result.pending" "$LOCK_DIR/native-theme-ready" "$LOCK_DIR/native-theme-ready.pending" "$LOCK_DIR/native-theme-interrupt" "$LOCK_DIR/native-theme-interrupt.pending" "$LOCK_DIR/native-theme-power-epoch" "$LOCK_DIR/native-theme-power-epoch.pending" "$LOCK_DIR/native-theme-portrait-calibration" "$LOCK_DIR/native-theme-portrait-calibration.pending"; then note_cleanup_failure 'native theme handshake records'; fi
     if rmdir "$LOCK_DIR" 2>/dev/null; then
@@ -3310,12 +3368,12 @@ mkfifo "$LOCK_DIR/observer-events"
 # the supervisor waits for a successful, persistent application shutdown.
 exec 3<>"$LOCK_DIR/power-events"
 EVENT_FD_OPEN=1
-start_power_observer || fail 'Power observer startup failed before a proven subscription was permitted.'
-
 export WEREAD_HOME
+prewarm_application 0 || fail 'Application pre-display startup failed before display takeover.'
+start_power_observer || fail 'Power observer startup failed before a proven subscription was permitted.'
 configure_cover_sleep
 take_display
-start_application 0
+grant_application_display || fail 'The application exited before display ownership was ready.'
 
 while IFS= read -r power_event <&3; do
     # A full event FIFO can reject the watcher's nonblocking notification;

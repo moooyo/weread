@@ -31,6 +31,22 @@ pub fn startup_native_portrait_calibration() -> Option<NativePortraitCalibration
     }
 }
 
+/// Wait for launcher display ownership before touching the framebuffer, input
+/// devices, or writable application state during an overlapped cold start.
+pub fn wait_for_startup_display_ready(
+    stop_requested: &std::sync::atomic::AtomicBool,
+) -> bool {
+    #[cfg(any(all(feature = "kindle", target_os = "linux"), test))]
+    {
+        native_theme::wait_for_startup_display_ready(stop_requested)
+    }
+    #[cfg(not(any(all(feature = "kindle", target_os = "linux"), test)))]
+    {
+        let _ = stop_requested;
+        true
+    }
+}
+
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -158,6 +174,8 @@ pub trait DeviceControl: Send + Sync {
     fn native_output_inverted(&self) -> Option<bool> {
         None
     }
+    /// Refresh the launcher-observed startup output mode once display ownership is granted.
+    fn refresh_startup_native_output(&self) {}
     /// Permit reviewed framebuffer writes only for an explicitly scoped target.
     fn allows_framebuffer_night_mode(&self) -> bool {
         false
@@ -509,6 +527,11 @@ impl Platform {
         let sink = self.render_sink.lock().ok().and_then(|sink| sink.clone());
         sink.and_then(|sink| sink.native_output_inverted())
             .or_else(|| self.control.native_output_inverted())
+    }
+
+    /// Re-read launcher-published startup display compensation after display ownership is granted.
+    pub fn refresh_startup_native_output(&self) {
+        self.control.refresh_startup_native_output();
     }
 
     /// Update compensation from an authenticated observation, not a system write.

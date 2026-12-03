@@ -15,7 +15,7 @@ pub(super) struct NativeControl {
     get_property: Option<PathBuf>,
     set_property: Option<PathBuf>,
     native_viewport: (u32, u32),
-    native_output_inverse: Option<bool>,
+    native_output_inverse: std::sync::Mutex<Option<bool>>,
     framebuffer_night_mode_allowed: bool,
 }
 
@@ -47,11 +47,18 @@ impl NativeControl {
             native_viewport.1,
             experimental_display.as_deref().unwrap_or("nominal-design"),
         );
+        let deferred_display =
+            std::env::var("WEREAD_DISPLAY_READY_WAIT").ok().as_deref() == Some("1");
+        let native_output_inverse = if deferred_display {
+            None
+        } else {
+            super::native_theme::startup_native_output_inverted()
+        };
         Ok(Self {
             get_property: find_command("lipc-get-prop"),
             set_property: find_command("lipc-set-prop"),
             native_viewport,
-            native_output_inverse: super::native_theme::startup_native_output_inverted(),
+            native_output_inverse: std::sync::Mutex::new(native_output_inverse),
             framebuffer_night_mode_allowed: framebuffer_night_mode_allowed(profile, &firmware),
         })
     }
@@ -87,7 +94,13 @@ impl DeviceControl for NativeControl {
     }
 
     fn native_output_inverted(&self) -> Option<bool> {
-        self.native_output_inverse
+        *self.native_output_inverse.lock().ok()?
+    }
+
+    fn refresh_startup_native_output(&self) {
+        if let Ok(mut slot) = self.native_output_inverse.lock() {
+            *slot = super::native_theme::startup_native_output_inverted();
+        }
     }
 
     fn allows_framebuffer_night_mode(&self) -> bool {

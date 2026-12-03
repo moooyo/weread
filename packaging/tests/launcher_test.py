@@ -218,6 +218,20 @@ class LauncherLifecycleTests(unittest.TestCase):
             '    exit "$TEST_TERM_EXIT"\n'
             '}\n'
             'trap stop_app HUP INT TERM\n'
+            'if [ "${WEREAD_DISPLAY_READY_WAIT:-0}" = 1 ]; then\n'
+            '    if [ -n "${TEST_PREWARM_MARKER:-}" ]; then : >"$TEST_PREWARM_MARKER"; fi\n'
+            '    prewarm_expected="$WEREAD_LAUNCH_GENERATION:$WEREAD_LAUNCH_TOKEN:ready"\n'
+            '    prewarm_ready=0\n'
+            '    if [ -r "$WEREAD_LAUNCH_CONTEXT_DIR/display-ready" ] && [ "$(cat "$WEREAD_LAUNCH_CONTEXT_DIR/display-ready" 2>/dev/null || :)" = "$prewarm_expected" ]; then\n'
+            '        prewarm_ready=1\n'
+            '    elif [ -p "$WEREAD_LAUNCH_CONTEXT_DIR/display-ready-signal" ]; then\n'
+            '        IFS= read -r _prewarm_sig <"$WEREAD_LAUNCH_CONTEXT_DIR/display-ready-signal" || :\n'
+            '        if [ -r "$WEREAD_LAUNCH_CONTEXT_DIR/display-ready" ] && [ "$(cat "$WEREAD_LAUNCH_CONTEXT_DIR/display-ready" 2>/dev/null || :)" = "$prewarm_expected" ]; then\n'
+            '            prewarm_ready=1\n'
+            '        fi\n'
+            '    fi\n'
+            '    [ "$prewarm_ready" -eq 1 ] || exit 0\n'
+            'fi\n'
             'printf "%s\\n" "$@" >"$TEST_ARGS"\n'
             'printf "%s|%s" "$WEREAD_APPROVED_PROFILE" "$WEREAD_APPROVED_FIRMWARE" >"$TEST_APPROVAL"\n'
             'printf "%s" "${WEREAD_EXPERIMENTAL_DISPLAY-}" >"$TEST_DISPLAY"\n'
@@ -1274,6 +1288,43 @@ class LauncherLifecycleTests(unittest.TestCase):
                            signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
                 signal.signal(number, received)
 
+            if os.environ.get("WEREAD_DISPLAY_READY_WAIT") == "1":
+                prewarm_marker_path = os.environ.get("TEST_PREWARM_MARKER", "")
+                if prewarm_marker_path:
+                    Path(prewarm_marker_path).touch()
+                expected_ready = base + ":ready"
+                def display_granted():
+                    return read_marker("display-ready") == expected_ready
+                if not display_granted():
+                    import select as _select
+                    fifo_path = context / "display-ready-signal"
+                    if not fifo_path.exists():
+                        if not display_granted():
+                            sys.exit(0)
+                    else:
+                        fd = os.open(str(fifo_path), os.O_RDONLY | os.O_NONBLOCK)
+                        try:
+                            poller = _select.poll()
+                            poller.register(fd, _select.POLLIN)
+                            deadline = time.monotonic() + 15.0
+                            while not display_granted():
+                                if pending.intersection((signal.SIGTERM, signal.SIGINT, signal.SIGHUP)) or time.monotonic() >= deadline:
+                                    sys.exit(0)
+                                events = poller.poll(50)
+                                if events:
+                                    if display_granted():
+                                        break
+                                    _, mask = events[0]
+                                    if mask & (_select.POLLHUP | _select.POLLERR | _select.POLLNVAL):
+                                        sys.exit(0)
+                                    if mask & _select.POLLIN:
+                                        try:
+                                            os.read(fd, 64)
+                                        except BlockingIOError:
+                                            pass
+                        finally:
+                            os.close(fd)
+
             pid_file = Path(os.environ["TEST_MANAGED_PIDS"])
             if pid_file.exists():
                 for previous in pid_file.read_text().splitlines():
@@ -2019,6 +2070,52 @@ class LauncherLifecycleTests(unittest.TestCase):
         self.assertFalse((self.root / "lock").exists())
         self.assertIsNone(awesome.poll())
         self.assertNotEqual(self.process_state(awesome.pid), "T")
+
+    def test_pre_display_overlap_starts_app_before_take_display_and_gates_on_display_ready(self):
+        awesome = self.native_portrait_fixture()
+        self.frame_guard_fixture(TEST_FRAME_GUARD_SHARED_TRACE="1")
+        prewarm_marker = self.root / "prewarm-entered"
+        self.env["TEST_PREWARM_MARKER"] = str(prewarm_marker)
+        helper = self.home / "app" / "weread-native-query"
+        helper.write_text(textwrap.dedent(r'''
+            #!/usr/bin/env python3
+            import os
+            from pathlib import Path
+            import sys
+            import time
+
+            marker = Path(os.environ["TEST_PREWARM_MARKER"])
+            deadline = time.monotonic() + 2.0
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            if not marker.exists():
+                sys.stderr.write("weread did not start pre-display before startup snapshot\n")
+                raise SystemExit(2)
+            pid = os.environ["TEST_AWESOME_PID"]
+            sys.stdout.write(
+                f"wm_state=running\nwm_pids={pid}\ncover_sleep=1\nepdc=Y8INV\nportrait=D:1\n"
+            )
+            raise SystemExit(0)
+        ''').lstrip())
+        helper.chmod(0o755)
+
+        def drive(supervisor):
+            self.wait_for_managed_application()
+            self.wait_for_frame_guard(supervisor)
+            self.assertTrue(prewarm_marker.exists())
+            directory = self.root / "lock"
+            base = (directory / "generation").read_text().strip()
+            self.assertEqual((directory / "display-ready").read_text().strip(), base + ":ready")
+            self.assertEqual((directory / "native-epdc-mode").read_text().strip(), base + ":Y8INV")
+            self.assertEqual((directory / "native-portrait-calibration").read_text().strip(), base + ":D:1")
+            supervisor.send_signal(signal.SIGTERM)
+
+        status, _, error = self.run_launcher(drive)
+        self.assertEqual(status, 143, error)
+        self.assertEqual(self.starts(), ["0"])
+        self.assert_frame_guards_reaped(1)
+        self.assert_native_theme_restored(awesome)
+        self.assertFalse((self.root / "lock").exists())
 
     def native_portrait_capture_groups(self):
         groups = []
@@ -4330,7 +4427,7 @@ class LauncherLifecycleTests(unittest.TestCase):
         failed = self.root / "wm-stop-failed"
         self.env["TEST_WM_STOP_FAILED"] = str(failed)
         source = self.launcher.read_text()
-        anchor = "\ntake_display\nstart_application 0\n"
+        anchor = "\ntake_display\ngrant_application_display || fail 'The application exited before display ownership was ready.'\n"
         self.assertIn(anchor, source)
         replacement = textwrap.dedent(r'''
             kill() {
@@ -5321,6 +5418,9 @@ class LauncherLifecycleTests(unittest.TestCase):
         self.env["TEST_NORMAL_ENTRY_READY"] = str(self.root / "normal-entry-ready")
         self.script(
             self.home / "app" / "weread",
+            'if [ "${WEREAD_DISPLAY_READY_WAIT:-0}" = 1 ] && [ ! -r "$WEREAD_LAUNCH_CONTEXT_DIR/display-ready" ] && [ -p "$WEREAD_LAUNCH_CONTEXT_DIR/display-ready-signal" ]; then\n'
+            '    IFS= read -r _ <"$WEREAD_LAUNCH_CONTEXT_DIR/display-ready-signal" || :\n'
+            'fi\n'
             'printf "%s\\n" "fixture bootstrap" >&2\n'
             ': >"$TEST_NORMAL_ENTRY_READY"\n'
             'exit 0',
@@ -7103,7 +7203,7 @@ class LauncherLifecycleTests(unittest.TestCase):
         self.env.update(TEST_POWER_STARTUP_GATE=str(gate), TEST_POWER_OBSERVER_ACCEPTED=str(observer_ready))
         block = 'IFS= read -r fixture_release <"$TEST_POWER_STARTUP_GATE" || exit 1\n'
         subscriber = '            exec lipc-wait-event '
-        takeover = '\nexport WEREAD_HOME\nconfigure_cover_sleep\ntake_display\nstart_application 0\n'
+        takeover = "\nconfigure_cover_sleep\ntake_display\ngrant_application_display || fail 'The application exited before display ownership was ready.'\n"
         source = self.launcher.read_text()
         self.assertEqual(source.count(subscriber), 1)
         self.assertEqual(source.count(takeover), 1)
@@ -7367,8 +7467,6 @@ class LauncherLifecycleTests(unittest.TestCase):
         observed = []
         def drive(supervisor):
             self.wait_until(window.exists)
-            self.wait_for_power_observer(supervisor)
-            self.assertEqual(self.process_state(awesome.pid), "T", "The native input owner was not paused.")
             entry = json.loads(ready.read_text())
             observed.extend([
                 {"pid": entry["pid"], "birth": entry["birth"]},
@@ -7385,12 +7483,10 @@ class LauncherLifecycleTests(unittest.TestCase):
         import fcntl
         with lease.open("r+b") as file:
             fcntl.flock(file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        self.assert_power_observer_retired()
-        self.assert_native_theme_restored(awesome)
-        trace = self.trace()
-        self.assertEqual(trace.count("stop:statusbar"), 1)
-        self.assertEqual(trace.count("start:statusbar"), 1)
-        self.assertEqual(trace.count("xrefresh:"), 1)
+        self.assertFalse((self.root / "lock").exists())
+        self.assertIsNone(awesome.poll())
+        self.assertNotEqual(self.process_state(awesome.pid), "T")
+        self.assertEqual(self.trace(), [])
 
     def test_app_runner_fork_assignment_term_retires_the_initialized_input_owner(self):
         self.assert_app_assignment_signal(signal.SIGTERM)
@@ -7730,6 +7826,9 @@ class LauncherLifecycleTests(unittest.TestCase):
         )
         self.script(
             self.home / "app" / "weread",
+            'if [ "${WEREAD_DISPLAY_READY_WAIT:-0}" = 1 ] && [ ! -r "$WEREAD_LAUNCH_CONTEXT_DIR/display-ready" ] && [ -p "$WEREAD_LAUNCH_CONTEXT_DIR/display-ready-signal" ]; then\n'
+            '    IFS= read -r _ <"$WEREAD_LAUNCH_CONTEXT_DIR/display-ready-signal" || :\n'
+            'fi\n'
             'while [ ! -e "$TEST_EVENT_READY" ]; do sleep 0.01; done\n'
             'exit 0',
         )
