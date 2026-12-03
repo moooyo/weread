@@ -18,11 +18,17 @@ import re
 from collections import defaultdict, deque
 from pathlib import Path
 
+HOT_ROOT_PREFIXES = (
+    "InnerAppWindow",
+    "InnerLibraryScreen_root",
+    "InnerCoverArt_root",
+)
+
 COLD_SCREEN_TOKENS = (
     "ReaderScreen",
     "ReaderMenu",
     "ReaderContents",
-    "ReaderPrerenderWindow",
+    "InnerReaderPrerenderWindow",
     "ArticleScreen",
     "ArticleMenu",
     "StatisticsScreen",
@@ -67,26 +73,70 @@ COLD_SCREEN_TOKENS = (
     "Component_settingitem",
 )
 
+COLD_SLINT_TAIL_TOKENS = (
+    "ReaderScreen",
+    "ReaderMenu",
+    "ReaderContents",
+    "ReaderPrerenderWindow",
+    "ReaderModel",
+    "Article",
+    "Statistics",
+    "Settings",
+    "Search",
+    "Login",
+    "Detail",
+    "Publication",
+    "Sleep",
+    "TouchKeyboard",
+    "Thought",
+    "Selection",
+    "PageTurnChoices",
+    "DashedUnderline",
+    "Keycap",
+    "AuxiliaryModel",
+)
+
 COLD_SYMBOL_EXCLUDE = (
     "weread::app::reading",
     "weread::app::article",
     "weread::app::auxiliary",
     "weread::app::thoughts",
     "weread::app::book_images",
+    "weread::app::image_preparation",
+    "weread::app::image_processing",
+    "weread::app::image_raster",
+    "weread::app::underline_projection",
     "weread::app::sleep_screen",
     "weread::app::backend",
-    "weread::app::reporting",
     "weread::app::system_settings",
     "weread::app::managed_lifecycle",
-    "weread::reader",
+    "weread::app::managed_sleep",
+    "weread::reader::paginator",
+    "weread::reader::text",
+    "weread::reader::markdown",
     "weread::article",
+    "weread::statistics",
+    "weread::demo",
+    "weread::download_diagnostics",
     "weread::epub",
     "weread::import",
+    "weread::app::reporting",
+    "weread::jobs",
+    "weread::capture_window",
     "weread::source::client",
     "weread::source::content",
     "weread::source::report",
-    "weread::jobs",
     "weread::book_assets",
+    "weread::store::chapter_state",
+    "i_slint_core::accessibility",
+    "i_slint_renderer_software::path",
+    "skrifa::outline::glyf",
+    "skrifa::outline::autohint",
+    "skrifa::outline::varc",
+    "zeno::stroke",
+    "zeno::path_data",
+    "sqlite3Fts",
+    "sqlite3Rtree",
     "reqwest",
     "hyper",
     "rustls",
@@ -107,6 +157,7 @@ COLD_SYMBOL_EXCLUDE = (
     "zlib_rs",
     "zune_jpeg",
     "gif::",
+    "weezl::",
     "image_webp",
     "moxcms",
     "png::",
@@ -116,13 +167,15 @@ COLD_SYMBOL_EXCLUDE = (
     "accessible_string_property",
     "accessibility_action",
     "supported_accessibility_actions",
-    "backtrace",
+    "backtrace_rs",
+    "std::backtrace::",
     "gimli",
     "addr2line",
     "object::",
     "core::fmt::float",
     "core::num::flt2dec",
     "core::num::dec2flt",
+    "core::slice::sort::stable",
     "drop_in_place",
     "Debug>::fmt",
     "Display>::fmt",
@@ -135,6 +188,43 @@ INNER_BLOCK_RE = re.compile(
     r"(?m)^[ \t]*(?:struct|impl(?:\s*<[^>]*>)?(?:\s+[\w:<>]+\s+for)?)\s+(Inner[A-Za-z0-9_]+)"
 )
 INNER_IDENT_RE = re.compile(r"\bInner[A-Za-z0-9_]+\b")
+SLINT_MOD_PREFIX_RE = re.compile(r"slint_generated[A-Za-z0-9_]+::")
+
+
+def is_hot_root_inner(name: str) -> bool:
+    return any(
+        name == prefix or name.startswith(prefix + "_")
+        for prefix in HOT_ROOT_PREFIXES
+    )
+
+
+def extract_brace_block(text: str, start: int) -> str:
+    """Return the exact balanced `{ ... }` block starting at or after `start`."""
+    brace = text.find("{", start)
+    if brace == -1:
+        return ""
+    depth = 0
+    in_str = False
+    escape = False
+    for idx in range(brace, len(text)):
+        ch = text[idx]
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start : idx + 1]
+    return text[start:]
 
 
 def collect_hot_slint_inners(app_rs: Path) -> set[str]:
@@ -144,19 +234,17 @@ def collect_hot_slint_inners(app_rs: Path) -> set[str]:
     refs: dict[str, set[str]] = defaultdict(set)
     bodies: dict[str, list[str]] = defaultdict(list)
 
-    for idx, match in enumerate(matches):
+    for match in matches:
         owner = match.group(1)
         all_inners.add(owner)
-        start = match.start()
-        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
-        body = text[start:end]
+        body = extract_brace_block(text, match.start())
         bodies[owner].append(body)
         for ref in INNER_IDENT_RE.findall(body):
             if ref != owner:
                 refs[owner].add(ref)
 
     def is_cold(name: str) -> bool:
-        if name in ("InnerAppWindow", "InnerLibraryScreen_root", "InnerCoverArt_root"):
+        if is_hot_root_inner(name):
             return False
         low = name.lower()
         if any(tok.lower() in low for tok in COLD_SCREEN_TOKENS):
@@ -166,8 +254,8 @@ def collect_hot_slint_inners(app_rs: Path) -> set[str]:
 
     hot: set[str] = set()
     queue: deque[str] = deque()
-    for root in ("InnerAppWindow", "InnerLibraryScreen_root", "InnerCoverArt_root"):
-        if root in all_inners:
+    for root in sorted(all_inners):
+        if is_hot_root_inner(root):
             hot.add(root)
             queue.append(root)
     while queue:
@@ -237,25 +325,25 @@ def classify_startup_phase(
     ndm = normalize_demangled(demangled)
 
     if "slint_generated" in demangled:
-        match = INNER_IDENT_RE.search(demangled)
-        if match:
-            return 3 if match.group(0) in hot_inners else None
-        if any(
-            cold in demangled
-            for cold in (
-                "Reader",
-                "Article",
-                "Statistics",
-                "Settings",
-                "Search",
-                "Login",
-                "Detail",
-                "Publication",
-                "Sleep",
-            )
-        ):
+        tail = SLINT_MOD_PREFIX_RE.sub("", demangled)
+        if "i_slint_core::model::repeater::Conditional<" in demangled:
+            return 30
+        inners = INNER_IDENT_RE.findall(tail)
+        if inners:
+            if all(inner in hot_inners for inner in inners):
+                if any(inner == "InnerAppWindow" for inner in inners):
+                    return 30
+                return 31
+            # AppWindow::new() initializes every global Inner*Model struct once.
+            if all(
+                inner in hot_inners or inner.endswith("Model")
+                for inner in inners
+            ) and ("::init" in tail or "::new" in tail):
+                return 30
             return None
-        return 3
+        if any(cold in tail for cold in COLD_SLINT_TAIL_TOKENS):
+            return None
+        return 30
 
     if (
         "libc.a" in obj
@@ -277,98 +365,175 @@ def classify_startup_phase(
             "std::sync",
             "std::ffi",
             "std::time",
+            "std::collections",
+            "std::hash",
+            "std::panicking",
+            "std::process",
+            "std::os::",
+            "std::cell",
+            "std::ptr",
+            "std::mem",
+            "std::fmt",
             "alloc::raw_vec",
             "alloc::vec",
             "alloc::alloc",
             "alloc::string",
             "alloc::sync",
             "alloc::rc",
+            "alloc::collections",
+            "alloc::boxed",
+            "alloc::slice",
+            "alloc::fmt",
             "core::slice::",
             "core::str::",
+            "core::ptr::",
+            "core::mem::",
+            "core::ops::",
+            "core::iter::",
+            "core::option::",
+            "core::result::",
+            "core::hash::",
+            "core::fmt::",
+            "core::num::",
+            "core::char::",
+            "core::unicode::",
+            "core::cell::",
+            "core::cmp::",
+            "core::panicking::",
+            "core::array::",
+            "core::ascii::",
         )
     ):
-        return 1
-    if ndm.startswith(
+        return 10
+    if "slint_backend_kindle::" in demangled or ndm.startswith(
         (
             "weread::main",
+            "weread::run",
+            "weread::Arguments",
+            "weread::BundledFonts",
+            "weread::initialize_startup_fonts",
+            "weread::load_custom_fonts",
+            "weread::install_shutdown_signals",
+            "weread::default_data_dir",
+            "weread::startup_mark",
+            "weread::StartupLibraryFrame",
+            "weread::font_budget",
+            "weread::glyph_budget",
+            "weread::glyph_cff",
+            "weread::input",
+            "weread::domain",
+            "weread::session",
+            "weread::ui::",
             "clap",
+            "anstyle",
             "weread::platform",
             "weread::preferences",
             "weread::diagnostics",
             "slint_backend_kindle",
+            "linux_raw_sys",
+            "rustix::",
+            "nix::",
+            "libc::",
+            "memmap2::",
+            "bytemuck::",
+            "bitflags::",
             "log::",
         )
     ):
-        return 2
-    if ndm.startswith(
+        return 20
+    if (
+        "i_slint_renderer_software::" in demangled
+        or "i_slint_core::textlayout::" in demangled
+        or ndm.startswith(
+            (
+                "i_slint_renderer_software",
+                "i_slint_core::textlayout",
+                "parley::",
+                "harfrust::",
+                "skrifa::",
+                "read_fonts::",
+                "font_types::",
+                "icu_",
+                "swash::",
+                "zeno::",
+                "clru::",
+                "hashbrown::",
+                "unicode_bidi::",
+                "unicode_linebreak::",
+                "unicode_script::",
+                "unicode_properties::",
+                "unicode_segmentation::",
+                "yazi::",
+                "zune_inflate::",
+                "ahash::",
+                "foldhash::",
+                "siphasher::",
+            )
+        )
+    ):
+        return 60
+    if "i_slint_core::" in demangled or "i_slint_common::" in demangled or ndm.startswith(
         (
-            "i_slint_core::window",
-            "i_slint_core::properties",
-            "i_slint_core::item",
-            "i_slint_core::model",
-            "i_slint_core::layout",
-            "i_slint_core::graphics::image",
-            "i_slint_core::lengths",
-            "i_slint_core::string",
-            "i_slint_core::sharedvector",
-            "i_slint_core::slice",
-            "i_slint_core::context",
-            "i_slint_core::timers",
+            "i_slint_core",
+            "i_slint_common",
             "slint::",
             "taffy::",
             "vtable::",
             "once_cell::",
             "pin_weak::",
+            "euclid::",
+            "rgb::",
+            "const_field_offset::",
+            "field_offset::",
+            "scoped_tls_hkt::",
+            "slab::",
+            "smallvec::",
+            "tinyvec::",
         )
     ):
-        return 3
-    if ndm.startswith(
-        (
-            "weread::glyph_cache",
-            "weread::cache",
-            "weread::app::library",
-            "weread::app::App",
-            "weread::app::Startup",
-            "weread::app::lighting",
-            "weread::i18n",
-            "sha2::",
-            "fontique::",
-            "owned_ttf_parser::",
-            "ttf_parser::",
+        return 32
+    if (
+        "weread::app::" in demangled
+        or mangled in ("K256", "K512")
+        or ndm.startswith(
+            (
+                "weread::glyph_cache",
+                "weread::cache",
+                "weread::app",
+                "weread::reader::layout_budget",
+                "weread::i18n",
+                "sha2::",
+                "fontique::",
+                "owned_ttf_parser::",
+                "ttf_parser::",
+            )
         )
     ):
-        return 4
+        return 40
     if (
         "libsqlite3" in obj
         or demangled.startswith("sqlite3")
         or ndm.startswith(
             (
                 "rusqlite::",
+                "fallible_iterator::",
+                "fallible_streaming_iterator::",
                 "weread::store",
                 "serde_json::",
-                "tokio::runtime",
+                "serde_core::",
+                "serde::",
+                "itoa::",
+                "ryu::",
+                "tokio::runtime::builder",
+                "tokio::runtime::context",
+                "tokio::runtime::handle",
+                "tokio::runtime::scheduler",
                 "mio::",
                 "parking_lot",
             )
         )
     ):
-        return 5
-    if ndm.startswith(
-        (
-            "i_slint_renderer_software",
-            "i_slint_core::textlayout",
-            "parley::",
-            "harfrust::",
-            "skrifa::",
-            "read_fonts::",
-            "icu_",
-            "swash::",
-            "zeno::",
-            "clru::",
-            "hashbrown::",
-        )
-    ):
-        return 6
+        return 50
     return None
 
 

@@ -438,15 +438,22 @@ static int window_fullscreen(struct guard *guard) {
         api_XTranslateCoordinates(guard->display, guard->window, guard->root, 0, 0, &x, &y, &child) &&
         x == 0 && y == 0 && !x_error;
 }
-static int drain_x_events(struct guard *guard) {
+static int drain_x_events_flags(struct guard *guard, int *saw_layout_event) {
     while (api_XPending(guard->display) && !stopping) {
         XEvent event;
         api_XNextEvent(guard->display, &event);
         if (event.type == DestroyNotify && event.xdestroywindow.window == guard->window) {
             return report("native guard window was destroyed");
         }
+        if (saw_layout_event &&
+            (event.type == MapNotify || event.type == ConfigureNotify)) {
+            *saw_layout_event = 1;
+        }
     }
     return x_error ? -1 : 0;
+}
+static int drain_x_events(struct guard *guard) {
+    return drain_x_events_flags(guard, NULL);
 }
 static int owned_surface_is_topmost(struct guard *guard) {
     Window surface = guard->window;
@@ -632,11 +639,40 @@ static int create_window(struct guard *guard) {
     api_XSetWMHints(guard->display, guard->window, &hints);
     api_XMapWindow(guard->display, guard->window);
     api_XSync(guard->display, False);
-    struct timespec tick = { .tv_sec = 0, .tv_nsec = 20000000 };
-    for (unsigned checks = 0; checks < 100 && !stopping; ++checks) {
-        if (!owner_current(guard) || drain_x_events(guard)) { return -1; }
-        if (window_fullscreen(guard) && owned_surface_is_topmost(guard)) { return 0; }
-        nanosleep(&tick, NULL);
+    struct timespec start = {0};
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    int64_t start_ms = (int64_t)start.tv_sec * 1000 + start.tv_nsec / 1000000;
+    int64_t deadline_ms = start_ms + 2000;
+    int64_t next_probe_ms = start_ms;
+    struct pollfd xfd = { .fd = api_XConnectionNumber(guard->display), .events = POLLIN };
+    while (!stopping) {
+        int saw_layout = 0;
+        if (!owner_current(guard) || drain_x_events_flags(guard, &saw_layout)) { return -1; }
+        struct timespec now = {0};
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        int64_t now_ms = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+        if (saw_layout || now_ms >= next_probe_ms) {
+            if (window_fullscreen(guard) && owned_surface_is_topmost(guard)) {
+                return 0;
+            }
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            now_ms = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+            next_probe_ms = now_ms + 10;
+        }
+        int64_t remaining_ms = deadline_ms - now_ms;
+        if (remaining_ms <= 0) { break; }
+        if (api_XPending(guard->display)) { continue; }
+        int64_t until_probe_ms = next_probe_ms - now_ms;
+        if (until_probe_ms < 1) { until_probe_ms = 1; }
+        int64_t wait_ms = remaining_ms < until_probe_ms ? remaining_ms : until_probe_ms;
+        int ready = poll(&xfd, 1, (int)wait_ms);
+        if (ready < 0) {
+            if (errno == EINTR) { continue; }
+            return -1;
+        }
+        if (ready > 0 && (xfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+            return report("native X connection closed before guard confirmation");
+        }
     }
     return report("native guard window was not confirmed fullscreen");
 }
