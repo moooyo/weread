@@ -22,9 +22,6 @@ startup-orientation-reconcile = ["startup-orientation-reuse"]
 slint = { version = "=1.17.1", default-features = false, features = ["compat-1-2", "std", "renderer-software", "software-renderer-path"] }
 libc = "0.2"
 log = "0.4"
-# Match Slint 1.17.1's actual fontique and usvg/resvg fontdb versions. Enabling
-# dlopen on that same fontique instance avoids a link-time libfontconfig
-# requirement. Direct declarations do not disable transitive default features;
-# fontdb's optional fontconfig parser is implemented in Rust.
+# Match Slint 1.17.1's actual fontique version. Enabling dlopen on that same
+# fontique instance avoids a link-time libfontconfig requirement.
 fontique = { version = "0.10", default-features = false, features = ["std", "fontconfig-dlopen"] }
-fontdb = { version = "0.23", default-features = false, features = ["std", "fs", "memmap"] }

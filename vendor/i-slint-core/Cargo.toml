@@ -84,7 +84,6 @@ std = [
     "once_cell/std",
     "dep:web-time",
     "image-decoders",
-    "svg",
     "path",
     "raw-window-handle-06?/std",
     "chrono/std",
