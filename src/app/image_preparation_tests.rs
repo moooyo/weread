@@ -520,3 +520,47 @@ fn a_closed_result_receiver_still_notifies_and_does_not_panic_the_worker() -> Re
     assert_eq!(registry.live_metadata(), 0);
     Ok(())
 }
+
+#[test]
+fn prefetch_caches_two_bounded_scenes_and_promotes_on_foreground_request() -> Result<()> {
+    let budget = LayoutBudget::default();
+    let registry = LayoutModelRegistry::default();
+    let mut state = ImagePreparationState::default();
+
+    for key in ["page-1", "page-2", "page-3"] {
+        let mut scene = request(key, &budget);
+        scene.registration = registry.register(64)?;
+        assert!(state.prefetch_with(scene, |_, _, _| Ok(Vec::new()))?);
+        while state.busy() {
+            let _ = state.poll_outcome()?;
+            thread::yield_now();
+        }
+    }
+    // Bounded to MAX_PREFETCHED_SCENES (=2): page-1 evicted, page-2 & page-3 retained.
+    assert!(state.prepared_for_key("page-1").is_none());
+    assert!(state.prepared_for_key("page-2").is_some());
+    assert!(state.prepared_for_key("page-3").is_some());
+
+    // cancel_current retains prefetched scenes for adjacent text->image turns.
+    state.cancel_current();
+    assert!(state.prepared_for_key("page-2").is_some());
+    assert!(state.prepared_for_key("page-3").is_some());
+
+    // Foreground request promotes page-2 directly without starting a worker.
+    let started_before = state.stats().started;
+    let mut fg = request("page-2", &budget);
+    fg.registration = registry.register(64)?;
+    let promoted = state.request_with(fg, |_, _, _| panic!("must not spawn worker on prefetch hit"))?;
+    assert!(promoted.is_some());
+    assert_eq!(state.stats().started, started_before);
+
+    // Full cancel clears both current ready and prefetched scenes; dropping the
+    // caller's Rc releases the last admitted pixel owner.
+    state.cancel();
+    assert!(state.prepared_for_key("page-2").is_none());
+    assert!(state.prepared_for_key("page-3").is_none());
+    drop(promoted);
+    assert_eq!(budget.usage().live_metadata, 0);
+    assert_eq!(registry.live_metadata(), 0);
+    Ok(())
+}

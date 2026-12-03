@@ -14,6 +14,15 @@ pub(super) struct ReaderImageSnapshot {
     _layout: LayoutLease,
 }
 
+pub(super) enum PrerenderImageScene {
+    Ready {
+        rows: ModelRc<ReaderImage>,
+        hardware_y4_regions: Vec<crate::platform::ImageRegion>,
+    },
+    Preparing,
+    Unavailable,
+}
+
 impl App {
     /// One aligned operation-local verification result. No payload or verified
     /// path is retained in App after its caller finishes this operation.
@@ -155,9 +164,9 @@ impl App {
 
     /// Read rendered image geometry from the same paginator that owns text anchors.
     pub(super) fn render_reader_images(&mut self) -> Result<()> {
-        let Some(ui) = self.ui.upgrade() else {
+        if self.ui.upgrade().is_none() {
             return Ok(());
-        };
+        }
         let budget = LayoutBudget::default();
         let _old = budget.hold(self.retained_layout_metadata()?)?;
         let images = self.prepare_reader_image_rows(&budget)?;
@@ -218,7 +227,7 @@ impl App {
                 .to_be_bytes(),
         );
         let Some(snapshot) = snapshot else {
-            self.image_processing.preparation.borrow_mut().cancel();
+            self.cancel_current_image_preparation();
             let rows = self.admitted_view_model(images, budget)?;
             return self.prepared_reader_scene(
                 rows.clone(),
@@ -405,6 +414,168 @@ impl App {
         self.prepared_reader_scene(
             primary, software, requested, effective, regions, identity, budget,
         )
+    }
+
+    /// Build or asynchronously pre-decode the image rows for an adjacent reader
+    /// page so Stage 1 eliminates the placeholder frame and Stage 2 can render
+    /// the illustration page offscreen via `ReaderPrerenderWindow`.
+    pub(super) fn prepare_adjacent_reader_page_images_for_prerender(
+        &self,
+        book_id: &str,
+        chapter_index: u32,
+        page_index: usize,
+        placed_images: &[crate::reader::PlacedImage],
+        budget: &LayoutBudget,
+    ) -> Result<PrerenderImageScene> {
+        if placed_images.is_empty() {
+            return Ok(PrerenderImageScene::Ready {
+                rows: ModelRc::default(),
+                hardware_y4_regions: Vec::new(),
+            });
+        }
+        let Some(snapshot) = self.reader_image_snapshot_for(book_id, chapter_index, budget)? else {
+            return Ok(PrerenderImageScene::Unavailable);
+        };
+        let (requested, effective) = self.image_processing_choices();
+        let hardware = effective == crate::preferences::ImageDithering::Hardware;
+        let (viewport, scale) = self.image_viewport();
+        let _raster = super::image_raster::RasterBudget::new(viewport)?;
+        let show_heading = page_index == 0;
+
+        let mut identity = sha2::Sha256::new();
+        use sha2::Digest;
+        identity.update((book_id.len() as u64).to_be_bytes());
+        identity.update(book_id.as_bytes());
+        identity.update(chapter_index.to_be_bytes());
+        identity.update(self.jobs.account_epoch().to_be_bytes());
+        identity.update(viewport.0.to_be_bytes());
+        identity.update(viewport.1.to_be_bytes());
+        identity.update(scale.to_bits().to_be_bytes());
+        identity.update(requested.as_str().as_bytes());
+        identity.update(page_index.to_be_bytes());
+        identity.update(snapshot.manifest.chapter_uid.as_bytes());
+        identity.update(snapshot.manifest.text_sha256.as_bytes());
+
+        let mut requests = Vec::with_capacity(placed_images.len());
+        let mut valid_entries = Vec::with_capacity(placed_images.len());
+        for placed in placed_images {
+            let Some((index, image)) = snapshot
+                .manifest
+                .images
+                .iter()
+                .enumerate()
+                .find(|(_, image)| image.id == placed.id && image.anchor.is_some())
+            else {
+                continue;
+            };
+            if !valid_placement(placed.y, placed.width, placed.height) {
+                continue;
+            }
+            // Only prerender when every placed image on the target page is
+            // locally cached; undownloaded placeholders stay on Route A.
+            let Some(path) = snapshot.paths[index].as_ref() else {
+                return Ok(PrerenderImageScene::Unavailable);
+            };
+            let row = ReaderImage {
+                y: placed.y,
+                width: placed.width,
+                height: placed.height,
+                ..Default::default()
+            };
+            let (frame, clip) = self.reader_image_box_for_heading(&row, show_heading);
+            identity.update((image.id.len() as u64).to_be_bytes());
+            identity.update(image.id.as_bytes());
+            identity.update(image.asset_id.as_deref().unwrap_or("").as_bytes());
+            for value in [
+                frame.0, frame.1, frame.2, frame.3, clip.0, clip.1, clip.2, clip.3,
+            ] {
+                identity.update(value.to_bits().to_be_bytes());
+            }
+            let target = (
+                (frame.2 * scale).round().max(1.0) as u32,
+                (frame.3 * scale).round().max(1.0) as u32,
+            );
+            let encoded_path = path.as_os_str().as_encoded_bytes();
+            budget.work(encoded_path.len())?;
+            identity.update((encoded_path.len() as u64).to_be_bytes());
+            identity.update(encoded_path);
+            requests.push(super::image_raster::PictureRequest {
+                path: path.clone(),
+                frame: target,
+                fit: super::image_raster::PictureFit::Contain,
+                method: requested,
+            });
+            valid_entries.push((placed, image, frame, clip));
+        }
+
+        if valid_entries.is_empty() {
+            return Ok(PrerenderImageScene::Ready {
+                rows: ModelRc::default(),
+                hardware_y4_regions: Vec::new(),
+            });
+        }
+
+        let identity = hex::encode(identity.finalize());
+        let Some(prepared) = self.prepared_image_scene_for_key(&identity) else {
+            // Stage 1: kick off background pre-decode without redrawing current page.
+            let _ = self.prefetch_image_scene_pixels(identity, viewport, requests, budget)?;
+            return Ok(PrerenderImageScene::Preparing);
+        };
+        if prepared.len() != valid_entries.len() {
+            return Ok(PrerenderImageScene::Unavailable);
+        }
+
+        let mut primary_rows = Vec::with_capacity(valid_entries.len());
+        let mut software_rows = Vec::with_capacity(if hardware { valid_entries.len() } else { 0 });
+        let mut regions = Vec::new();
+        let mut clean = true;
+
+        for (index, (placed, image, frame, clip)) in valid_entries.into_iter().enumerate() {
+            let picture = prepared[index].clone().into_picture();
+            let row = ReaderImage {
+                y: placed.y,
+                width: placed.width,
+                height: placed.height,
+                loaded: true,
+                preparing: false,
+                picture: picture.primary,
+                id: image.id.clone().into(),
+                caption: image.caption.clone().into(),
+            };
+            if hardware {
+                let ratio = (frame.2 / f64::from(picture.dimensions.0))
+                    .min(frame.3 / f64::from(picture.dimensions.1));
+                let width = f64::from(picture.dimensions.0) * ratio;
+                let height = f64::from(picture.dimensions.1) * ratio;
+                let actual = (
+                    frame.0 + (frame.2 - width) / 2.0,
+                    frame.1 + (frame.3 - height) / 2.0,
+                    width,
+                    height,
+                );
+                if let Some(region) = super::image_processing::clean_region(actual, clip, scale) {
+                    regions.push(region);
+                } else {
+                    clean = false;
+                }
+                let mut sw = row.clone();
+                sw.picture = picture.software;
+                software_rows.push(sw);
+            }
+            primary_rows.push(row);
+        }
+
+        let use_hardware = hardware && clean && self.platform.hardware_y4_available();
+        let chosen = if hardware && !use_hardware {
+            regions.clear();
+            software_rows
+        } else {
+            primary_rows
+        };
+        Ok(PrerenderImageScene::Ready {
+            rows: ModelRc::new(slint::VecModel::from(chosen)),
+            hardware_y4_regions: regions,
+        })
     }
 
     pub(super) fn load_reader_image(&mut self, id: &str) -> Result<()> {

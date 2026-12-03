@@ -1039,21 +1039,48 @@ impl App {
         }
         if section == "shell" && action == "shell.image-preparation-ready" {
             let started = Instant::now();
-            let changed = self.poll_image_preparation()?;
-            if changed && matches!(self.route, Route::Reader(..) | Route::Article(_)) {
-                self.render()?;
-                // A reply can arrive just before the worker's exit flag. Give
-                // that join boundary one deferred retry, never a polling loop.
-                if value == "1" && self.image_preparation_busy() {
-                    let weak = self.ui.clone();
-                    slint::Timer::single_shot(Duration::from_millis(1), move || {
-                        if let Some(ui) = weak.upgrade() {
-                            ui.global::<ShellModel>()
-                                .invoke_event("shell.image-preparation-ready".into(), "0".into());
+            match self.poll_image_preparation_outcome()? {
+                image_preparation::ImagePreparationPoll::CurrentChanged => {
+                    if matches!(self.route, Route::Reader(..) | Route::Article(_)) {
+                        self.render()?;
+                        // A reply can arrive just before the worker's exit flag. Give
+                        // that join boundary one deferred retry, never a polling loop.
+                        if value == "1" && self.image_preparation_busy() {
+                            let weak = self.ui.clone();
+                            slint::Timer::single_shot(Duration::from_millis(1), move || {
+                                if let Some(ui) = weak.upgrade() {
+                                    ui.global::<ShellModel>().invoke_event(
+                                        "shell.image-preparation-ready".into(),
+                                        "0".into(),
+                                    );
+                                }
+                            });
                         }
-                    });
+                        self.record_image_preparation_wake(started.elapsed());
+                    }
                 }
-                self.record_image_preparation_wake(started.elapsed());
+                image_preparation::ImagePreparationPoll::PrefetchReady => {
+                    if matches!(self.route, Route::Reader(..)) {
+                        if self.image_preparation_busy() {
+                            let weak = self.ui.clone();
+                            slint::Timer::single_shot(Duration::from_millis(1), move || {
+                                if let Some(ui) = weak.upgrade() {
+                                    ui.global::<ShellModel>().invoke_event(
+                                        "shell.image-preparation-ready".into(),
+                                        "prefetch-retry".into(),
+                                    );
+                                }
+                            });
+                        } else if self.reader.last_turn_direction < 0 {
+                            if !self.poll_reader_prerender_prev_page() {
+                                let _ = self.poll_reader_prerender_next_page();
+                            }
+                        } else if !self.poll_reader_prerender_next_page() {
+                            let _ = self.poll_reader_prerender_prev_page();
+                        }
+                    }
+                }
+                image_preparation::ImagePreparationPoll::Idle => {}
             }
             return Ok(());
         }

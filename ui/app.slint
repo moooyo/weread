@@ -3,7 +3,7 @@ import { Strings } from "strings.slint";
 import { ActionButton, IconButton, Icon, RadioChoiceRow, ProgressTrack, PressArea, Toast } from "widgets.slint";
 import { LibraryScreen, LibraryModel, DetailScreen, DetailModel } from "bookstore.slint";
 import { LoginScreen, LoginModel, SearchScreen, SearchModel } from "auth.slint";
-import { ReaderScreen, ReaderModel, ReaderLine, DashedUnderline, ArticleScreen, ArticleModel } from "reader.slint";
+import { ReaderScreen, ReaderModel, ReaderLine, ReaderImage, DashedUnderline, ArticleScreen, ArticleModel } from "reader.slint";
 import { PublicationScreen, StatisticsScreen, SettingsScreen, AuxiliaryModel } from "auxiliary.slint";
 import { SleepScreen, SleepScreenModel } from "sleep-screen.slint";
 
@@ -256,6 +256,7 @@ export component ReaderPrerenderWindow inherits Window {
     in property <string> access-label;
     in property <string> footer;
     in property <[ReaderLine]> lines;
+    in property <[ReaderImage]> images;
     background: Theme.paper;
     default-font-family: root.ui-font;
     default-font-size: 18px;
@@ -341,6 +342,37 @@ export component ReaderPrerenderWindow inherits Window {
                         horizontal-alignment: right;
                         color: Theme.secondary;
                     }
+                }
+            }
+        }
+        Rectangle {
+            x: root.margin * 1px;
+            y: root.body-top;
+            width: parent.width - root.margin * 2px;
+            height: parent.height - root.body-top - 48px;
+            clip: true;
+            for picture in root.images: Rectangle {
+                x: (parent.width - self.width) / 2;
+                y: picture.y * 1px;
+                width: min(parent.width, picture.width * 1px);
+                height: picture.height * 1px;
+                if picture.loaded: Image {
+                    x: 0px; y: 0px;
+                    width: parent.width;
+                    height: max(1px, parent.height - 24px);
+                    source: picture.picture;
+                    image-fit: contain;
+                }
+                Text {
+                    x: 0px; y: max(0px, parent.height - 24px);
+                    width: parent.width; height: 24px;
+                    text: picture.caption;
+                    font-family: root.ui-font;
+                    font-size: 14px;
+                    color: Theme.secondary;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    overflow: elide;
                 }
             }
         }

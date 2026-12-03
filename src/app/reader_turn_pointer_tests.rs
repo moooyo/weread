@@ -806,3 +806,219 @@ fn prerendered_next_page_queues_fast_frame_and_commits_position_after_present() 
     .join()
     .unwrap()
 }
+
+#[test]
+fn inline_illustration_pages_predecode_and_use_route_b_with_hardware_y4_regions() -> Result<()> {
+    use crate::platform::{FrameRenderSpec, ImageRegion, PreRenderedGrayFrame, RenderSink};
+    use crate::preferences::ImageDithering;
+    use crate::source::images::{DownloadedChapterImages, ImageAsset};
+    use sha2::{Digest, Sha256};
+    use std::sync::Mutex;
+
+    struct ImageFastRenderSink {
+        spec: FrameRenderSpec,
+        queued: Mutex<Vec<PreRenderedGrayFrame>>,
+        y4_history: Mutex<Vec<Vec<ImageRegion>>>,
+    }
+
+    impl RenderSink for ImageFastRenderSink {
+        fn set_dark_mode(&self, _: bool) -> std::result::Result<(), crate::platform::PlatformError> {
+            Ok(())
+        }
+        fn hardware_y4_available(&self) -> bool {
+            true
+        }
+        fn set_hardware_y4_for_frame(
+            &self,
+            regions: &[ImageRegion],
+        ) -> std::result::Result<(), crate::platform::PlatformError> {
+            self.y4_history.lock().unwrap().push(regions.to_vec());
+            Ok(())
+        }
+        fn current_frame_spec(&self) -> Option<FrameRenderSpec> {
+            Some(self.spec)
+        }
+        fn render_offscreen_gray_frame(
+            &self,
+            spec: FrameRenderSpec,
+            _scale_factor: f32,
+        ) -> Option<PreRenderedGrayFrame> {
+            Some(PreRenderedGrayFrame {
+                spec,
+                pixels: Arc::from(vec![0xbb; (spec.width * spec.height) as usize]),
+            })
+        }
+        fn queue_prerendered_frame(
+            &self,
+            frame: PreRenderedGrayFrame,
+        ) -> std::result::Result<bool, crate::platform::PlatformError> {
+            self.queued.lock().unwrap().push(frame);
+            Ok(true)
+        }
+    }
+
+    std::thread::spawn(|| -> Result<()> {
+        let windows = Rc::new(RefCell::new(Vec::new()));
+        slint::platform::set_platform(Box::new(ReaderTestPlatform {
+            windows: windows.clone(),
+            elapsed: Rc::new(Cell::new(Duration::ZERO)),
+        }))?;
+        let metrics = reader_test_metrics()?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let directory = tempfile::tempdir()?;
+        let (ui, application) = attach_reader_fixture(directory.path(), &metrics, &runtime)?;
+        let sink = Arc::new(ImageFastRenderSink {
+            spec: FrameRenderSpec {
+                width: 120,
+                height: 160,
+                rotation: 0,
+                invert: false,
+                black_and_white: false,
+            },
+            queued: Mutex::new(Vec::new()),
+            y4_history: Mutex::new(Vec::new()),
+        });
+        {
+            let mut app = application.borrow_mut();
+            app.platform.set_render_sink(sink.clone())?;
+            app.prefs.image_dithering = ImageDithering::Hardware;
+            // Build a multi-page chapter HTML with an inline illustration on a later page.
+            let para = "Reading on Kindle Scribe with pre-decoded inline illustrations keeps page turns instantaneous. ".repeat(14);
+            let html = format!(
+                "<p>{para}</p><p>{para}</p><p>{para}</p><p>{para}</p><p>{para}</p><img src=\"fig-01.png\" width=\"600\" height=\"1000\" alt=\"Figure 1\"/><p>{para}</p><p>{para}</p>"
+            );
+            let canonical_text =
+                format!("{para}\n\n{para}\n\n{para}\n\n{para}\n\n{para}\n\n{para}\n\n{para}");
+            seed_pointer_turn_reader(&mut app, 4, &canonical_text)?;
+            let book_id = POINTER_TURN_BOOK.to_string();
+            let chapter_index = 2u32;
+            let chapter = app
+                .store
+                .chapter(&book_id, chapter_index)?
+                .expect("fixture chapter");
+
+            let gray = image::GrayImage::from_fn(600, 1000, |x, y| {
+                image::Luma([((x + y) % 256) as u8])
+            });
+            let mut png_bytes = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageLuma8(gray)
+                .write_to(&mut png_bytes, image::ImageFormat::Png)?;
+            let png_bytes = png_bytes.into_inner();
+            let asset_id = hex::encode(Sha256::digest(&png_bytes));
+            let downloaded = DownloadedChapterImages {
+                assets: vec![ImageAsset {
+                    id: asset_id.clone(),
+                    media_type: "image/png".into(),
+                    extension: "png".into(),
+                    source_names: vec!["fig-01.png".into()],
+                    bytes: png_bytes,
+                }],
+                source_to_asset: std::collections::BTreeMap::from([(
+                    "fig-01.png".to_string(),
+                    asset_id,
+                )]),
+            };
+            app.book_assets.get(&app.store)?.commit_chapter(
+                &app.store,
+                &book_id,
+                &chapter.id,
+                &html,
+                &canonical_text,
+                Some(&downloaded),
+            )?;
+
+            // Reload chapter so paginator places the inline image.
+            app.load_local_reader(&book_id, chapter_index, Some(0))?;
+            let img_page_index = app
+                .reader
+                .paginator
+                .as_ref()
+                .unwrap()
+                .pages
+                .iter()
+                .position(|p| !p.images.is_empty())
+                .expect("chapter should contain a placed illustration page");
+            assert!(
+                img_page_index > 0,
+                "illustration should sit after page 0 so we can turn into it"
+            );
+
+            // Position on the page immediately preceding the illustration page.
+            app.reader
+                .paginator
+                .as_mut()
+                .unwrap()
+                .set_page(img_page_index - 1);
+            app.reader.clear_prerendered_frames();
+            app.render()?;
+
+            // Stage 1: first prerender poll kicks off background image pre-decode.
+            assert!(!app.poll_reader_prerender_next_page());
+            assert!(app.image_preparation_busy());
+            for _ in 0..500 {
+                if app.poll_image_preparation_outcome()?
+                    == super::image_preparation::ImagePreparationPoll::PrefetchReady
+                    && !app.image_preparation_busy()
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(!app.image_preparation_busy());
+
+            // Stage 2: now prerender builds the offscreen frame WITH images and hardware Y4 regions.
+            assert!(app.poll_reader_prerender_next_page());
+            let cached = app
+                .reader
+                .prerendered_next_page
+                .as_ref()
+                .expect("prerendered illustration page must be cached");
+            assert_eq!(cached.key.page_index, img_page_index);
+            assert!(
+                !cached.hardware_y4_regions.is_empty(),
+                "Hardware dithering mode must carry clean ImageRegion rects into Route B (placed={:?}, viewport={:?})",
+                app.reader.paginator.as_ref().unwrap().pages[img_page_index].images,
+                app.image_viewport(),
+            );
+
+            // Turning into the illustration page must hit Route B and apply hardware Y4 regions.
+            let queued_before = sink.queued.lock().unwrap().len();
+            app.dispatch("reader", "turn", "1")?;
+            assert_eq!(sink.queued.lock().unwrap().len(), queued_before + 1);
+            assert_eq!(
+                app.reader.paginator.as_ref().unwrap().current_index(),
+                img_page_index
+            );
+            assert!(
+                sink.y4_history
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .is_some_and(|regions| !regions.is_empty()),
+                "Route B enter on illustration page must apply hardware Y4 regions"
+            );
+            app.on_fast_frame_presented(true)?;
+            // Pre-render the previous text page and turn back: hardware Y4 regions must clear.
+            assert!(app.poll_reader_prerender_prev_page());
+            let queued_back = sink.queued.lock().unwrap().len();
+            app.dispatch("reader", "turn", "-1")?;
+            assert_eq!(sink.queued.lock().unwrap().len(), queued_back + 1);
+            assert!(
+                sink.y4_history
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .is_some_and(|regions| regions.is_empty()),
+                "Route B return to text page must clear hardware Y4 regions"
+            );
+            app.on_fast_frame_presented(true)?;
+        }
+        application.borrow_mut().terminal_shutdown()?;
+        ui.hide()?;
+        Ok(())
+    })
+    .join()
+    .unwrap()
+}

@@ -103,8 +103,34 @@ impl App {
         self.image_processing.preparation.borrow_mut().poll()
     }
 
+    pub(super) fn poll_image_preparation_outcome(
+        &mut self,
+    ) -> Result<super::image_preparation::ImagePreparationPoll> {
+        self.image_processing
+            .preparation
+            .borrow_mut()
+            .poll_outcome()
+    }
+
     pub(super) fn cancel_image_preparation(&mut self) {
         self.image_processing.preparation.borrow_mut().cancel();
+    }
+
+    pub(super) fn cancel_current_image_preparation(&self) {
+        self.image_processing
+            .preparation
+            .borrow_mut()
+            .cancel_current();
+    }
+
+    pub(super) fn prepared_image_scene_for_key(
+        &self,
+        key: &str,
+    ) -> Option<Rc<super::image_preparation::PreparedScenePixels>> {
+        self.image_processing
+            .preparation
+            .borrow()
+            .prepared_for_key(key)
     }
 
     pub(super) fn pause_image_preparation(&mut self) {
@@ -163,7 +189,10 @@ impl App {
         budget: &LayoutBudget,
     ) -> Result<Option<Rc<super::image_preparation::PreparedScenePixels>>> {
         if pictures.is_empty() {
-            self.image_processing.preparation.borrow_mut().cancel();
+            self.image_processing
+                .preparation
+                .borrow_mut()
+                .cancel_current();
             return Ok(None);
         }
         if self.managed_sleep_blocked {
@@ -214,6 +243,67 @@ impl App {
         )
     }
 
+    /// Opportunistically pre-decode an adjacent illustration page in the shared
+    /// single background worker without replacing or redrawing the current page.
+    pub(super) fn prefetch_image_scene_pixels(
+        &self,
+        key: String,
+        viewport: (u32, u32),
+        pictures: Vec<super::image_raster::PictureRequest>,
+        budget: &LayoutBudget,
+    ) -> Result<bool> {
+        if pictures.is_empty() || self.managed_sleep_blocked {
+            return Ok(false);
+        }
+        {
+            let prep = self.image_processing.preparation.borrow();
+            if prep.prepared_for_key(&key).is_some() || prep.busy() {
+                return Ok(false);
+            }
+        }
+        let metadata = pictures
+            .capacity()
+            .checked_mul(
+                std::mem::size_of::<super::image_raster::PictureRequest>()
+                    + std::mem::size_of::<super::image_raster::PreparedPixels>(),
+            )
+            .and_then(|bytes| bytes.checked_add(key.capacity().saturating_mul(3)))
+            .and_then(|bytes| {
+                bytes.checked_add(
+                    std::mem::size_of::<super::image_preparation::SceneRequest>()
+                        + std::mem::size_of::<super::image_preparation::PreparedScenePixels>()
+                        + std::mem::size_of::<slint::Weak<AppWindow>>()
+                        + 2 * std::mem::size_of::<usize>(),
+                )
+            })
+            .and_then(|bytes| {
+                pictures.iter().try_fold(bytes, |used, picture| {
+                    used.checked_add(picture.path.capacity())
+                })
+            })
+            .context("image prefetch metadata overflow")?;
+        let storage = budget.copy_storage(metadata)?;
+        let registration = self.model_layout.register(storage.bytes())?;
+        let ui = self.ui.clone();
+        self.image_processing.preparation.borrow_mut().prefetch(
+            super::image_preparation::SceneRequest {
+                key,
+                viewport,
+                pictures,
+                storage,
+                registration,
+                notify: Some(Box::new(move || {
+                    let _ = ui.upgrade_in_event_loop(|ui| {
+                        ui.global::<ShellModel>().invoke_event(
+                            "shell.image-preparation-ready".into(),
+                            "prefetch".into(),
+                        );
+                    });
+                })),
+            },
+        )
+    }
+
     pub(super) fn image_processing_choices(&self) -> (ImageDithering, ImageDithering) {
         let requested = self.prefs.image_dithering;
         // Hardware describes the prepared Gray8 encoding. Availability belongs
@@ -242,6 +332,19 @@ impl App {
         &self,
         image: &ReaderImage,
     ) -> ((f64, f64, f64, f64), (f64, f64, f64, f64)) {
+        let heading = self
+            .reader
+            .paginator
+            .as_ref()
+            .is_some_and(|p| p.current_index() == 0);
+        self.reader_image_box_for_heading(image, heading)
+    }
+
+    pub(super) fn reader_image_box_for_heading(
+        &self,
+        image: &ReaderImage,
+        heading: bool,
+    ) -> ((f64, f64, f64, f64), (f64, f64, f64, f64)) {
         let (width, height) = self.platform.logical_viewport_size();
         let scribe = self.profile.is_scribe();
         let text_width = f64::from(width)
@@ -250,11 +353,6 @@ impl App {
             } else {
                 0.0
             };
-        let heading = self
-            .reader
-            .paginator
-            .as_ref()
-            .is_some_and(|p| p.current_index() == 0);
         let top = if heading {
             if scribe { 204.0 } else { 164.0 }
         } else if scribe {
@@ -632,6 +730,23 @@ impl App {
         self.sync_presented_image_processing()
     }
 
+    /// Apply hardware Y4 regions for a Route B pre-rendered frame before queueing it.
+    pub(super) fn apply_prerendered_hardware_y4(
+        &mut self,
+        regions: &[ImageRegion],
+    ) -> Result<()> {
+        let applied = self
+            .image_processing
+            .applied
+            .as_ref()
+            .map_or(&[][..], |old| old.as_slice());
+        if applied != regions {
+            self.platform.set_hardware_y4_for_frame(regions)?;
+            self.image_processing.applied = (!regions.is_empty()).then(|| Rc::new(regions.to_vec()));
+        }
+        Ok(())
+    }
+
     pub(super) fn clear_presented_image_processing(&mut self) -> Result<()> {
         self.cancel_image_preparation();
         if let Some(ui) = self.ui.upgrade() {
@@ -732,7 +847,7 @@ impl App {
             {
                 self.image_processing.applied = Some(scene.regions.clone());
             }
-        } else if self.image_processing.applied.is_some() {
+        } else if self.image_processing.applied.is_some() && !self.reader.fast_turn_model_stale {
             self.platform.set_hardware_y4_for_frame(&[])?;
             self.image_processing.applied = None;
         }

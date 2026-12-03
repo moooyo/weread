@@ -812,7 +812,7 @@ await_frame_guard() {
                 return 0
             fi
         fi
-        if [ "$guard_fast_checks" -gt 0 ] && command -v usleep >/dev/null 2>&1; then
+        if [ "$guard_fast_checks" -gt 0 ] && [ "$HAS_USLEEP" -eq 1 ]; then
             guard_fast_checks=$((guard_fast_checks - 1))
             if [ $((guard_fast_checks % 5)) -eq 0 ]; then
                 guard_start_checks=$((guard_start_checks - 1))
@@ -1220,7 +1220,25 @@ owned_native_command() {
         # Bound capture while the command is running, including a writer that
         # never returns. Keep the small completion records outside this limit.
         # The exact per-query byte quota is checked by the owner before reading.
-        if (ulimit -f "$file_blocks" || exit 125; exec "$@"); then
+        if (
+            ulimit -f "$file_blocks" || exit 125
+            if [ "${1:-}" = --stop-statusbar ]; then
+                seen=$2
+                output=$3
+                status statusbar || exit 1
+                IFS= read -r s <"$output" || exit 1
+                case "$s" in
+                    *start/running*)
+                        printf "running\n" >"$seen" || exit 1
+                        stop statusbar || exit 3
+                        exit 0
+                        ;;
+                    *stop/waiting*) exit 0 ;;
+                    *) exit 2 ;;
+                esac
+            fi
+            exec "$@"
+        ); then
             command_status=0
         else
             command_status=$?
@@ -1790,7 +1808,7 @@ take_display() {
             return 1
         fi
         take_sb_status=0
-        if owned_native_command "$NATIVE_QUERY_OUTPUT_LIMIT" sh -c 'status statusbar||exit 1;IFS= read -r s <"$2"||exit 1;case "$s" in *start/running*)printf "running\n">"$1"||exit 1;stop statusbar||exit 3;;*stop/waiting*)exit 0;;*)exit 2;;esac' sh "$LOCK_DIR/native-statusbar-seen" "$LOCK_DIR/native-theme-output"; then
+        if owned_native_command "$NATIVE_QUERY_OUTPUT_LIMIT" --stop-statusbar "$LOCK_DIR/native-statusbar-seen" "$LOCK_DIR/native-theme-output"; then
             take_sb_status=0
         else
             take_sb_status=$?

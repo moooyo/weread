@@ -4948,7 +4948,7 @@ class LauncherLifecycleTests(unittest.TestCase):
         publisher = textwrap.dedent(r'''
             fixture_publish_native_permission() {
                 case "${1:-}:${2:-}:${5:-}" in
-                    status:statusbar:*|sh:-c:*/native-statusbar-seen) ;;
+                    status:statusbar:*|--stop-statusbar:*/native-statusbar-seen:*) ;;
                     *)
                         mv -f "$LOCK_DIR/native-theme-go.pending" "$LOCK_DIR/native-theme-go"
                         return $?

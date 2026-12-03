@@ -108,6 +108,7 @@ pub(super) struct PreRenderedPageKey {
     pub(super) popular: bool,
     underline_revision: u64,
     pub(super) marks_revision: u64,
+    image_dithering: crate::preferences::ImageDithering,
     viewport: (u32, u32),
     frame_spec: crate::platform::FrameRenderSpec,
 }
@@ -115,6 +116,7 @@ pub(super) struct PreRenderedPageKey {
 pub(super) struct PreRenderedReaderPage {
     pub(super) key: PreRenderedPageKey,
     frame: crate::platform::PreRenderedGrayFrame,
+    hardware_y4_regions: Vec<crate::platform::ImageRegion>,
 }
 
 #[derive(Clone, Debug)]
@@ -2945,6 +2947,7 @@ impl App {
             popular: self.prefs.popular,
             underline_revision,
             marks_revision: self.reader.marks_revision,
+            image_dithering: self.prefs.image_dithering,
             viewport,
             frame_spec,
         };
@@ -2960,7 +2963,7 @@ impl App {
             return false;
         }
         let (layout, _) = self.reader_geometry();
-        let (page_start, page_end, pages) = {
+        let (page_start, page_end, pages, placed_images) = {
             let target_paginator = if is_cross_chapter {
                 if forward {
                     self.reader
@@ -2983,15 +2986,33 @@ impl App {
                 return false;
             };
             let pages = paginator.pages.len();
-            // Gate per target page: skip only pages that render images, have no
-            // text lines, or display the trailing access-notice card.
-            if !page.images.is_empty()
-                || page.lines.is_empty()
+            // Gate per target page: skip empty pages or the trailing access-notice card.
+            if (page.lines.is_empty() && page.images.is_empty())
                 || (target_cache.has_access_hint && target_page_index + 1 == pages)
             {
                 return false;
             }
-            (page.start, page.end, pages)
+            (page.start, page.end, pages, page.images.clone())
+        };
+        let view_budget = LayoutBudget::default();
+        let (image_rows, hardware_y4_regions) = if placed_images.is_empty() {
+            (slint::ModelRc::default(), Vec::new())
+        } else {
+            match self.prepare_adjacent_reader_page_images_for_prerender(
+                &book_id,
+                target_chapter,
+                target_page_index,
+                &placed_images,
+                &view_budget,
+            ) {
+                Ok(super::book_images::PrerenderImageScene::Ready {
+                    rows,
+                    hardware_y4_regions,
+                }) => (rows, hardware_y4_regions),
+                Ok(super::book_images::PrerenderImageScene::Preparing)
+                | Ok(super::book_images::PrerenderImageScene::Unavailable)
+                | Err(_) => return false,
+            }
         };
         let remote_ranges = if is_cross_chapter {
             if !self.prefs.popular {
@@ -3060,7 +3081,6 @@ impl App {
         } else {
             false
         };
-        let view_budget = LayoutBudget::default();
         let rows = {
             let (target_paginator, target_underlines) = if is_cross_chapter {
                 let preloaded = if forward {
@@ -3141,12 +3161,18 @@ impl App {
         window.set_access_label(target_cache.access_label.into());
         window.set_footer(footer.into());
         window.set_lines(rows);
+        window.set_images(image_rows);
         let rendered = self
             .platform
             .render_offscreen_gray_frame(frame_spec, scale_factor);
         window.set_lines(slint::ModelRc::default());
+        window.set_images(slint::ModelRc::default());
         if let Some(frame) = rendered {
-            let entry = Some(PreRenderedReaderPage { key, frame });
+            let entry = Some(PreRenderedReaderPage {
+                key,
+                frame,
+                hardware_y4_regions,
+            });
             if forward {
                 self.reader.prerendered_next_page = entry;
             } else {
@@ -3177,8 +3203,7 @@ impl App {
         };
         let new_page_index = paginator.current_index();
         let page = paginator.current_page();
-        if !page.images.is_empty()
-            || page.lines.is_empty()
+        if (page.lines.is_empty() && page.images.is_empty())
             || (cache.has_access_hint && new_page_index + 1 == paginator.pages.len())
         {
             return Ok(false);
@@ -3213,6 +3238,7 @@ impl App {
                 0
             },
             marks_revision: self.reader.marks_revision,
+            image_dithering: self.prefs.image_dithering,
             viewport: self.platform.logical_viewport_size(),
             frame_spec,
         };
@@ -3227,6 +3253,7 @@ impl App {
         }
         let cached = slot.take().unwrap();
         let frame_to_present = cached.frame.clone();
+        self.apply_prerendered_hardware_y4(&cached.hardware_y4_regions)?;
         self.refresh_display(RefreshReason::ReaderTurn);
         if self.platform.queue_prerendered_frame(frame_to_present)? {
             let previous_current = self.reader.prerendered_current_page.take();
@@ -3262,8 +3289,7 @@ impl App {
         let Some(page) = target_paginator.pages.get(target_page_index) else {
             return false;
         };
-        if !page.images.is_empty()
-            || page.lines.is_empty()
+        if (page.lines.is_empty() && page.images.is_empty())
             || (target_cache.has_access_hint && target_page_index + 1 == target_paginator.pages.len())
         {
             return false;
@@ -3297,6 +3323,7 @@ impl App {
             popular: self.prefs.popular,
             underline_revision: 0,
             marks_revision: self.reader.marks_revision,
+            image_dithering: self.prefs.image_dithering,
             viewport: self.platform.logical_viewport_size(),
             frame_spec,
         };
@@ -4725,6 +4752,7 @@ impl App {
                                     0
                                 };
                             self.reader.preloaded_prev_chapter = Some(outgoing);
+                            self.apply_prerendered_hardware_y4(&cached.hardware_y4_regions)?;
                             self.refresh_display(RefreshReason::ReaderTurn);
                             if self.platform.queue_prerendered_frame(frame_to_present)? {
                                 self.reader.prerendered_prev_page = previous_current;
@@ -4808,6 +4836,7 @@ impl App {
                                     0
                                 };
                             self.reader.preloaded_next_chapter = Some(outgoing);
+                            self.apply_prerendered_hardware_y4(&cached.hardware_y4_regions)?;
                             self.refresh_display(RefreshReason::ReaderTurn);
                             if self.platform.queue_prerendered_frame(frame_to_present)? {
                                 self.reader.prerendered_next_page = previous_current;

@@ -4,6 +4,7 @@ use super::image_raster::{self, PictureRequest, PreparedPixels, RasterBudget, Ra
 use crate::reader::layout_budget::{LayoutLease, LayoutModelRegistration};
 use anyhow::{Context, Result, anyhow, ensure};
 use std::{
+    collections::VecDeque,
     fmt,
     ops::Deref,
     rc::Rc,
@@ -15,6 +16,15 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+
+const MAX_PREFETCHED_SCENES: usize = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ImagePreparationPoll {
+    Idle,
+    CurrentChanged,
+    PrefetchReady,
+}
 
 pub(super) struct SceneRequest {
     pub key: String,
@@ -78,6 +88,7 @@ struct WorkerReply {
 
 struct ActiveScene {
     key: String,
+    prefetch: bool,
     cancelled: Arc<AtomicBool>,
     replies: Receiver<WorkerReply>,
     thread: JoinHandle<()>,
@@ -131,6 +142,7 @@ pub(super) struct ImagePreparationState {
     desired: Option<String>,
     active: Option<ActiveScene>,
     ready: Option<ReadyScene>,
+    prefetched: VecDeque<ReadyScene>,
     failure: Option<FailedScene>,
     restart_needed: bool,
     stats: ImagePreparationStats,
@@ -142,6 +154,55 @@ impl ImagePreparationState {
         request: SceneRequest,
     ) -> Result<Option<Rc<PreparedScenePixels>>> {
         self.request_with(request, prepare_scene)
+    }
+
+    pub(super) fn prefetch(&mut self, request: SceneRequest) -> Result<bool> {
+        self.prefetch_with(request, prepare_scene)
+    }
+
+    pub(super) fn prepared_for_key(&self, key: &str) -> Option<Rc<PreparedScenePixels>> {
+        if let Some(ready) = &self.ready
+            && ready.key == key
+        {
+            return Some(ready.pixels.clone());
+        }
+        self.prefetched
+            .iter()
+            .find(|scene| scene.key == key)
+            .map(|scene| scene.pixels.clone())
+    }
+
+    fn take_prefetched(&mut self, key: &str) -> Option<ReadyScene> {
+        let index = self.prefetched.iter().position(|scene| scene.key == key)?;
+        self.prefetched.remove(index)
+    }
+
+    fn store_prefetched(&mut self, scene: ReadyScene) {
+        if let Some(index) = self
+            .prefetched
+            .iter()
+            .position(|existing| existing.key == scene.key)
+        {
+            self.prefetched.remove(index);
+        }
+        while self.prefetched.len() >= MAX_PREFETCHED_SCENES {
+            self.prefetched.pop_front();
+        }
+        self.prefetched.push_back(scene);
+    }
+
+    fn prefetch_with<F>(&mut self, request: SceneRequest, prepare: F) -> Result<bool>
+    where
+        F: FnOnce((u32, u32), Vec<PictureRequest>, &AtomicBool) -> Result<Vec<PreparedPixels>>
+            + Send
+            + 'static,
+    {
+        let _ = self.poll_active()?;
+        if self.prepared_for_key(&request.key).is_some() || self.active.is_some() {
+            return Ok(false);
+        }
+        self.spawn_worker(request, true, prepare)?;
+        Ok(true)
     }
 
     fn request_with<F>(
@@ -157,18 +218,32 @@ impl ImagePreparationState {
         self.restart_needed = false;
         if self.desired.as_deref() != Some(request.key.as_str()) {
             self.desired = Some(request.key.clone());
-            self.ready = None;
+            if let Some(previous_ready) = self.ready.take() {
+                self.store_prefetched(previous_ready);
+            }
             self.failure = None;
-            if let Some(active) = &self.active {
-                active.cancelled.store(true, Ordering::Release);
+            if let Some(active) = &mut self.active {
+                if active.prefetch && active.key == request.key {
+                    // Promote an already-running adjacent prefetch into the
+                    // foreground request instead of restarting decode work.
+                    active.prefetch = false;
+                } else {
+                    active.cancelled.store(true, Ordering::Release);
+                }
             }
         }
-        self.poll_active()?;
+        let _ = self.poll_active()?;
         if let Some(ready) = &self.ready {
             if ready.key == request.key {
                 self.stats.reused = self.stats.reused.saturating_add(1);
                 return Ok(Some(ready.pixels.clone()));
             }
+        }
+        if let Some(promoted) = self.take_prefetched(&request.key) {
+            self.stats.reused = self.stats.reused.saturating_add(1);
+            let pixels = promoted.pixels.clone();
+            self.ready = Some(promoted);
+            return Ok(Some(pixels));
         }
         if let Some(failure) = self.failure.as_mut() {
             if failure.key == request.key {
@@ -185,6 +260,21 @@ impl ImagePreparationState {
             return Ok(None);
         }
 
+        self.spawn_worker(request, false, prepare)?;
+        Ok(None)
+    }
+
+    fn spawn_worker<F>(
+        &mut self,
+        request: SceneRequest,
+        prefetch: bool,
+        prepare: F,
+    ) -> Result<()>
+    where
+        F: FnOnce((u32, u32), Vec<PictureRequest>, &AtomicBool) -> Result<Vec<PreparedPixels>>
+            + Send
+            + 'static,
+    {
         let SceneRequest {
             key,
             viewport,
@@ -242,17 +332,20 @@ impl ImagePreparationState {
             Err(error) => {
                 let error = PreparationFailure::capture(error.into());
                 let reported = error.error();
-                self.failure = Some(FailedScene {
-                    key,
-                    error,
-                    reported: true,
-                });
+                if !prefetch {
+                    self.failure = Some(FailedScene {
+                        key,
+                        error,
+                        reported: true,
+                    });
+                }
                 return Err(reported);
             }
         };
         self.stats.started = self.stats.started.saturating_add(1);
         self.active = Some(ActiveScene {
             key,
+            prefetch,
             cancelled,
             replies,
             thread: worker,
@@ -262,23 +355,27 @@ impl ImagePreparationState {
             storage,
             registration,
         });
-        Ok(None)
+        Ok(())
     }
 
     /// Receiving the result alone does not release the worker slot or its lease.
     /// Joining happens only after is_finished, so ordinary polling never waits.
     pub(super) fn poll(&mut self) -> Result<bool> {
-        let changed = self.poll_active()?;
-        if self.active.is_none() && self.restart_needed {
-            self.restart_needed = false;
-            return Ok(true);
-        }
-        Ok(changed)
+        Ok(self.poll_outcome()? == ImagePreparationPoll::CurrentChanged)
     }
 
-    fn poll_active(&mut self) -> Result<bool> {
+    pub(super) fn poll_outcome(&mut self) -> Result<ImagePreparationPoll> {
+        let outcome = self.poll_active()?;
+        if self.active.is_none() && self.restart_needed {
+            self.restart_needed = false;
+            return Ok(ImagePreparationPoll::CurrentChanged);
+        }
+        Ok(outcome)
+    }
+
+    fn poll_active(&mut self) -> Result<ImagePreparationPoll> {
         let Some(active) = self.active.as_mut() else {
-            return Ok(false);
+            return Ok(ImagePreparationPoll::Idle);
         };
         let mut changed = false;
         if active.reply.is_none() && !active.disconnected {
@@ -295,7 +392,15 @@ impl ImagePreparationState {
             }
         }
         if !active.thread.is_finished() {
-            return Ok(changed);
+            return Ok(if changed {
+                if active.prefetch {
+                    ImagePreparationPoll::PrefetchReady
+                } else {
+                    ImagePreparationPoll::CurrentChanged
+                }
+            } else {
+                ImagePreparationPoll::Idle
+            });
         }
         let mut active = self.active.take().expect("The finished scene was present");
         if active.reply.is_none() {
@@ -306,8 +411,10 @@ impl ImagePreparationState {
             .reply
             .as_ref()
             .map_or_else(|| elapsed_us(active.started), |reply| reply.elapsed_us);
+        let matches_desired = !active.prefetch
+            && self.desired.as_deref() == Some(active.key.as_str());
         if active.cancelled.load(Ordering::Acquire)
-            || self.desired.as_deref() != Some(active.key.as_str())
+            || (!active.prefetch && !matches_desired)
             || matches!(
                 active.reply.as_ref().map(|reply| &reply.result),
                 Some(WorkerResult::Cancelled)
@@ -317,7 +424,11 @@ impl ImagePreparationState {
             if active.reply.as_ref().is_some_and(|reply| reply.prepared) {
                 self.stats.stale = self.stats.stale.saturating_add(1);
             }
-            return Ok(true);
+            return Ok(if active.prefetch {
+                ImagePreparationPoll::Idle
+            } else {
+                ImagePreparationPoll::CurrentChanged
+            });
         }
         let result = if joined.is_err() {
             WorkerResult::Failed(PreparationFailure::Other(
@@ -331,6 +442,21 @@ impl ImagePreparationState {
                 )),
             }
         };
+        if active.prefetch {
+            if let WorkerResult::Prepared(pixels) = result {
+                self.stats.completed = self.stats.completed.saturating_add(1);
+                self.store_prefetched(ReadyScene {
+                    key: active.key,
+                    pixels: Rc::new(PreparedScenePixels {
+                        pixels,
+                        _storage: active.storage,
+                        _registration: active.registration,
+                    }),
+                });
+                return Ok(ImagePreparationPoll::PrefetchReady);
+            }
+            return Ok(ImagePreparationPoll::Idle);
+        }
         match result {
             WorkerResult::Prepared(pixels) => {
                 self.stats.completed = self.stats.completed.saturating_add(1);
@@ -352,12 +478,29 @@ impl ImagePreparationState {
             }
             WorkerResult::Cancelled => unreachable!("Cancelled scenes are retired before publish"),
         }
-        Ok(true)
+        Ok(ImagePreparationPoll::CurrentChanged)
+    }
+
+    /// Clear current-page state while retaining bounded adjacent prefetched scenes
+    /// across text-to-image page turns inside the same reading session.
+    pub(super) fn cancel_current(&mut self) {
+        self.desired = None;
+        if let Some(previous_ready) = self.ready.take() {
+            self.store_prefetched(previous_ready);
+        }
+        self.failure = None;
+        self.restart_needed = false;
+        if let Some(active) = &self.active
+            && !active.prefetch
+        {
+            active.cancelled.store(true, Ordering::Release);
+        }
     }
 
     pub(super) fn cancel(&mut self) {
         self.desired = None;
         self.ready = None;
+        self.prefetched.clear();
         self.failure = None;
         self.restart_needed = false;
         if let Some(active) = &self.active {
@@ -390,6 +533,12 @@ impl ImagePreparationState {
                 self.stats.reused = self.stats.reused.saturating_add(1);
                 return Some(ready.pixels.clone());
             }
+        }
+        if let Some(promoted) = self.take_prefetched(key) {
+            self.stats.reused = self.stats.reused.saturating_add(1);
+            let pixels = promoted.pixels.clone();
+            self.ready = Some(promoted);
+            return Some(pixels);
         }
         if self.desired.as_deref() != Some(key) {
             self.desired = Some(key.into());
