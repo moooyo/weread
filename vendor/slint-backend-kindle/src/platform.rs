@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use slint::Rgb8Pixel;
 use slint::platform::software_renderer::{
-    LineBufferProvider, MinimalSoftwareWindow, RenderingRotation, RepaintBufferType,
+    LineBufferProvider, MinimalSoftwareWindow, PremultipliedRgbaColor, RenderingRotation,
+    RepaintBufferType, TargetPixel,
 };
 use slint::platform::{
     Clipboard, EventLoopProxy, Platform, PlatformError, WindowAdapter, WindowEvent,
@@ -34,7 +35,7 @@ use crate::refresh::{
 };
 use crate::render_control::{
     FrameRenderSpec, GrayMode, GrayRenderer, NightModeConfig, NightModeControl,
-    PreRenderedGrayFrame, RenderHandle, convert_rgb_scanline_to_gray,
+    PreRenderedGrayFrame, RenderHandle,
 };
 use crate::sleep_presentation::SleepPresentationControl;
 use crate::touch::{TouchInput, TransitionDrain, has_accelerometer};
@@ -51,17 +52,128 @@ thread_local! {
     static OFFSCREEN_WINDOW: RefCell<Option<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(None) };
 }
 
+/// 8-bit grayscale `TargetPixel` so Slint's software renderer rasterizes clean
+/// full-screen and offscreen frames directly in 1 byte/pixel luminance without
+/// an intermediate RGB8 scanline buffer or RGB-to-Gray conversion pass.
+#[repr(transparent)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct DirectGray8(u8);
+
+#[inline(always)]
+fn luma_rgb(r: u8, g: u8, b: u8) -> u8 {
+    ((77 * u32::from(r) + 150 * u32::from(g) + 29 * u32::from(b)) >> 8) as u8
+}
+
+impl TargetPixel for DirectGray8 {
+    #[inline(always)]
+    fn blend(&mut self, color: PremultipliedRgbaColor) {
+        let a = u16::from(u8::MAX - color.alpha);
+        let src = luma_rgb(color.red, color.green, color.blue);
+        self.0 = ((u16::from(self.0) * a / 255) as u8).saturating_add(src);
+    }
+
+    #[inline(always)]
+    fn blend_slice(slice: &mut [Self], color: PremultipliedRgbaColor) {
+        let src = luma_rgb(color.red, color.green, color.blue);
+        if color.alpha == u8::MAX {
+            slice.fill(Self(src));
+        } else {
+            let a = u16::from(u8::MAX - color.alpha);
+            for px in slice {
+                px.0 = ((u16::from(px.0) * a / 255) as u8).saturating_add(src);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn from_rgb(r: u8, g: u8, b: u8) -> Self {
+        Self(luma_rgb(r, g, b))
+    }
+}
+
+#[inline(always)]
+fn direct_gray8_as_bytes_mut(slice: &mut [DirectGray8]) -> &mut [u8] {
+    // SAFETY: `DirectGray8` is `#[repr(transparent)]` over `u8`.
+    unsafe { std::slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<u8>(), slice.len()) }
+}
+
+#[inline(always)]
+fn bytes_as_direct_gray8_mut(slice: &mut [u8]) -> &mut [DirectGray8] {
+    // SAFETY: `DirectGray8` is `#[repr(transparent)]` over `u8`.
+    unsafe { std::slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<DirectGray8>(), slice.len()) }
+}
+
+#[inline]
+fn apply_gray_mode_in_place(pixels: &mut [u8], invert: bool, black_and_white: bool) {
+    match (invert, black_and_white) {
+        (false, false) => {}
+        (true, false) => {
+            for px in pixels {
+                *px = !*px;
+            }
+        }
+        (false, true) => {
+            for px in pixels {
+                *px = if *px < 128 { 0 } else { 255 };
+            }
+        }
+        (true, true) => {
+            for px in pixels {
+                *px = if *px < 128 { 255 } else { 0 };
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod direct_gray_tests {
+    use super::*;
+    use crate::render_control::convert_rgb_scanline_to_gray;
+
+    #[test]
+    fn direct_gray8_matches_rgb8_scanline_conversion() {
+        for invert in [false, true] {
+            for black_and_white in [false, true] {
+                let mut rgb_row = [Rgb8Pixel::new(255, 255, 255); 32];
+                let mut direct_row = [DirectGray8::from_rgb(255, 255, 255); 32];
+                for i in 0..32usize {
+                    let shade = ((i * 8) as u8).min(255);
+                    let alpha = ((i * 7 + 19) % 256) as u8;
+                    let pre = ((u16::from(shade) * u16::from(alpha)) / 255) as u8;
+                    let color = PremultipliedRgbaColor {
+                        alpha,
+                        red: pre,
+                        green: pre,
+                        blue: pre,
+                    };
+                    rgb_row[i].blend(color);
+                    direct_row[i].blend(color);
+                }
+                let mut expected = [0u8; 32];
+                convert_rgb_scanline_to_gray(&rgb_row, &mut expected, invert, black_and_white);
+                let mut actual = [0u8; 32];
+                actual.copy_from_slice(direct_gray8_as_bytes_mut(&mut direct_row));
+                apply_gray_mode_in_place(&mut actual, invert, black_and_white);
+                assert_eq!(actual, expected, "mismatch for invert={invert} bw={black_and_white}");
+            }
+        }
+    }
+}
+
 struct DirectFbLineProvider<'a> {
     width: usize,
     stride: usize,
-    rgb_line: Vec<Rgb8Pixel>,
+    // Keep the 1-byte/pixel scanline in L1-cached RAM so alpha blending never
+    // reads from uncached or write-combining `/dev/fb0` mappings.
+    gray_line: Vec<DirectGray8>,
     fb_slice: &'a mut [u8],
-    convert: fn(&[Rgb8Pixel], &mut [u8]),
+    invert: bool,
+    black_and_white: bool,
     mark_first_line: bool,
 }
 
 impl LineBufferProvider for DirectFbLineProvider<'_> {
-    type TargetPixel = Rgb8Pixel;
+    type TargetPixel = DirectGray8;
 
     fn process_line(
         &mut self,
@@ -78,26 +190,26 @@ impl LineBufferProvider for DirectFbLineProvider<'_> {
         if start == end {
             return;
         }
-        let rgb = &mut self.rgb_line[start..end];
-        render_fn(rgb);
+        let row = &mut self.gray_line[start..end];
+        render_fn(row);
+        let bytes = direct_gray8_as_bytes_mut(row);
+        if self.invert || self.black_and_white {
+            apply_gray_mode_in_place(bytes, self.invert, self.black_and_white);
+        }
         let dst_start = line * self.stride + start;
-        (self.convert)(
-            rgb,
-            &mut self.fb_slice[dst_start..dst_start + (end - start)],
-        );
+        self.fb_slice[dst_start..dst_start + (end - start)].copy_from_slice(bytes);
     }
 }
 
 struct GrayLineProvider<'a> {
     width: usize,
-    rgb_line: Vec<Rgb8Pixel>,
     gray: &'a mut [u8],
     invert: bool,
     black_and_white: bool,
 }
 
 impl LineBufferProvider for GrayLineProvider<'_> {
-    type TargetPixel = Rgb8Pixel;
+    type TargetPixel = DirectGray8;
 
     fn process_line(
         &mut self,
@@ -105,15 +217,12 @@ impl LineBufferProvider for GrayLineProvider<'_> {
         range: core::ops::Range<usize>,
         render_fn: impl FnOnce(&mut [Self::TargetPixel]),
     ) {
-        let rgb_slice = &mut self.rgb_line[range.clone()];
-        render_fn(rgb_slice);
         let row_start = line * self.width;
-        convert_rgb_scanline_to_gray(
-            rgb_slice,
-            &mut self.gray[row_start + range.start..row_start + range.end],
-            self.invert,
-            self.black_and_white,
-        );
+        let dst = &mut self.gray[row_start + range.start..row_start + range.end];
+        render_fn(bytes_as_direct_gray8_mut(dst));
+        if self.invert || self.black_and_white {
+            apply_gray_mode_in_place(dst, self.invert, self.black_and_white);
+        }
     }
 }
 
@@ -147,7 +256,6 @@ pub fn render_offscreen_window_to_gray(
         renderer.set_repaint_buffer_type(RepaintBufferType::NewBuffer);
         let provider = GrayLineProvider {
             width,
-            rgb_line: vec![Rgb8Pixel::default(); width],
             gray: &mut pixels,
             invert: spec.invert,
             black_and_white: spec.black_and_white,
@@ -945,16 +1053,16 @@ impl Platform for KindlePlatform {
                     rotation,
                 );
                 if use_direct_gray {
-                    let convert = output_mode.scanline_converter();
                     let drawn = frame_buffer.with_8bpp_rows(
                         0..panel_height as usize,
                         |fb_slice, stride| {
                             let provider = DirectFbLineProvider {
                                 width,
                                 stride,
-                                rgb_line: vec![Rgb8Pixel::default(); width],
+                                gray_line: vec![DirectGray8::default(); width],
                                 fb_slice,
-                                convert,
+                                invert: output_mode.dark_mode,
+                                black_and_white: output_mode.black_and_white,
                                 mark_first_line: draw_start.is_some(),
                             };
                             renderer.render_by_line(provider);
