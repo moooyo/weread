@@ -144,6 +144,7 @@ pub(super) struct PreloadedChapter {
     notes_panel: bool,
     prepared: PreparedReaderLoad,
     chapter_cache: Option<ReaderChapterCache>,
+    underlines: Vec<RemoteUnderline>,
 }
 
 impl App {
@@ -1585,6 +1586,7 @@ impl App {
         &mut self,
         prepared: PreparedReaderLoad,
         next_cache: ReaderChapterCache,
+        underlines: Vec<RemoteUnderline>,
     ) {
         let PreparedReaderLoad {
             book,
@@ -1599,7 +1601,7 @@ impl App {
         self.reader.replace_body(body);
         self.route = Route::Reader(book.id, index);
         self.reader.paginator = paginator;
-        self.reader.replace_underlines(Vec::new());
+        self.reader.replace_underlines(underlines);
         self.reader.remote_thoughts.clear();
         self.reader.thought_id.clear();
         self.reader.thought_edit_blocked = false;
@@ -1699,6 +1701,14 @@ impl App {
     }
 
     fn reader_page_underlines(&mut self) -> Vec<ProjectedUnderline> {
+        let page_index = match self.reader.paginator.as_ref() {
+            Some(paginator) => paginator.current_index(),
+            None => return Vec::new(),
+        };
+        self.reader_page_underlines_for_page(page_index)
+    }
+
+    fn reader_page_underlines_for_page(&mut self, page_index: usize) -> Vec<ProjectedUnderline> {
         if !self.prefs.popular {
             return Vec::new();
         }
@@ -1715,10 +1725,9 @@ impl App {
                 self.reader
                     .paginator
                     .as_ref()
-                    .map_or(Ok(Vec::new()), |paginator| {
-                        self.reader
-                            .underline_projection
-                            .page_ranges(&paginator.current_page().lines)
+                    .and_then(|paginator| paginator.pages.get(page_index))
+                    .map_or(Ok(Vec::new()), |page| {
+                        self.reader.underline_projection.page_ranges(&page.lines)
                     })
             });
         match result {
@@ -1907,6 +1916,7 @@ impl App {
         layout: &Layout,
         annotations: &[AnnotationGeometry],
         remote_ranges: &[ProjectedUnderline],
+        remote_underlines: &[RemoteUnderline],
         view_budget: &LayoutBudget,
     ) -> Result<ModelRc<ReaderLine>> {
         let row_count = page.map_or(0, |page| page.lines.len());
@@ -1984,7 +1994,7 @@ impl App {
                 let count = remote_ranges
                     .iter()
                     .filter(|range| intersects(line.start, line.end, range.start, range.end))
-                    .map(|range| self.reader.underlines[range.index].count)
+                    .map(|range| remote_underlines[range.index].count)
                     .max()
                     .unwrap_or(0);
                 let selection = self
@@ -2049,7 +2059,7 @@ impl App {
                     }
                     for range in remote_ranges {
                         if intersects(line.start, line.end, range.start, range.end) {
-                            let underline = &self.reader.underlines[range.index];
+                            let underline = &remote_underlines[range.index];
                             let (mark, owner) = self.admitted_reader_mark(
                                 line,
                                 layout,
@@ -2187,6 +2197,7 @@ impl App {
             &layout,
             &annotations,
             &remote_ranges,
+            &self.reader.underlines,
             &view_budget,
         )?;
         let page_index = self
@@ -2463,6 +2474,7 @@ impl App {
             &layout,
             &annotations,
             &remote_ranges,
+            &self.reader.underlines,
             &view_budget,
         )?;
         let page_index = self
@@ -2628,7 +2640,29 @@ impl App {
         if prepared.body.is_empty() || prepared.paginator.is_none() {
             return None;
         }
-        let chapter_cache = self.build_preloaded_chapter_cache(book_id, &access, &prepared);
+        let (underlines, underlines_ok) = if self.prefs.popular {
+            match self
+                .store
+                .bounded_array_setting::<serde_json::Value>(
+                    &format!("underlines:{book_id}:{}", access.chapter.id),
+                    UNDERLINE_CACHE_BYTES,
+                    UNDERLINE_CACHE_RECORDS,
+                )
+                .and_then(|records| {
+                    source::WeReadClient::normalize_cached_underlines(&records.unwrap_or_default())
+                        .map_err(anyhow::Error::from)
+                }) {
+                Ok(underlines) => (underlines, true),
+                Err(_) => (Vec::new(), false),
+            }
+        } else {
+            (Vec::new(), true)
+        };
+        let chapter_cache = if underlines_ok {
+            self.build_preloaded_chapter_cache(book_id, &access, &prepared)
+        } else {
+            None
+        };
         Some(PreloadedChapter {
             book_id: book_id.to_owned(),
             chapter_index,
@@ -2637,6 +2671,7 @@ impl App {
             notes_panel: self.reader.notes_panel,
             prepared,
             chapter_cache,
+            underlines,
         })
     }
 
@@ -2702,18 +2737,6 @@ impl App {
         };
         let annotation_count = self.store.annotation_count(book_id).ok()?;
         let bookmark_count = self.store.bookmark_count(book_id).ok()?;
-        let has_cached_underlines = self.prefs.popular
-            && self
-                .store
-                .bounded_array_setting::<serde_json::Value>(
-                    &format!("underlines:{book_id}:{}", chapter.id),
-                    UNDERLINE_CACHE_BYTES,
-                    UNDERLINE_CACHE_RECORDS,
-                )
-                .map_or(true, |records| records.is_some_and(|v| !v.is_empty()));
-        if has_cached_underlines {
-            return None;
-        }
         let has_images = prepared
             .paginator
             .as_ref()
@@ -2936,11 +2959,6 @@ impl App {
         {
             return false;
         }
-        let remote_ranges = if is_cross_chapter {
-            Vec::new()
-        } else {
-            self.reader_page_underlines()
-        };
         let (layout, _) = self.reader_geometry();
         let (page_start, page_end, pages) = {
             let target_paginator = if is_cross_chapter {
@@ -2975,6 +2993,47 @@ impl App {
             }
             (page.start, page.end, pages)
         };
+        let remote_ranges = if is_cross_chapter {
+            if !self.prefs.popular {
+                Vec::new()
+            } else {
+                let preloaded = if forward {
+                    self.reader.preloaded_next_chapter.as_ref()
+                } else {
+                    self.reader.preloaded_prev_chapter.as_ref()
+                };
+                let Some(preloaded) = preloaded else {
+                    return false;
+                };
+                if preloaded.underlines.is_empty() {
+                    Vec::new()
+                } else {
+                    let Some(page) = preloaded
+                        .prepared
+                        .paginator
+                        .as_ref()
+                        .and_then(|p| p.pages.get(target_page_index))
+                    else {
+                        return false;
+                    };
+                    let mut projection = underline_projection::UnderlineProjection::default();
+                    let proj_key = ProjectionKey {
+                        body_revision: 1,
+                        underline_revision: 1,
+                        account_epoch: self.jobs.account_epoch(),
+                    };
+                    match projection
+                        .ensure(proj_key, &preloaded.prepared.body, &preloaded.underlines)
+                        .and_then(|_| projection.page_ranges(&page.lines))
+                    {
+                        Ok(ranges) => ranges,
+                        Err(_) => return false,
+                    }
+                }
+            }
+        } else {
+            self.reader_page_underlines_for_page(target_page_index)
+        };
         let annotations = if self.prefs.mine && target_cache.has_annotations {
             let Ok(notes) = self.note_geometry(&book_id, target_chapter, page_start, page_end)
             else {
@@ -3003,20 +3062,21 @@ impl App {
         };
         let view_budget = LayoutBudget::default();
         let rows = {
-            let target_paginator = if is_cross_chapter {
-                if forward {
-                    self.reader
-                        .preloaded_next_chapter
-                        .as_ref()
-                        .and_then(|p| p.prepared.paginator.as_ref())
+            let (target_paginator, target_underlines) = if is_cross_chapter {
+                let preloaded = if forward {
+                    self.reader.preloaded_next_chapter.as_ref()
                 } else {
-                    self.reader
-                        .preloaded_prev_chapter
-                        .as_ref()
-                        .and_then(|p| p.prepared.paginator.as_ref())
-                }
+                    self.reader.preloaded_prev_chapter.as_ref()
+                };
+                (
+                    preloaded.and_then(|p| p.prepared.paginator.as_ref()),
+                    preloaded.map_or(&[][..], |p| p.underlines.as_slice()),
+                )
             } else {
-                self.reader.paginator.as_ref()
+                (
+                    self.reader.paginator.as_ref(),
+                    self.reader.underlines.as_slice(),
+                )
             };
             let Some(page) = target_paginator.and_then(|p| p.pages.get(target_page_index)) else {
                 return false;
@@ -3027,6 +3087,7 @@ impl App {
                 &layout,
                 &annotations,
                 &remote_ranges,
+                target_underlines,
                 &view_budget,
             ) else {
                 return false;
@@ -4227,6 +4288,8 @@ impl App {
             "popular" => {
                 self.prefs.popular = !self.prefs.popular;
                 self.save_preferences()?;
+                self.reader.preloaded_next_chapter = None;
+                self.reader.preloaded_prev_chapter = None;
                 if self.prefs.popular {
                     self.load_reader_underlines(true)?;
                 } else {
@@ -4603,6 +4666,7 @@ impl App {
                 locked: false,
             },
             chapter_cache: self.reader.chapter_cache.take(),
+            underlines: std::mem::take(&mut self.reader.underlines),
         }
     }
 
@@ -4641,7 +4705,7 @@ impl App {
                                 &next_cache,
                             )
                         {
-                            let cached = self.reader.prerendered_next_page.take().unwrap();
+                            let mut cached = self.reader.prerendered_next_page.take().unwrap();
                             let previous_current = self.reader.prerendered_current_page.take();
                             let outgoing = self.stash_current_chapter_as_preloaded(
                                 preloaded.prepared.book.clone(),
@@ -4649,7 +4713,17 @@ impl App {
                                 true,
                             );
                             let frame_to_present = cached.frame.clone();
-                            self.install_fast_cross_chapter_load(preloaded.prepared, next_cache);
+                            self.install_fast_cross_chapter_load(
+                                preloaded.prepared,
+                                next_cache,
+                                preloaded.underlines,
+                            );
+                            cached.key.underline_revision =
+                                if self.prefs.popular && !self.reader.underlines.is_empty() {
+                                    self.reader.underline_revision
+                                } else {
+                                    0
+                                };
                             self.reader.preloaded_prev_chapter = Some(outgoing);
                             self.refresh_display(RefreshReason::ReaderTurn);
                             if self.platform.queue_prerendered_frame(frame_to_present)? {
@@ -4714,7 +4788,7 @@ impl App {
                                 &prev_cache,
                             )
                         {
-                            let cached = self.reader.prerendered_prev_page.take().unwrap();
+                            let mut cached = self.reader.prerendered_prev_page.take().unwrap();
                             let previous_current = self.reader.prerendered_current_page.take();
                             let outgoing = self.stash_current_chapter_as_preloaded(
                                 preloaded.prepared.book.clone(),
@@ -4722,7 +4796,17 @@ impl App {
                                 false,
                             );
                             let frame_to_present = cached.frame.clone();
-                            self.install_fast_cross_chapter_load(preloaded.prepared, prev_cache);
+                            self.install_fast_cross_chapter_load(
+                                preloaded.prepared,
+                                prev_cache,
+                                preloaded.underlines,
+                            );
+                            cached.key.underline_revision =
+                                if self.prefs.popular && !self.reader.underlines.is_empty() {
+                                    self.reader.underline_revision
+                                } else {
+                                    0
+                                };
                             self.reader.preloaded_next_chapter = Some(outgoing);
                             self.refresh_display(RefreshReason::ReaderTurn);
                             if self.platform.queue_prerendered_frame(frame_to_present)? {

@@ -225,7 +225,7 @@ pub struct RemoteReview {
     pub recommended: bool,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteUnderline {
     pub range: String,
     pub text: String,

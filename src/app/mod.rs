@@ -357,7 +357,7 @@ impl ReaderState {
     }
 
     fn replace_underlines(&mut self, underlines: Vec<RemoteUnderline>) {
-        let changed = !(self.underlines.is_empty() && underlines.is_empty());
+        let changed = self.underlines != underlines;
         self.underlines = underlines;
         self.underline_projection.clear();
         self.thought_context = None;

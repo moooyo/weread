@@ -733,6 +733,71 @@ fn prerendered_next_page_queues_fast_frame_and_commits_position_after_present() 
             app.dispatch("reader", "bookmark", "")?;
             assert_ne!(app.reader.marks_revision, cached_marks_rev);
             assert!(app.reader.prerendered_next_page.is_none());
+
+            // Cross-chapter forward and backward turns into a chapter with cached
+            // popular underlines must still hit Route B and install the underlines.
+            ui.global::<ShellModel>().set_toast("".into());
+            app.toast_until = None;
+            let next_chapter = current_chapter + 1;
+            let next_uid = format!("pointer-turn-{next_chapter}");
+            app.store.set_setting(
+                &format!("underlines:{POINTER_TURN_BOOK}:{next_uid}"),
+                &vec![serde_json::json!({
+                    "range": "0-24",
+                    "text": "Paragraph 000: Clean tex",
+                    "count": 88,
+                    "thoughts": 4
+                })],
+            )?;
+            app.reader.preloaded_next_chapter = None;
+            app.reader.preloaded_prev_chapter = None;
+            app.reader.clear_prerendered_frames();
+            let last_index = app.reader.paginator.as_ref().unwrap().pages.len() - 1;
+            app.reader.paginator.as_mut().unwrap().set_page(last_index);
+            app.render()?;
+            app.tick()?;
+            assert!(
+                app.reader
+                    .preloaded_next_chapter
+                    .as_ref()
+                    .and_then(|p| p.chapter_cache.as_ref())
+                    .is_some(),
+                "preloaded next chapter with cached underlines must retain chapter_cache"
+            );
+            assert_eq!(
+                app.reader
+                    .prerendered_next_page
+                    .as_ref()
+                    .map(|p| (p.key.chapter_index, p.key.page_index)),
+                Some((next_chapter, 0))
+            );
+            let queued_before_xchap = sink.queued.lock().unwrap().len();
+            app.dispatch("reader", "turn", "1")?;
+            assert_eq!(sink.queued.lock().unwrap().len(), queued_before_xchap + 1);
+            assert_eq!(
+                app.route,
+                Route::Reader(POINTER_TURN_BOOK.into(), next_chapter)
+            );
+            assert_eq!(app.reader.underlines.len(), 1);
+            assert_eq!(app.reader.underlines[0].count, 88);
+            app.on_fast_frame_presented(true)?;
+            assert!(app.reader.prerendered_current_page.is_some());
+            // Next idle tick pre-renders the stashed previous chapter's last page
+            // (with its stashed underlines) for backward cross-chapter Route B.
+            app.tick()?;
+
+            // Turning back across the boundary preserves Route B in reverse too.
+            let queued_before_xchap_back = sink.queued.lock().unwrap().len();
+            app.dispatch("reader", "turn", "-1")?;
+            assert_eq!(
+                sink.queued.lock().unwrap().len(),
+                queued_before_xchap_back + 1
+            );
+            assert_eq!(
+                app.route,
+                Route::Reader(POINTER_TURN_BOOK.into(), current_chapter)
+            );
+            app.on_fast_frame_presented(true)?;
         }
         application.borrow_mut().terminal_shutdown()?;
         ui.hide()?;

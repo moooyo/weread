@@ -12,21 +12,77 @@ const FONTS: &[(&str, &[u8])] = &[
 
 #[test]
 fn expanded_fonts_match_the_accepted_font_manifest() {
+    use std::collections::BTreeMap;
+    use std::io::Read;
+
+    fn parse_sfnt_tables(data: &[u8]) -> BTreeMap<[u8; 4], (usize, &[u8])> {
+        let count = u16::from_be_bytes([data[4], data[5]]) as usize;
+        let mut tables = BTreeMap::new();
+        for index in 0..count {
+            let rec = 12 + index * 16;
+            let tag: [u8; 4] = data[rec..rec + 4].try_into().unwrap();
+            let offset = u32::from_be_bytes(data[rec + 8..rec + 12].try_into().unwrap()) as usize;
+            let length = u32::from_be_bytes(data[rec + 12..rec + 16].try_into().unwrap()) as usize;
+            tables.insert(tag, (offset, &data[offset..offset + length]));
+        }
+        tables
+    }
+
     let manifest: serde_json::Value =
         serde_json::from_str(include_str!("../assets/fonts/manifest.json")).unwrap();
     let entries = manifest["fonts"].as_array().unwrap();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     for (name, bytes) in FONTS {
         let entry = entries
             .iter()
             .find(|entry| entry["decompressed_file"] == *name)
             .unwrap();
+        let compressed = std::fs::File::open(root.join(format!("assets/fonts/{name}.gz"))).unwrap();
+        let mut raw = Vec::new();
+        flate2::read::GzDecoder::new(compressed)
+            .read_to_end(&mut raw)
+            .unwrap();
         assert_eq!(
-            bytes.len() as u64,
+            raw.len() as u64,
             entry["decompressed_bytes"].as_u64().unwrap()
         );
         assert_eq!(
-            hex::encode(Sha256::digest(bytes)),
+            hex::encode(Sha256::digest(&raw)),
             entry["decompressed_sha256"].as_str().unwrap()
+        );
+
+        let raw_tables = parse_sfnt_tables(&raw);
+        let repacked_tables = parse_sfnt_tables(bytes);
+        for dropped in [b"vhea", b"vmtx", b"VORG"] {
+            assert!(
+                !repacked_tables.contains_key(dropped),
+                "{name} still contains unused vertical table {:?}",
+                std::str::from_utf8(dropped)
+            );
+        }
+        let mut max_non_cff_end = 0usize;
+        for (tag, (_, raw_slice)) in &raw_tables {
+            if matches!(tag, b"vhea" | b"vmtx" | b"VORG") {
+                continue;
+            }
+            let &(repacked_off, repacked_slice) = repacked_tables
+                .get(tag)
+                .unwrap_or_else(|| panic!("{name} missing retained table {:?}", tag));
+            if tag == b"head" {
+                // `head.checkSumAdjustment` (bytes 8..12) updates when tables move.
+                assert_eq!(&repacked_slice[..8], &raw_slice[..8], "{name} head prefix");
+                assert_eq!(&repacked_slice[12..], &raw_slice[12..], "{name} head suffix");
+            } else {
+                assert_eq!(repacked_slice, *raw_slice, "{name} table {:?}", tag);
+            }
+            if tag != b"CFF " {
+                max_non_cff_end = max_non_cff_end.max(repacked_off + repacked_slice.len());
+            }
+        }
+        let (cff_off, _) = repacked_tables[b"CFF "];
+        assert!(
+            cff_off >= max_non_cff_end,
+            "{name} CFF table ({cff_off}) must sit after all horizontal metadata tables ({max_non_cff_end})"
         );
     }
     assert_eq!(
