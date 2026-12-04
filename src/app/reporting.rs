@@ -6,7 +6,7 @@ mod outbox;
 mod active_budget_tests;
 
 use super::*;
-use anyhow::{bail, ensure};
+use anyhow::ensure;
 pub(super) use outbox::{AllocationCapacity, AllocationLimits};
 use outbox::{
     AllocationExtra, AllocationInput, BatchState, ReportInputPhase, ReportOutbox,
@@ -185,8 +185,6 @@ struct ActiveInputLimits {
     metadata_bytes: usize,
     scratch_bytes: usize,
     work_bytes: usize,
-    nodes: usize,
-    depth: usize,
 }
 
 impl Default for ActiveInputLimits {
@@ -196,8 +194,6 @@ impl Default for ActiveInputLimits {
             metadata_bytes: 64 * 1024 * 1024,
             scratch_bytes: 64 * 1024 * 1024,
             work_bytes: 128 * 1024 * 1024,
-            nodes: 4096,
-            depth: 64,
         }
     }
 }
@@ -210,8 +206,6 @@ impl ActiveInputLimits {
             metadata_bytes: self.metadata_bytes.min(maximum.metadata_bytes),
             scratch_bytes: self.scratch_bytes.min(maximum.scratch_bytes),
             work_bytes: self.work_bytes.min(maximum.work_bytes),
-            nodes: self.nodes.min(maximum.nodes),
-            depth: self.depth.min(maximum.depth),
         }
     }
 }
@@ -224,9 +218,6 @@ struct ActiveInputCapacity {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct ActiveInputStats {
-    callbacks: usize,
-    lexical_bytes: usize,
-    lexical_nodes: usize,
     full_deserializations: usize,
     header_deserializations: usize,
     selected_string_bytes: usize,
@@ -235,10 +226,6 @@ struct ActiveInputStats {
     write_attempts: usize,
     write_commits: usize,
     rejections: usize,
-    encoded_demand: usize,
-    metadata_demand: usize,
-    scratch_demand: usize,
-    work_demand: usize,
 }
 
 #[cfg(test)]
@@ -267,24 +254,6 @@ fn observe_active_input(observe: impl FnOnce(&mut ActiveInputStats)) {
     let _ = observe;
 }
 
-fn active_add(left: usize, right: usize) -> Result<usize> {
-    left.checked_add(right).ok_or_else(|| {
-        ActiveInputCapacity {
-            resource: "arithmetic",
-        }
-        .into()
-    })
-}
-
-fn active_mul(left: usize, right: usize) -> Result<usize> {
-    left.checked_mul(right).ok_or_else(|| {
-        ActiveInputCapacity {
-            resource: "arithmetic",
-        }
-        .into()
-    })
-}
-
 fn active_admit(resource: &'static str, bytes: usize, maximum: usize) -> Result<()> {
     if bytes > maximum {
         observe_active_input(|stats| stats.rejections += 1);
@@ -293,566 +262,13 @@ fn active_admit(resource: &'static str, bytes: usize, maximum: usize) -> Result<
     Ok(())
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum ActiveJsonContext {
-    Run,
-    Position,
-    Deferred,
-    Other,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum ActiveJsonField {
-    Id,
-    Account,
-    Book,
-    LocalId,
-    Started,
-    Observed,
-    Eligible,
-    Allocated,
-    Last,
-    ObserverStart,
-    ObserverBase,
-    LocalChapter,
-    LocalAnchor,
-    Position,
-    Run,
-    ChapterUid,
-    ChapterIndex,
-    ChapterOffset,
-    Progress,
-    Summary,
-    Updated,
-    Device,
-    Other,
-}
-
-#[derive(Clone, Copy)]
-struct ActiveJsonFrame {
-    context: ActiveJsonContext,
-    field: ActiveJsonField,
-    seen: u32,
-    object: bool,
-    state: u8,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum ActiveJsonKind {
-    String,
-    Number,
-    Object,
-    Array,
-    Null,
-    Bool,
-}
-
-fn active_json_expected(frame: ActiveJsonFrame) -> Option<ActiveJsonKind> {
-    use ActiveJsonContext as C;
-    use ActiveJsonField as F;
-    match (frame.context, frame.field) {
-        (C::Run, F::Id | F::Account | F::Book | F::LocalId)
-        | (C::Position, F::ChapterUid | F::Summary | F::Device) => Some(ActiveJsonKind::String),
-        (
-            C::Run,
-            F::Started
-            | F::Observed
-            | F::Eligible
-            | F::Allocated
-            | F::Last
-            | F::ObserverStart
-            | F::ObserverBase
-            | F::LocalChapter
-            | F::LocalAnchor,
-        )
-        | (C::Position, F::ChapterIndex | F::ChapterOffset | F::Progress | F::Updated) => {
-            Some(ActiveJsonKind::Number)
-        }
-        (C::Run, F::Position) | (C::Deferred, F::Run) => Some(ActiveJsonKind::Object),
-        _ => None,
-    }
-}
-
-fn active_json_value(
-    frame: ActiveJsonFrame,
-    kind: ActiveJsonKind,
-    token: Option<&str>,
-) -> Result<()> {
-    if let Some(expected) = active_json_expected(frame) {
-        let optional_position = frame.context == ActiveJsonContext::Run
-            && frame.field == ActiveJsonField::Position
-            && kind == ActiveJsonKind::Null;
-        ensure!(
-            expected == kind || optional_position,
-            "stored report field has the wrong JSON type"
-        );
-        if expected == ActiveJsonKind::Number {
-            let token = token.expect("Numeric tokens are borrowed before validation");
-            ensure!(token.len() <= 20, "stored report counter is too long");
-            match frame.field {
-                ActiveJsonField::Started
-                | ActiveJsonField::Last
-                | ActiveJsonField::ObserverStart
-                | ActiveJsonField::Updated => {
-                    token.parse::<i64>()?;
-                }
-                ActiveJsonField::LocalChapter
-                | ActiveJsonField::LocalAnchor
-                | ActiveJsonField::ChapterIndex
-                | ActiveJsonField::ChapterOffset
-                | ActiveJsonField::Progress => {
-                    token.parse::<u32>()?;
-                }
-                _ => {
-                    token.parse::<u64>()?;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn active_json_complete(frame: ActiveJsonFrame) -> Result<()> {
-    use ActiveJsonField::*;
-    let required: &[ActiveJsonField] = match frame.context {
-        ActiveJsonContext::Run => &[
-            Id,
-            Account,
-            Book,
-            Started,
-            Observed,
-            Eligible,
-            Allocated,
-            Last,
-            LocalChapter,
-            LocalAnchor,
-        ],
-        ActiveJsonContext::Position => &[
-            ChapterUid,
-            ChapterIndex,
-            ChapterOffset,
-            Progress,
-            Summary,
-            Updated,
-            Device,
-        ],
-        ActiveJsonContext::Deferred => &[Run],
-        ActiveJsonContext::Other => &[],
-    };
-    ensure!(
-        required
-            .iter()
-            .all(|field| frame.seen & (1_u32 << (*field as u32)) != 0),
-        "stored report JSON is missing a required field"
-    );
-    Ok(())
-}
-
-fn active_json_number(token: &str) -> bool {
-    let bytes = token.as_bytes();
-    let mut position = usize::from(bytes.first() == Some(&b'-'));
-    match bytes.get(position) {
-        Some(b'0') => position += 1,
-        Some(b'1'..=b'9') => {
-            position += 1;
-            while bytes.get(position).is_some_and(u8::is_ascii_digit) {
-                position += 1;
-            }
-        }
-        _ => return false,
-    }
-    if bytes.get(position) == Some(&b'.') {
-        position += 1;
-        let start = position;
-        while bytes.get(position).is_some_and(u8::is_ascii_digit) {
-            position += 1;
-        }
-        if position == start {
-            return false;
-        }
-    }
-    if matches!(bytes.get(position), Some(b'e' | b'E')) {
-        position += 1;
-        if matches!(bytes.get(position), Some(b'+' | b'-')) {
-            position += 1;
-        }
-        let start = position;
-        while bytes.get(position).is_some_and(u8::is_ascii_digit) {
-            position += 1;
-        }
-        if position == start {
-            return false;
-        }
-    }
-    position == bytes.len()
-}
-
-#[derive(Default)]
-struct ActiveJsonInspection {
-    text_bytes: usize,
-    header_bytes: usize,
-    largest_string: usize,
-    largest_header_string: usize,
-}
-
-fn active_json_field(name: &str) -> ActiveJsonField {
-    use ActiveJsonField::*;
-    match name {
-        "id" => Id,
-        "account_key" => Account,
-        "book_id" => Book,
-        "local_session_id" => LocalId,
-        "started_at" => Started,
-        "observed_seconds" => Observed,
-        "eligible_seconds" => Eligible,
-        "allocated_seconds" => Allocated,
-        "last_checkpoint_at" => Last,
-        "observer_started_at" => ObserverStart,
-        "observer_seconds_base" => ObserverBase,
-        "local_chapter" => LocalChapter,
-        "local_anchor" => LocalAnchor,
-        "position" => Position,
-        "run" => Run,
-        "chapter_uid" => ChapterUid,
-        "chapter_index" => ChapterIndex,
-        "chapter_offset" => ChapterOffset,
-        "progress" => Progress,
-        "summary" => Summary,
-        "updated_at" => Updated,
-        "device" => Device,
-        _ => Other,
-    }
-}
-
-fn active_json_character(raw: &str, position: &mut usize) -> Result<char> {
-    let bytes = raw.as_bytes();
-    let byte = *bytes
-        .get(*position)
-        .ok_or_else(|| anyhow::anyhow!("unfinished stored report JSON string"))?;
-    if byte != b'\\' {
-        let value = raw[*position..].chars().next().unwrap();
-        ensure!(
-            value >= '\u{20}',
-            "invalid control character in stored report JSON string"
-        );
-        *position += value.len_utf8();
-        return Ok(value);
-    }
-    *position += 1;
-    let escaped = *bytes
-        .get(*position)
-        .ok_or_else(|| anyhow::anyhow!("unfinished stored report JSON escape"))?;
-    *position += 1;
-    let value = match escaped {
-        b'"' => '"',
-        b'\\' => '\\',
-        b'/' => '/',
-        b'b' => '\u{08}',
-        b'f' => '\u{0c}',
-        b'n' => '\n',
-        b'r' => '\r',
-        b't' => '\t',
-        b'u' => {
-            let end = active_add(*position, 4)?;
-            let first = u16::from_str_radix(
-                raw.get(*position..end)
-                    .ok_or_else(|| anyhow::anyhow!("short stored report Unicode escape"))?,
-                16,
-            )?;
-            *position = end;
-            let scalar = if (0xd800..=0xdbff).contains(&first) {
-                ensure!(
-                    bytes.get(*position..active_add(*position, 2)?) == Some(&b"\\u"[..]),
-                    "unpaired stored report Unicode surrogate"
-                );
-                *position += 2;
-                let end = active_add(*position, 4)?;
-                let second = u16::from_str_radix(
-                    raw.get(*position..end)
-                        .ok_or_else(|| anyhow::anyhow!("short stored report Unicode surrogate"))?,
-                    16,
-                )?;
-                ensure!(
-                    (0xdc00..=0xdfff).contains(&second),
-                    "unpaired stored report Unicode surrogate"
-                );
-                *position = end;
-                0x10000 + (u32::from(first) - 0xd800) * 1024 + u32::from(second) - 0xdc00
-            } else {
-                u32::from(first)
-            };
-            char::from_u32(scalar)
-                .ok_or_else(|| anyhow::anyhow!("invalid stored report Unicode scalar"))?
-        }
-        _ => bail!("invalid stored report JSON escape"),
-    };
-    Ok(value)
-}
-
-fn inspect_active_json(
-    raw: &str,
-    deferred: bool,
-    limits: ActiveInputLimits,
-) -> Result<ActiveJsonInspection> {
-    ensure!(
-        raw.trim_start().starts_with('{'),
-        "stored report run must be a JSON object"
-    );
-    active_admit(
-        "JSON traversal work",
-        active_mul(raw.len(), 4)?,
-        limits.work_bytes,
-    )?;
-    let mut inspection = ActiveJsonInspection::default();
-    let mut frames = [ActiveJsonFrame {
-        context: ActiveJsonContext::Other,
-        field: ActiveJsonField::Other,
-        seen: 0,
-        object: true,
-        state: 0,
-    }; 64];
-    let bytes = raw.as_bytes();
-    let mut position = 0usize;
-    let mut depth = 0usize;
-    let mut nodes = 0usize;
-    let mut started = false;
-    while position < bytes.len() {
-        match bytes[position] {
-            b' ' | b'\n' | b'\r' | b'\t' => {
-                position += 1;
-                continue;
-            }
-            b':' => {
-                ensure!(
-                    depth > 0 && frames[depth - 1].object && frames[depth - 1].state == 1,
-                    "unexpected stored report JSON colon"
-                );
-                frames[depth - 1].state = 2;
-                position += 1;
-                continue;
-            }
-            b',' => {
-                ensure!(
-                    depth > 0 && frames[depth - 1].state == 3,
-                    "unexpected stored report JSON comma"
-                );
-                frames[depth - 1].field = ActiveJsonField::Other;
-                frames[depth - 1].state = 4;
-                position += 1;
-                continue;
-            }
-            b'{' | b'[' => {
-                active_admit("JSON depth", active_add(depth, 1)?, limits.depth)?;
-                let context = if depth == 0 {
-                    ensure!(!started, "trailing stored report JSON object");
-                    started = true;
-                    if deferred {
-                        ActiveJsonContext::Deferred
-                    } else {
-                        ActiveJsonContext::Run
-                    }
-                } else {
-                    let parent = frames[depth - 1];
-                    ensure!(
-                        if parent.object {
-                            parent.state == 2
-                        } else {
-                            matches!(parent.state, 0 | 4)
-                        },
-                        "unexpected stored report JSON container"
-                    );
-                    active_json_value(
-                        parent,
-                        if bytes[position] == b'{' {
-                            ActiveJsonKind::Object
-                        } else {
-                            ActiveJsonKind::Array
-                        },
-                        None,
-                    )?;
-                    frames[depth - 1].state = 3;
-                    match (
-                        frames[depth - 1].context,
-                        frames[depth - 1].field,
-                        bytes[position],
-                    ) {
-                        (ActiveJsonContext::Deferred, ActiveJsonField::Run, b'{') => {
-                            ActiveJsonContext::Run
-                        }
-                        (ActiveJsonContext::Run, ActiveJsonField::Position, b'{') => {
-                            ActiveJsonContext::Position
-                        }
-                        _ => ActiveJsonContext::Other,
-                    }
-                };
-                frames[depth] = ActiveJsonFrame {
-                    context,
-                    field: ActiveJsonField::Other,
-                    seen: 0,
-                    object: bytes[position] == b'{',
-                    state: 0,
-                };
-                depth += 1;
-                position += 1;
-            }
-            b'}' | b']' => {
-                ensure!(depth > 0, "unbalanced stored report JSON");
-                let frame = frames[depth - 1];
-                ensure!(
-                    frame.object == (bytes[position] == b'}') && matches!(frame.state, 0 | 3),
-                    "unbalanced or incomplete stored report JSON container"
-                );
-                active_json_complete(frame)?;
-                depth -= 1;
-                position += 1;
-                continue;
-            }
-            b'"' => {
-                ensure!(depth > 0, "trailing stored report JSON string");
-                let parent = frames[depth - 1];
-                let key = parent.object && matches!(parent.state, 0 | 4);
-                ensure!(
-                    key || if parent.object {
-                        parent.state == 2
-                    } else {
-                        matches!(parent.state, 0 | 4)
-                    },
-                    "unexpected stored report JSON string"
-                );
-                let start = position;
-                position += 1;
-                let mut decoded = 0usize;
-                let mut name = [0u8; 64];
-                let mut name_length = 0usize;
-                while bytes.get(position) != Some(&b'"') {
-                    let value = active_json_character(raw, &mut position)?;
-                    decoded = active_add(decoded, value.len_utf8())?;
-                    if name_length < name.len() {
-                        let mut encoded = [0u8; 4];
-                        let text = value.encode_utf8(&mut encoded);
-                        if name_length + text.len() <= name.len() {
-                            name[name_length..name_length + text.len()]
-                                .copy_from_slice(text.as_bytes());
-                        }
-                    }
-                    name_length = active_add(name_length, value.len_utf8())?;
-                }
-                position += 1;
-                let encoded = position - start;
-                inspection.largest_string = inspection.largest_string.max(encoded);
-                let mut next = position;
-                while bytes.get(next).is_some_and(u8::is_ascii_whitespace) {
-                    next += 1;
-                }
-                if key {
-                    ensure!(
-                        bytes.get(next) == Some(&b':'),
-                        "stored report JSON field is missing its colon"
-                    );
-                    inspection.largest_header_string =
-                        inspection.largest_header_string.max(encoded);
-                    let field = if name_length <= name.len() {
-                        active_json_field(std::str::from_utf8(&name[..name_length])?)
-                    } else {
-                        ActiveJsonField::Other
-                    };
-                    let frame = &mut frames[depth - 1];
-                    if field != ActiveJsonField::Other && frame.context != ActiveJsonContext::Other
-                    {
-                        let bit = 1_u32 << (field as u32);
-                        ensure!(frame.seen & bit == 0, "duplicate stored report JSON field");
-                        frame.seen |= bit;
-                    }
-                    frame.field = field;
-                    frame.state = 1;
-                } else {
-                    let frame = frames[depth - 1];
-                    active_json_value(frame, ActiveJsonKind::String, None)?;
-                    frames[depth - 1].state = 3;
-                    let header = frame.context == ActiveJsonContext::Run
-                        && matches!(
-                            frame.field,
-                            ActiveJsonField::Id
-                                | ActiveJsonField::Account
-                                | ActiveJsonField::Book
-                                | ActiveJsonField::LocalId
-                        );
-                    let selected = header
-                        || frame.context == ActiveJsonContext::Position
-                            && matches!(
-                                frame.field,
-                                ActiveJsonField::ChapterUid
-                                    | ActiveJsonField::Summary
-                                    | ActiveJsonField::Device
-                            );
-                    if selected {
-                        inspection.text_bytes = active_add(inspection.text_bytes, decoded)?;
-                    }
-                    if header {
-                        inspection.header_bytes = active_add(inspection.header_bytes, decoded)?;
-                        inspection.largest_header_string =
-                            inspection.largest_header_string.max(encoded);
-                        let maximum = match frame.field {
-                            ActiveJsonField::Book => 2048,
-                            ActiveJsonField::Account => 64,
-                            _ => 256,
-                        };
-                        ensure!(decoded <= maximum, "invalid stored active identity field");
-                    }
-                    if frame.context == ActiveJsonContext::Position
-                        && frame.field == ActiveJsonField::ChapterUid
-                    {
-                        active_admit("chapter UID bytes", decoded, 4096)?;
-                    }
-                }
-            }
-            _ => {
-                ensure!(depth > 0, "trailing stored report JSON token");
-                let frame = frames[depth - 1];
-                ensure!(
-                    if frame.object {
-                        frame.state == 2
-                    } else {
-                        matches!(frame.state, 0 | 4)
-                    },
-                    "unexpected stored report JSON token"
-                );
-                let start = position;
-                while bytes.get(position).is_some_and(|byte| {
-                    !matches!(byte, b',' | b'}' | b']' | b' ' | b'\n' | b'\r' | b'\t')
-                }) {
-                    position += 1;
-                }
-                ensure!(position > start, "invalid stored report JSON token");
-                let token = &raw[start..position];
-                let kind = match token {
-                    "null" => ActiveJsonKind::Null,
-                    "true" | "false" => ActiveJsonKind::Bool,
-                    _ if active_json_number(token) => ActiveJsonKind::Number,
-                    _ => bail!("invalid stored report JSON token"),
-                };
-                active_json_value(frame, kind, Some(token))?;
-                frames[depth - 1].state = 3;
-            }
-        }
-        nodes = active_add(nodes, 1)?;
-        active_admit("JSON nodes", nodes, limits.nodes)?;
-    }
-    ensure!(started && depth == 0, "unbalanced stored report JSON");
-    observe_active_input(|stats| {
-        stats.lexical_bytes += raw.len();
-        stats.lexical_nodes += nodes;
-    });
-    Ok(inspection)
-}
-
 fn active_store_limits(limits: ActiveInputLimits) -> crate::store::StoredSettingReadLimits {
     crate::store::StoredSettingReadLimits {
         encoded_bytes: limits.encoded_bytes,
         utf8_bytes: limits.encoded_bytes,
         work_bytes: limits.work_bytes,
         scratch_bytes: limits.scratch_bytes,
-        json_passes: 2,
+        json_passes: 1,
     }
 }
 
@@ -873,190 +289,88 @@ fn active_store_error(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
-fn admit_active_raw(
-    raw: &str,
-    key: &str,
-    metadata: crate::store::StoredSettingTextMetadata,
-    deferred: bool,
-    header: bool,
-) -> Result<ActiveJsonInspection> {
-    let limits = active_input_limits();
-    active_admit("UTF-8 bytes", raw.len(), limits.encoded_bytes)?;
-    let inspection = inspect_active_json(raw, deferred, limits)?;
-    let text = if header {
-        inspection.header_bytes
-    } else {
-        inspection.text_bytes
-    };
-    let fixed = if header {
-        std::mem::size_of::<ActiveHeader>()
-    } else {
-        std::mem::size_of::<ActiveRun>()
-    };
-    let owned = active_mul(active_add(text, fixed)?, 2)?;
-    let largest = if header {
-        inspection.largest_header_string
-    } else {
-        inspection.largest_string
-    };
-    let parser = largest
-        .max(256)
-        .checked_next_power_of_two()
-        .ok_or(ActiveInputCapacity {
-            resource: "parser scratch",
-        })?;
-    let live = active_add(metadata.vm_scratch_bytes, active_add(parser, owned)?)?;
-    let acquisition = active_add(
-        metadata.vm_scratch_bytes,
-        active_add(active_mul(metadata.utf8_bytes_upper, 2)?, 256)?,
-    )?;
-    let scratch = live.max(acquisition);
-    let callback_work = active_add(active_mul(raw.len(), if header { 4 } else { 8 })?, owned)?;
-    let acquisition_work = active_add(
-        active_mul(metadata.utf8_bytes_upper, 3)?,
-        active_mul(key.len(), 2)?,
-    )?;
-    let work = callback_work.max(acquisition_work);
-    observe_active_input(|stats| {
-        stats.encoded_demand = metadata.encoded_bytes.max(metadata.utf8_bytes_upper);
-        stats.metadata_demand = owned;
-        stats.scratch_demand = scratch;
-        stats.work_demand = work;
-    });
-    active_admit("selected metadata", owned, limits.metadata_bytes)?;
-    active_admit("VM/parser/owned scratch", scratch, limits.scratch_bytes)?;
-    active_admit("JSON/read/copy work", work, limits.work_bytes)?;
-    Ok(inspection)
-}
-
 fn read_active_run(store: &Store, key: &str, deferred: bool) -> Result<Option<ActiveRun>> {
+    let limits = active_input_limits();
     store
-        .with_bounded_setting_text(
-            key,
-            active_store_limits(active_input_limits()),
-            |raw, metadata| {
-                observe_active_input(|stats| stats.callbacks += 1);
-                let inspection = admit_active_raw(raw, key, metadata, deferred, false)?;
-                observe_active_input(|stats| {
-                    stats.full_deserializations += 1;
-                    stats.selected_string_bytes += inspection.text_bytes;
-                });
-                let active = if deferred {
-                    serde_json::from_str::<DeferredAllocation>(raw)?.run
-                } else {
-                    serde_json::from_str::<ActiveRun>(raw)?
-                };
-                validate_active(&active)?;
-                if deferred {
-                    ensure!(
-                        key == format!(
-                            "{ALLOCATION_DEBT_PREFIX}{}:{}",
-                            active.account_key, active.id
-                        ),
-                        "deferred report key changed its run identity"
-                    );
-                }
-                Ok(active)
-            },
-        )
+        .with_bounded_setting_text(key, active_store_limits(limits), |raw, _| {
+            active_admit("active metadata", raw.len(), limits.metadata_bytes)?;
+            let active = if deferred {
+                serde_json::from_str::<DeferredAllocation>(raw)?.run
+            } else {
+                serde_json::from_str::<ActiveRun>(raw)?
+            };
+            validate_active(&active)?;
+            if deferred {
+                ensure!(
+                    key == format!(
+                        "{ALLOCATION_DEBT_PREFIX}{}:{}",
+                        active.account_key, active.id
+                    ),
+                    "deferred report key changed its run identity"
+                );
+            }
+            observe_active_input(|stats| {
+                stats.full_deserializations += 1;
+                stats.selected_string_bytes += active_text_bytes(&active);
+            });
+            Ok(active)
+        })
         .map_err(active_store_error)
 }
 
 fn read_active_header(store: &Store, key: &str, deferred: bool) -> Result<Option<ActiveHeader>> {
+    let limits = active_input_limits();
     store
-        .with_bounded_setting_text(
-            key,
-            active_store_limits(active_input_limits()),
-            |raw, metadata| {
-                observe_active_input(|stats| stats.callbacks += 1);
-                let inspection = admit_active_raw(raw, key, metadata, deferred, true)?;
-                observe_active_input(|stats| {
-                    stats.header_deserializations += 1;
-                    stats.selected_string_bytes += inspection.header_bytes;
-                });
-                let active = if deferred {
-                    serde_json::from_str::<DeferredHeader>(raw)?.run
-                } else {
-                    serde_json::from_str::<ActiveHeader>(raw)?
-                };
-                active.validate()?;
-                if deferred {
-                    ensure!(
-                        key == format!(
-                            "{ALLOCATION_DEBT_PREFIX}{}:{}",
-                            active.account_key, active.id
-                        ),
-                        "deferred report key changed its run identity"
-                    );
-                }
-                Ok(active)
-            },
-        )
+        .with_bounded_setting_text(key, active_store_limits(limits), |raw, _| {
+            active_admit("active metadata", raw.len(), limits.metadata_bytes)?;
+            let active = if deferred {
+                serde_json::from_str::<DeferredHeader>(raw)?.run
+            } else {
+                serde_json::from_str::<ActiveHeader>(raw)?
+            };
+            active.validate()?;
+            if deferred {
+                ensure!(
+                    key == format!(
+                        "{ALLOCATION_DEBT_PREFIX}{}:{}",
+                        active.account_key, active.id
+                    ),
+                    "deferred report key changed its run identity"
+                );
+            }
+            observe_active_input(|stats| {
+                stats.header_deserializations += 1;
+                stats.selected_string_bytes += active.id.len()
+                    + active.account_key.len()
+                    + active.book_id.len()
+                    + active.local_session_id.len();
+            });
+            Ok(active)
+        })
         .map_err(active_store_error)
 }
 
-fn active_text_bytes(active: &ActiveRun) -> Result<usize> {
-    let mut bytes = 0usize;
-    for text in [
-        &active.id,
-        &active.account_key,
-        &active.book_id,
-        &active.local_session_id,
-    ] {
-        bytes = active_add(bytes, text.len())?;
-    }
+fn active_text_bytes(active: &ActiveRun) -> usize {
+    let mut bytes = active.id.len()
+        + active.account_key.len()
+        + active.book_id.len()
+        + active.local_session_id.len();
     if let Some(position) = &active.position {
-        for text in [&position.chapter_uid, &position.summary, &position.device] {
-            bytes = active_add(bytes, text.len())?;
-        }
+        bytes += position.chapter_uid.len() + position.summary.len() + position.device.len();
     }
-    Ok(bytes)
+    bytes
 }
 
-fn active_encoded_bytes(value: &impl Serialize, text: usize) -> Result<usize> {
+fn encode_active_value(value: &impl Serialize) -> Result<String> {
     let limits = active_input_limits();
-    active_admit(
-        "encoding work",
-        active_add(active_mul(text, 8)?, 4096)?,
-        limits.work_bytes,
-    )?;
-    outbox::report_input_encoded_bytes(value, limits.encoded_bytes).map_err(|error| {
-        if report_capacity(&error) {
-            ActiveInputCapacity {
-                resource: "encoded output",
-            }
-            .into()
-        } else {
-            error
-        }
-    })
-}
-
-fn encode_active_value(value: &impl Serialize, text: usize, extra: usize) -> Result<String> {
-    let limits = active_input_limits();
-    let metadata = active_add(
-        active_mul(active_add(text, std::mem::size_of::<ActiveRun>())?, 2)?,
-        extra,
-    )?;
-    active_admit("maintenance metadata", metadata, limits.metadata_bytes)?;
-    let encoded = active_encoded_bytes(value, text)?;
-    active_admit(
-        "maintenance/output scratch",
-        active_add(metadata, encoded)?,
-        limits.scratch_bytes,
-    )?;
-    // The borrowed compact format is measured before requesting output storage.
-    let mut bytes = Vec::with_capacity(encoded);
-    serde_json::to_writer(&mut bytes, value)?;
-    ensure!(
-        bytes.len() == encoded,
-        "active report encoding changed after admission"
-    );
+    let encoded = serde_json::to_string(value)?;
+    active_admit("encoded output", encoded.len(), limits.encoded_bytes)?;
+    active_admit("maintenance/output scratch", encoded.len(), limits.scratch_bytes)?;
     observe_active_input(|stats| {
         stats.encode_calls += 1;
-        stats.encoded_bytes += encoded;
+        stats.encoded_bytes += encoded.len();
     });
-    Ok(String::from_utf8(bytes)?)
+    Ok(encoded)
 }
 
 fn read_debt_marker(store: &Store) -> Result<Option<String>> {
@@ -1068,37 +382,11 @@ fn read_debt_marker(store: &Store) -> Result<Option<String>> {
                 utf8_bytes: 8192,
                 work_bytes: 128 * 1024,
                 scratch_bytes: 64 * 1024,
-                json_passes: 2,
+                json_passes: 1,
             },
-            |raw, metadata| {
-                let raw = raw.trim();
-                ensure!(
-                    raw.starts_with('"'),
-                    "report debt marker must be a JSON string"
-                );
-                let mut position = 1usize;
-                let mut decoded = 0usize;
-                while raw.as_bytes().get(position) != Some(&b'"') {
-                    decoded = active_add(
-                        decoded,
-                        active_json_character(raw, &mut position)?.len_utf8(),
-                    )?;
-                    active_admit("debt marker bytes", decoded, 4096)?;
-                }
-                ensure!(
-                    raw[position + 1..].trim().is_empty(),
-                    "trailing report debt marker JSON"
-                );
-                let owned = active_mul(decoded, 2)?;
-                active_admit(
-                    "debt marker scratch",
-                    active_add(
-                        metadata.vm_scratch_bytes,
-                        active_add(active_mul(raw.len(), 2)?, owned)?,
-                    )?,
-                    64 * 1024,
-                )?;
+            |raw, _| {
                 let marker: String = serde_json::from_str(raw)?;
+                active_admit("debt marker bytes", marker.len(), 4096)?;
                 ensure!(
                     marker.starts_with(ALLOCATION_DEBT_PREFIX) && !marker.contains('\0'),
                     "invalid report debt marker"
@@ -1335,7 +623,6 @@ impl App {
             active.belongs_to_reader(self),
             "reading report belongs to another active run"
         );
-        validate_active(&active)?;
         let now = Utc::now().timestamp().max(active.started_at);
         let observed = self
             .reader
@@ -1875,7 +1162,7 @@ impl App {
 
     fn save_active_run(&self, active: &ActiveRun) -> Result<()> {
         validate_active(active)?;
-        let encoded = encode_active_value(active, active_text_bytes(active)?, 0)?;
+        let encoded = encode_active_value(active)?;
         self.commit_active_maintenance(&[(ACTIVE_KEY, encoded.as_str())], false)
     }
 
@@ -1951,11 +1238,7 @@ impl App {
                     observe_active_input(|stats| stats.write_commits += 1);
                 }
             } else if active.allocated_seconds != cursor {
-                let encoded = encode_active_value(
-                    &allocation_run_view(active, cursor, deferred),
-                    active_text_bytes(active)?,
-                    0,
-                )?;
+                let encoded = encode_active_value(&allocation_run_view(active, cursor, deferred))?;
                 self.commit_active_maintenance(&[(run_key, encoded.as_str())], false)?;
             }
             active.allocated_seconds = cursor;
@@ -2027,49 +1310,13 @@ impl App {
         } else {
             None
         };
-        let old_text = active_text_bytes(active)?;
-        let old_metadata = active_metadata_bytes(active)?;
-        let next_text = next.map(active_text_bytes).transpose()?.unwrap_or(0);
-        let next_metadata = next.map(active_metadata_bytes).transpose()?.unwrap_or(0);
-        let metadata = active_add(old_metadata, next_metadata)?;
-        active_admit(
-            "archive metadata",
-            metadata,
-            active_input_limits().metadata_bytes,
-        )?;
-        let debt_bytes = debt
-            .as_ref()
-            .map(|view| active_encoded_bytes(view, old_text))
-            .transpose()?
-            .unwrap_or(0);
-        let successor_bytes = next
-            .map(|view| active_encoded_bytes(view, next_text))
-            .transpose()?
-            .unwrap_or(0);
-        let total_encoded = active_add(debt_bytes, successor_bytes)?;
-        active_admit(
-            "archive encoded output",
-            total_encoded,
-            active_input_limits().encoded_bytes,
-        )?;
-        active_admit(
-            "archive/output scratch",
-            active_add(metadata, total_encoded)?,
-            active_input_limits().scratch_bytes,
-        )?;
-        let debt = debt
-            .as_ref()
-            .map(|view| encode_active_value(view, old_text, next_metadata))
-            .transpose()?;
-        let successor = next
-            .map(|view| {
-                encode_active_value(
-                    view,
-                    next_text,
-                    active_add(old_metadata, debt.as_ref().map_or(0, String::len))?,
-                )
-            })
-            .transpose()?;
+        let limits = active_input_limits();
+        let debt = debt.as_ref().map(encode_active_value).transpose()?;
+        let successor = next.map(encode_active_value).transpose()?;
+        let total_encoded = debt.as_ref().map_or(0, String::len)
+            + successor.as_ref().map_or(0, String::len);
+        active_admit("archive encoded output", total_encoded, limits.encoded_bytes)?;
+        active_admit("archive/output scratch", total_encoded, limits.scratch_bytes)?;
         let mut values = Vec::with_capacity(2);
         if let Some(debt) = &debt {
             values.push((debt_key.as_str(), debt.as_str()));
@@ -2109,11 +1356,6 @@ impl App {
                 key.len() <= 4096 && key.starts_with(ALLOCATION_DEBT_PREFIX) && !key.contains('\0'),
                 "invalid report debt marker"
             );
-            active_admit(
-                "debt marker encoding",
-                active_mul(key.len(), 8)?,
-                128 * 1024,
-            )?;
             self.store.set_setting(ALLOCATION_DEBT_CURSOR_KEY, &key)?;
         }
         result.map(|progress| progress.added)

@@ -298,7 +298,7 @@ fn prepare_bundled_fonts(output: &Path) {
     )
     .unwrap();
     #[cfg(feature = "bundled-font-preflight")]
-    let mut charges = {
+    let (mut charges, mut preflight_budget) = {
         for path in [
             "src/main_font_budget.rs",
             "src/main_glyph_budget.rs",
@@ -306,7 +306,7 @@ fn prepare_bundled_fonts(output: &Path) {
         ] {
             println!("cargo:rerun-if-changed={path}");
         }
-        String::new()
+        (String::new(), font_budget::FontBudget::default())
     };
     for &(symbol, name) in BUNDLED_FONT_FILES {
         let source = format!("assets/fonts/{name}.gz");
@@ -351,10 +351,22 @@ fn prepare_bundled_fonts(output: &Path) {
         #[cfg(feature = "bundled-font-preflight")]
         {
             println!("cargo:rerun-if-changed={}", target.display());
+            preflight_budget
+                .record_read(bytes.len())
+                .unwrap_or_else(|e| panic!("Bundled font read budget failed for {name}: {e}"));
+            preflight_budget
+                .reserve_font(bytes.len(), 1)
+                .unwrap_or_else(|e| panic!("Bundled font reserve failed for {name}: {e}"));
+            let face = owned_ttf_parser::Face::parse(&bytes, 0)
+                .unwrap_or_else(|e| panic!("Bundled font parse failed for {name}: {e}"));
+            assert!(
+                !face.is_variable(),
+                "Expected a static bundled font without variation axes: {name}"
+            );
             let charge = glyph_budget::admit_font_glyphs_with_cff(
                 &bytes,
                 0,
-                &mut font_budget::FontBudget::default(),
+                &mut preflight_budget,
                 None,
             )
             .unwrap_or_else(|e| panic!("Bundled glyph preflight failed for {name}: {e}"))
@@ -365,7 +377,7 @@ fn prepare_bundled_fonts(output: &Path) {
     #[cfg(feature = "bundled-font-preflight")]
     write!(
         declarations,
-        "static BUNDLED_CFF_RECEIPTS: &[(&[u8], font_budget::CffLoopCharge)] = &[\n{charges}];\n"
+        "#[cfg(test)]\nstatic BUNDLED_CFF_RECEIPTS: &[(&[u8], font_budget::CffLoopCharge)] = &[\n{charges}];\n"
     )
     .unwrap();
     let generated = output.join("bundled_fonts.rs");

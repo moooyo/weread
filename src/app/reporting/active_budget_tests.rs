@@ -239,87 +239,6 @@ fn idle_headers() -> Result<()> {
     Ok(())
 }
 
-fn utf16_exact_working_fee() -> Result<()> {
-    let fixture = Fixture::new(BODY, Vec::new(), false)?;
-    let directory = tempfile::tempdir()?;
-    let database = directory.path().join("library.sqlite");
-    let connection = rusqlite::Connection::open(&database)?;
-    connection
-        .execute_batch("PRAGMA encoding='UTF-16le'; CREATE TABLE encoding_stamp(value TEXT)")?;
-    drop(connection);
-    {
-        let mut app = fixture.app();
-        app.store = Store::open(&database)?;
-        app.data_dir = directory.path().to_path_buf();
-        seed(
-            &mut app,
-            &format!("{} quoted \\\" legacy", SUMMARY.repeat(64)),
-            &DEVICE.repeat(64),
-        )?;
-        let original = raw(&app, ACTIVE_KEY)?.unwrap();
-        let demand = limits(
-            ActiveInputLimits::default(),
-            || -> Result<ActiveInputStats> {
-                let active = read_active_run(&app.store, ACTIVE_KEY, false)?.unwrap();
-                assert!(active.position.unwrap().summary.contains("quoted"));
-                assert_eq!(stats().full_deserializations, 1);
-                Ok(stats())
-            },
-        )?;
-        assert!(demand.scratch_demand > demand.metadata_demand);
-        for budget in [
-            ActiveInputLimits {
-                encoded_bytes: demand.encoded_demand - 1,
-                ..Default::default()
-            },
-            ActiveInputLimits {
-                metadata_bytes: demand.metadata_demand - 1,
-                ..Default::default()
-            },
-            ActiveInputLimits {
-                scratch_bytes: demand.scratch_demand - 1,
-                ..Default::default()
-            },
-            ActiveInputLimits {
-                work_bytes: demand.work_demand - 1,
-                ..Default::default()
-            },
-            ActiveInputLimits {
-                nodes: 1,
-                ..Default::default()
-            },
-            ActiveInputLimits {
-                depth: 0,
-                ..Default::default()
-            },
-        ] {
-            limits(budget, || -> Result<()> {
-                let error = read_active_run(&app.store, ACTIVE_KEY, false).unwrap_err();
-                assert!(report_capacity(&error));
-                assert_eq!(stats().full_deserializations, 0);
-                assert_eq!((stats().encode_calls, stats().write_attempts), (0, 0));
-                assert_eq!(raw(&app, ACTIVE_KEY)?.as_deref(), Some(original.as_str()));
-                Ok(())
-            })?;
-        }
-        limits(
-            ActiveInputLimits {
-                encoded_bytes: demand.encoded_demand,
-                metadata_bytes: demand.metadata_demand,
-                scratch_bytes: demand.scratch_demand,
-                work_bytes: demand.work_demand,
-                ..Default::default()
-            },
-            || -> Result<()> {
-                assert!(read_active_run(&app.store, ACTIVE_KEY, false)?.is_some());
-                assert_eq!(stats().full_deserializations, 1);
-                Ok(())
-            },
-        )?;
-    }
-    fixture.finish()
-}
-
 fn checkpoint_preserves_cold_fields() -> Result<()> {
     let fixture = Fixture::new(BODY, Vec::new(), false)?;
     {
@@ -673,13 +592,6 @@ fn idle_context_summary_and_local_id_do_not_copy_cold_active_fields() -> Result<
     isolated(
         "app::reporting::active_budget_tests::idle_context_summary_and_local_id_do_not_copy_cold_active_fields",
         idle_headers,
-    )
-}
-#[test]
-fn utf16_active_exact_working_fees_reject_one_less_before_deserialization() -> Result<()> {
-    isolated(
-        "app::reporting::active_budget_tests::utf16_active_exact_working_fees_reject_one_less_before_deserialization",
-        utf16_exact_working_fee,
     )
 }
 #[test]

@@ -791,7 +791,8 @@ fn the_seven_real_bundled_payloads_fit_the_default_envelope_and_prepare_once() {
         &fonts.serif_bold,
     ];
     let total = payloads.iter().map(|font| font.len()).sum::<usize>();
-    assert_eq!(total, 64_104_120);
+    // Repacked bundled OTFs omit unused vertical tables (vhea/vmtx/VORG).
+    assert_eq!(total, 63_622_700);
     let mut budget = FontBudget::default();
     println!(
         "stock_glyph_work,index,index_read,index_span,dict_parse,projection,program,operand,output,general,total"

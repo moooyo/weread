@@ -2288,67 +2288,16 @@ impl Store {
     }
 
     pub fn search_book_metadata(&self, query: &str, shelf_only: bool) -> Result<Vec<BookMetadata>> {
-        let limits = store_inventory_limits();
-        let trim_work = query.len().checked_mul(2).ok_or(StoreInventoryLimit {
-            resource: "search arithmetic",
-        })?;
-        inventory_admit("search work", trim_work, limits.work_bytes)?;
+        const MAX_SEARCH_QUERY_BYTES: usize = 32 * 1024;
         let trimmed = query.trim();
-        let query_scratch = trimmed.len().checked_mul(6).ok_or(StoreInventoryLimit {
-            resource: "search arithmetic",
-        })?;
-        let mut work = inventory_sum(&[
-            trim_work,
-            trimmed.len().checked_mul(8).ok_or(StoreInventoryLimit {
-                resource: "search arithmetic",
-            })?,
-        ])?;
-        inventory_admit("search work", work, limits.work_bytes)?;
-        inventory_admit("search scratch", query_scratch, limits.scratch_bytes)?;
+        if trimmed.len() > MAX_SEARCH_QUERY_BYTES {
+            return Err(StoreInventoryLimit {
+                resource: "search query bytes",
+            }
+            .into());
+        }
         let query = trimmed.to_lowercase();
-        // The lowercase query remains alive while metadata is materialized.
-        // Reserve it before the metadata SQL gate permits any field copies.
-        let mut metadata_limits = book_metadata_limits();
-        let remaining = limits
-            .metadata_bytes
-            .min(limits.scratch_bytes)
-            .checked_sub(query_scratch)
-            .ok_or(StoreInventoryLimit {
-                resource: "search scratch",
-            })?;
-        metadata_limits.bytes = metadata_limits.bytes.min(remaining);
-        let books = self
-            .book_metadata_with_limits(metadata_limits)
-            .map_err(|error| {
-                if error
-                    .downcast_ref::<BookMetadataLimit>()
-                    .is_some_and(|limit| limit.resource == "working-set bytes")
-                {
-                    StoreInventoryLimit {
-                        resource: "search metadata and query scratch",
-                    }
-                    .into()
-                } else {
-                    error
-                }
-            })?;
-        let held = books.iter().try_fold(0usize, |sum, b| {
-            inventory_sum(&[
-                sum,
-                2 * std::mem::size_of::<BookMetadata>(),
-                b.id.len(),
-                b.title.len(),
-                b.author.len(),
-                b.category.len(),
-                b.cover_url.len(),
-                b.source.len(),
-            ])
-        })?;
-        inventory_admit(
-            "search scratch",
-            inventory_sum(&[held, query_scratch])?,
-            limits.metadata_bytes.min(limits.scratch_bytes),
-        )?;
+        let books = self.book_metadata()?;
         let mut result = Vec::with_capacity(books.len());
         for book in books {
             if shelf_only && !book.on_shelf {
@@ -2357,35 +2306,16 @@ impl Store {
             let mut matched = query.is_empty();
             if !matched {
                 for field in [&book.title, &book.author, &book.category] {
-                    let expanded = field.len().checked_mul(6).ok_or(StoreInventoryLimit {
-                        resource: "search arithmetic",
-                    })?;
-                    work = inventory_sum(&[
-                        work,
-                        field.len().checked_mul(8).ok_or(StoreInventoryLimit {
-                            resource: "search arithmetic",
-                        })?,
-                        query.len(),
-                    ])?;
-                    inventory_admit("search work", work, limits.work_bytes)?;
-                    inventory_admit(
-                        "search scratch",
-                        inventory_sum(&[held, query_scratch, expanded])?,
-                        limits.metadata_bytes.min(limits.scratch_bytes),
-                    )?;
-                    // Keep whole-string Unicode lowercase and its contextual
-                    // mappings. Charge only fields reached by short circuit.
                     #[cfg(test)]
                     search_matcher_budget_tests::observe_transform(field.len());
-                    let lowered = field.to_lowercase();
-                    if lowered.contains(&query) {
+                    if field.to_lowercase().contains(&query) {
                         matched = true;
                         break;
                     }
                 }
             }
             if matched {
-                result.push(book)
+                result.push(book);
             }
         }
         Ok(result)
@@ -2404,61 +2334,41 @@ impl Store {
         )?)
     }
 
-    /// Preserve shelf row order while admitting only the selected identifier.
+    /// Return the first shelf book identifier in row order without projecting
+    /// unrelated book fields or materializing oversized/non-text identifiers.
     pub fn first_shelf_book_id(&self) -> Result<Option<String>> {
         #[cfg(test)]
         let _meter = self.book_meter();
-        let transaction = self.connection.unchecked_transaction()?;
-        let header: Option<(i64, bool, i64)> = transaction
-            .query_row(
-                "SELECT rowid,typeof(id)='text',COALESCE(octet_length(id),0)
+        let limits = book_metadata_limits();
+        let max_encoded = self
+            .text_encoding
+            .maximum_encoded(limits.identifier_bytes)
+            .map_err(|_| BookMetadataUnavailable)?;
+        let mut statement = self.connection.prepare(
+            "SELECT typeof(id)='text', COALESCE(octet_length(id),0), \
+             CASE WHEN typeof(id)='text' AND COALESCE(octet_length(id),0) <= ?1 THEN id ELSE NULL END \
              FROM books WHERE on_shelf = 1 ORDER BY rowid LIMIT 1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
-        let Some((rowid, is_text, encoded_bytes)) = header else {
-            transaction.commit()?;
+        )?;
+        let mut rows = statement.query([max_encoded])?;
+        let Some(row) = rows.next()? else {
             return Ok(None);
         };
+        let is_text: bool = row.get(0)?;
         if !is_text {
             return Err(BookMetadataUnavailable.into());
         }
-        let limits = book_metadata_limits();
-        book_metadata_admit("rows", 1, limits.rows)?;
-        // Three scalar header fields and one selected SQL text field.
-        book_metadata_admit("SQL cells", 4, limits.sql_cells)?;
-        let encoded_bytes = usize::try_from(encoded_bytes).map_err(|_| BookMetadataUnavailable)?;
+        let encoded_bytes =
+            usize::try_from(row.get::<_, i64>(1)?).map_err(|_| BookMetadataUnavailable)?;
         let maximum_bytes = self
             .text_encoding
             .utf8_upper(encoded_bytes)
             .map_err(|_| BookMetadataUnavailable)?;
         book_metadata_admit("identifier bytes", maximum_bytes, limits.identifier_bytes)?;
-        // This is a logical field/slot allowance, not a total SQLite/Rust RSS bound.
-        let fixed_bytes = book_metadata_mul(
-            2,
-            book_metadata_add(std::mem::size_of::<String>(), std::mem::size_of::<i64>())?,
-        )?;
-        book_metadata_admit(
-            "working-set bytes",
-            book_metadata_add(maximum_bytes, fixed_bytes)?,
-            limits.bytes,
-        )?;
+        let id = book_metadata_text(row, 2, limits.identifier_bytes)?;
+        validate_identifier(id).map_err(|_| BookMetadataUnavailable)?;
         #[cfg(test)]
-        shelf_admission_tests::after_preflight()?;
-        let id = {
-            let mut statement =
-                transaction.prepare("SELECT id FROM books WHERE rowid=?1 AND on_shelf = 1")?;
-            let mut rows = statement.query([rowid])?;
-            let row = rows.next()?.ok_or(BookMetadataUnavailable)?;
-            let id = book_metadata_text(row, 0, maximum_bytes)?;
-            validate_identifier(id).map_err(|_| BookMetadataUnavailable)?;
-            #[cfg(test)]
-            book_metadata_copied(id.len());
-            id.to_owned()
-        };
-        transaction.commit()?;
-        Ok(Some(id))
+        book_metadata_copied(id.len());
+        Ok(Some(id.to_owned()))
     }
 
     pub fn book(&self, id: &str) -> Result<Option<Book>> {
@@ -4902,6 +4812,7 @@ impl Store {
         outbox_key: &str,
         sid: &str,
     ) -> Result<Option<ReportBatchDeliveryMetadata>> {
+        const MAX_OUTBOX_BYTES: usize = 32 * 1024 * 1024;
         if outbox_key.len() > 4096 || sid.len() > 4096 {
             return Err(ReportBatchLookupLimit {
                 resource: "identity bytes",
@@ -4914,19 +4825,26 @@ impl Store {
             outbox_key == "report.outbox.v1",
             "report metadata lookup requires the current outbox key"
         );
-        let transaction = self.connection.unchecked_transaction()?;
-        let header: Option<(i64, bool, i64)> = transaction.query_row(
-            "SELECT rowid,typeof(value)='text',COALESCE(octet_length(value),0) FROM settings WHERE key=?1", [outbox_key],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        ).optional()?;
-        let Some((rowid, valid, encoded)) = header else {
-            transaction.commit()?;
+        let max_encoded = self
+            .text_encoding
+            .maximum_encoded(MAX_OUTBOX_BYTES)
+            .map_err(|_| ReportBatchLookupLimit {
+                resource: "encoded bytes",
+            })?;
+        let mut statement = self.connection.prepare(
+            "SELECT typeof(value)='text', COALESCE(octet_length(value),0), \
+             CASE WHEN typeof(value)='text' AND COALESCE(octet_length(value),0) <= ?2 THEN value ELSE NULL END \
+             FROM settings WHERE key=?1",
+        )?;
+        let mut rows = statement.query(params![outbox_key, max_encoded])?;
+        let Some(row) = rows.next()? else {
             return Ok(None);
         };
+        let valid: bool = row.get(0)?;
         if !valid {
             return Err(ReportBatchLookupUnavailable.into());
         }
-        let encoded = usize::try_from(encoded).map_err(|_| ReportBatchLookupLimit {
+        let encoded = usize::try_from(row.get::<_, i64>(1)?).map_err(|_| ReportBatchLookupLimit {
             resource: "encoded bytes",
         })?;
         let upper = self
@@ -4935,90 +4853,17 @@ impl Store {
             .map_err(|_| ReportBatchLookupLimit {
                 resource: "encoded bytes",
             })?;
-        if upper > 32 * 1024 * 1024 {
+        if upper > MAX_OUTBOX_BYTES {
             return Err(ReportBatchLookupLimit {
                 resource: "encoded bytes",
             }
             .into());
         }
-        let parser = upper
-            .max(256)
-            .checked_next_power_of_two()
-            .ok_or(ReportBatchLookupLimit {
-                resource: "scratch bytes",
-            })?;
-        let vm = match self.text_encoding {
-            TextEncoding::Utf8 => encoded,
-            TextEncoding::Utf16Le | TextEncoding::Utf16Be => encoded
-                .checked_mul(3)
-                .and_then(|bytes| bytes.checked_add(2))
-                .ok_or(ReportBatchLookupLimit {
-                    resource: "scratch bytes",
-                })?,
-        };
-        // The parser and SQLite raw value are released before the tiny SID
-        // result is owned below. Price those phases with max, not their sum.
-        let result_bytes = sid
-            .len()
-            .checked_add(std::mem::size_of::<ReportBatchDeliveryMetadata>())
-            .ok_or(ReportBatchLookupLimit {
-                resource: "metadata bytes",
-            })?;
-        let controls = (2_usize * 1024 * 1024)
-            .checked_mul(8)
-            .and_then(|bytes| bytes.checked_add(result_bytes))
-            .and_then(|bytes| bytes.checked_add(1024))
-            .ok_or(ReportBatchLookupLimit {
-                resource: "metadata bytes",
-            })?;
-        if controls > 64 * 1024 * 1024 {
-            return Err(ReportBatchLookupLimit {
-                resource: "metadata bytes",
-            }
-            .into());
-        }
-        // The cursor's raw/conversion storage stays live during parsing.
-        let scratch = vm
-            .checked_add(parser)
-            .ok_or(ReportBatchLookupLimit {
-                resource: "scratch bytes",
-            })?
-            .max(result_bytes);
-        if scratch > 64 * 1024 * 1024 {
-            return Err(ReportBatchLookupLimit {
-                resource: "scratch bytes",
-            }
-            .into());
-        }
-        // Borrowed UTF8 validation, token admission and parser decoding are
-        // charged as three logical input passes, plus the fixed scratch prime.
-        if upper
-            .checked_mul(3)
-            .and_then(|work| work.checked_add(258 * 3))
-            .is_none_or(|work| work > 128 * 1024 * 1024)
-        {
-            return Err(ReportBatchLookupLimit {
-                resource: "work bytes",
-            }
-            .into());
-        }
-        let metadata = {
-            let mut statement = transaction.prepare("SELECT value FROM settings WHERE rowid=?1")?;
-            let mut rows = statement.query([rowid])?;
-            let row = rows.next()?.ok_or(ReportBatchLookupUnavailable)?;
-            let raw = row
-                .get_ref(0)?
-                .as_str()
-                .map_err(|_| ReportBatchLookupUnavailable)?;
-            if raw.len() > upper {
-                return Err(ReportBatchLookupLimit {
-                    resource: "encoded bytes",
-                }
-                .into());
-            }
-            parse_report_batch_delivery_metadata(raw, sid)?
-        };
-        transaction.commit()?;
+        let raw = row
+            .get_ref(2)?
+            .as_str()
+            .map_err(|_| ReportBatchLookupUnavailable)?;
+        let metadata = parse_report_batch_delivery_metadata(raw, sid)?;
         Ok(metadata.map(
             |(state, attempted_at, attempts)| ReportBatchDeliveryMetadata {
                 sid: sid.to_owned(),
@@ -6408,492 +6253,92 @@ fn parse_report_batch_delivery_metadata(
     raw: &str,
     sid: &str,
 ) -> Result<Option<(ReportBatchDeliveryState, Option<i64>, u32)>> {
-    use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
-    use std::{fmt, io::Read as _};
-    // Resource policy: current SDK numeric fields fit within 20 bytes. Bound
-    // unquoted numeric tokens before serde's optional long-number scratch path.
-    // Longer otherwise-valid values are refused, never truncated as success.
-    let mut quoted = false;
-    let mut escaped = false;
-    let mut numeric = 0_usize;
-    for byte in raw.bytes() {
-        if quoted {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                quoted = false;
-            }
-        } else if byte == b'"' {
-            quoted = true;
-            numeric = 0;
-        } else if matches!(byte, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') {
-            numeric = numeric.checked_add(1).ok_or(ReportBatchLookupLimit {
-                resource: "numeric token bytes",
-            })?;
-            if numeric > 128 {
-                return Err(ReportBatchLookupLimit {
-                    resource: "numeric token bytes",
-                }
-                .into());
-            }
-        } else {
-            numeric = 0;
-        }
-    }
-    struct Budget {
-        nodes: usize,
-        records: usize,
-        denied: Option<&'static str>,
-    }
-    impl Budget {
-        fn tick<E: serde::de::Error>(&mut self) -> std::result::Result<(), E> {
-            self.nodes = self
-                .nodes
-                .checked_add(1)
-                .ok_or_else(|| serde::de::Error::custom("metadata node arithmetic"))?;
-            if self.nodes > 2 * 1024 * 1024 {
-                self.denied = Some("metadata nodes");
-                return Err(serde::de::Error::custom("metadata node allowance exceeded"));
-            }
-            Ok(())
-        }
-    }
-    enum Key {
-        Batches,
-        Cursors,
-        Proofs,
-        Request,
-        Sid,
-        State,
-        Attempted,
-        Attempts,
-        Other,
-    }
-    struct KeySeed<'a>(&'a mut Budget);
-    impl<'de> DeserializeSeed<'de> for KeySeed<'_> {
-        type Value = Key;
+    use serde::Deserialize;
+    use serde::de::{IgnoredAny, MapAccess, Visitor};
+    use std::fmt;
+
+    struct JsonObjectSkip;
+    impl<'de> Deserialize<'de> for JsonObjectSkip {
         fn deserialize<D: serde::Deserializer<'de>>(
-            self,
             deserializer: D,
-        ) -> std::result::Result<Key, D::Error> {
-            self.0.tick()?;
-            struct Keys;
-            impl Visitor<'_> for Keys {
-                type Value = Key;
+        ) -> std::result::Result<Self, D::Error> {
+            struct ObjectVisitor;
+            impl<'de> Visitor<'de> for ObjectVisitor {
+                type Value = JsonObjectSkip;
                 fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    f.write_str("metadata field name")
-                }
-                fn visit_str<E: serde::de::Error>(self, key: &str) -> std::result::Result<Key, E> {
-                    Ok(match key {
-                        "batches" => Key::Batches,
-                        "reported_cursors" => Key::Cursors,
-                        "compacted_runs" => Key::Proofs,
-                        "request" => Key::Request,
-                        "session_id" => Key::Sid,
-                        "state" => Key::State,
-                        "attempted_at" => Key::Attempted,
-                        "attempts" => Key::Attempts,
-                        _ => Key::Other,
-                    })
-                }
-            }
-            deserializer.deserialize_identifier(Keys)
-        }
-    }
-    struct Skip<'a>(&'a mut Budget);
-    impl<'de> DeserializeSeed<'de> for Skip<'_> {
-        type Value = ();
-        fn deserialize<D: serde::Deserializer<'de>>(
-            self,
-            deserializer: D,
-        ) -> std::result::Result<(), D::Error> {
-            self.0.tick()?;
-            struct SkipVisitor<'a>(&'a mut Budget);
-            impl<'de> Visitor<'de> for SkipVisitor<'_> {
-                type Value = ();
-                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    f.write_str("bounded JSON value")
-                }
-                fn visit_bool<E: serde::de::Error>(self, _: bool) -> std::result::Result<(), E> {
-                    Ok(())
-                }
-                fn visit_i64<E: serde::de::Error>(self, _: i64) -> std::result::Result<(), E> {
-                    Ok(())
-                }
-                fn visit_u64<E: serde::de::Error>(self, _: u64) -> std::result::Result<(), E> {
-                    Ok(())
-                }
-                fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<(), E> {
-                    Ok(())
-                }
-                fn visit_str<E: serde::de::Error>(self, _: &str) -> std::result::Result<(), E> {
-                    Ok(())
-                }
-                fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<(), E> {
-                    Ok(())
-                }
-                fn visit_seq<S: SeqAccess<'de>>(
-                    self,
-                    mut sequence: S,
-                ) -> std::result::Result<(), S::Error> {
-                    while sequence.next_element_seed(Skip(&mut *self.0))?.is_some() {}
-                    Ok(())
-                }
-                fn visit_map<M: MapAccess<'de>>(
-                    self,
-                    mut map: M,
-                ) -> std::result::Result<(), M::Error> {
-                    while map.next_key_seed(KeySeed(&mut *self.0))?.is_some() {
-                        map.next_value_seed(Skip(&mut *self.0))?;
-                    }
-                    Ok(())
-                }
-            }
-            deserializer.deserialize_any(SkipVisitor(self.0))
-        }
-    }
-    struct MapSkip<'a>(&'a mut Budget);
-    impl<'de> DeserializeSeed<'de> for MapSkip<'_> {
-        type Value = ();
-        fn deserialize<D: serde::Deserializer<'de>>(
-            self,
-            deserializer: D,
-        ) -> std::result::Result<(), D::Error> {
-            self.0.tick()?;
-            struct Maps<'a>(&'a mut Budget);
-            impl<'de> Visitor<'de> for Maps<'_> {
-                type Value = ();
-                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    f.write_str("proof metadata object")
-                }
-                fn visit_map<M: MapAccess<'de>>(
-                    self,
-                    mut map: M,
-                ) -> std::result::Result<(), M::Error> {
-                    while map.next_key_seed(KeySeed(&mut *self.0))?.is_some() {
-                        map.next_value_seed(Skip(&mut *self.0))?;
-                    }
-                    Ok(())
-                }
-            }
-            deserializer.deserialize_map(Maps(self.0))
-        }
-    }
-    struct Sid<'a, 'b>(&'a mut Budget, &'b str);
-    impl<'de> DeserializeSeed<'de> for Sid<'_, '_> {
-        type Value = bool;
-        fn deserialize<D: serde::Deserializer<'de>>(
-            self,
-            deserializer: D,
-        ) -> std::result::Result<bool, D::Error> {
-            self.0.tick()?;
-            struct Sids<'a, 'b>(&'a mut Budget, &'b str);
-            impl Visitor<'_> for Sids<'_, '_> {
-                type Value = bool;
-                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    f.write_str("bounded session identity")
-                }
-                fn visit_str<E: serde::de::Error>(
-                    self,
-                    value: &str,
-                ) -> std::result::Result<bool, E> {
-                    if value.len() > 4096 {
-                        self.0.denied = Some("session identity");
-                        return Err(serde::de::Error::custom(
-                            "session identity allowance exceeded",
-                        ));
-                    }
-                    if value.trim().is_empty() || value.contains('\0') {
-                        return Err(serde::de::Error::custom("invalid session identity"));
-                    }
-                    Ok(value == self.1)
-                }
-            }
-            deserializer.deserialize_str(Sids(self.0, self.1))
-        }
-    }
-    struct Request<'a, 'b>(&'a mut Budget, &'b str);
-    impl<'de> DeserializeSeed<'de> for Request<'_, '_> {
-        type Value = bool;
-        fn deserialize<D: serde::Deserializer<'de>>(
-            self,
-            deserializer: D,
-        ) -> std::result::Result<bool, D::Error> {
-            self.0.tick()?;
-            struct Requests<'a, 'b>(&'a mut Budget, &'b str);
-            impl<'de> Visitor<'de> for Requests<'_, '_> {
-                type Value = bool;
-                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    f.write_str("report request metadata")
-                }
-                fn visit_map<M: MapAccess<'de>>(
-                    self,
-                    mut map: M,
-                ) -> std::result::Result<bool, M::Error> {
-                    let mut found = None;
-                    while let Some(key) = map.next_key_seed(KeySeed(&mut *self.0))? {
-                        match key {
-                            Key::Sid => {
-                                if found.is_some() {
-                                    return Err(serde::de::Error::duplicate_field("session_id"));
-                                }
-                                found = Some(map.next_value_seed(Sid(&mut *self.0, self.1))?);
-                            }
-                            _ => {
-                                map.next_value_seed(Skip(&mut *self.0))?;
-                            }
-                        }
-                    }
-                    found.ok_or_else(|| serde::de::Error::missing_field("session_id"))
-                }
-            }
-            deserializer.deserialize_map(Requests(self.0, self.1))
-        }
-    }
-    struct Scalar<'a, T>(&'a mut Budget, std::marker::PhantomData<T>);
-    impl<'de, T: serde::Deserialize<'de>> DeserializeSeed<'de> for Scalar<'_, T> {
-        type Value = T;
-        fn deserialize<D: serde::Deserializer<'de>>(
-            self,
-            deserializer: D,
-        ) -> std::result::Result<T, D::Error> {
-            self.0.tick()?;
-            T::deserialize(deserializer)
-        }
-    }
-    struct Batch<'a, 'b>(&'a mut Budget, &'b str);
-    type Evidence = (ReportBatchDeliveryState, Option<i64>, u32);
-    impl<'de> DeserializeSeed<'de> for Batch<'_, '_> {
-        type Value = Option<Evidence>;
-        fn deserialize<D: serde::Deserializer<'de>>(
-            self,
-            deserializer: D,
-        ) -> std::result::Result<Self::Value, D::Error> {
-            self.0.tick()?;
-            self.0.records = self
-                .0
-                .records
-                .checked_add(1)
-                .ok_or_else(|| serde::de::Error::custom("record count arithmetic"))?;
-            if self.0.records > 8192 {
-                self.0.denied = Some("batch records");
-                return Err(serde::de::Error::custom("batch record allowance exceeded"));
-            }
-            struct Batches<'a, 'b>(&'a mut Budget, &'b str);
-            impl<'de> Visitor<'de> for Batches<'_, '_> {
-                type Value = Option<Evidence>;
-                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    f.write_str("report batch metadata")
+                    f.write_str("JSON object")
                 }
                 fn visit_map<M: MapAccess<'de>>(
                     self,
                     mut map: M,
                 ) -> std::result::Result<Self::Value, M::Error> {
-                    let mut matched = None;
-                    let mut state = None;
-                    let mut attempts = None;
-                    let mut attempted_at = None;
-                    let mut attempted_seen = false;
-                    while let Some(key) = map.next_key_seed(KeySeed(&mut *self.0))? {
-                        match key {
-                            Key::Request => {
-                                if matched.is_some() {
-                                    return Err(serde::de::Error::duplicate_field("request"));
-                                }
-                                matched = Some(map.next_value_seed(Request(&mut *self.0, self.1))?);
-                            }
-                            Key::State => {
-                                if state.is_some() {
-                                    return Err(serde::de::Error::duplicate_field("state"));
-                                }
-                                state = Some(map.next_value_seed(Scalar::<
-                                    ReportBatchDeliveryState,
-                                >(
-                                    &mut *self.0,
-                                    std::marker::PhantomData,
-                                ))?);
-                            }
-                            Key::Attempts => {
-                                if attempts.is_some() {
-                                    return Err(serde::de::Error::duplicate_field("attempts"));
-                                }
-                                attempts = Some(map.next_value_seed(Scalar::<u32>(
-                                    &mut *self.0,
-                                    std::marker::PhantomData,
-                                ))?);
-                            }
-                            Key::Attempted => {
-                                if attempted_seen {
-                                    return Err(serde::de::Error::duplicate_field("attempted_at"));
-                                }
-                                attempted_seen = true;
-                                attempted_at = map.next_value_seed(Scalar::<Option<i64>>(
-                                    &mut *self.0,
-                                    std::marker::PhantomData,
-                                ))?;
-                            }
-                            _ => {
-                                map.next_value_seed(Skip(&mut *self.0))?;
-                            }
-                        }
-                    }
-                    let matched =
-                        matched.ok_or_else(|| serde::de::Error::missing_field("request"))?;
-                    let state = state.ok_or_else(|| serde::de::Error::missing_field("state"))?;
-                    let attempts =
-                        attempts.ok_or_else(|| serde::de::Error::missing_field("attempts"))?;
-                    if matched
-                        && matches!(
-                            state,
-                            ReportBatchDeliveryState::Sending | ReportBatchDeliveryState::Uncertain
-                        )
-                        && (!(1..=5).contains(&attempts)
-                            || !attempted_at.is_some_and(|time| time >= 0))
-                    {
-                        return Err(serde::de::Error::custom(
-                            "invalid attempted delivery metadata",
-                        ));
-                    }
-                    Ok(matched.then_some((state, attempted_at, attempts)))
+                    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                    Ok(JsonObjectSkip)
                 }
             }
-            deserializer.deserialize_map(Batches(self.0, self.1))
+            deserializer.deserialize_map(ObjectVisitor)
         }
     }
-    struct Array<'a, 'b>(&'a mut Budget, &'b str);
-    impl<'de> DeserializeSeed<'de> for Array<'_, '_> {
-        type Value = Option<Evidence>;
-        fn deserialize<D: serde::Deserializer<'de>>(
-            self,
-            deserializer: D,
-        ) -> std::result::Result<Self::Value, D::Error> {
-            self.0.tick()?;
-            struct Arrays<'a, 'b>(&'a mut Budget, &'b str);
-            impl<'de> Visitor<'de> for Arrays<'_, '_> {
-                type Value = Option<Evidence>;
-                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    f.write_str("report batch array")
-                }
-                fn visit_seq<S: SeqAccess<'de>>(
-                    self,
-                    mut sequence: S,
-                ) -> std::result::Result<Self::Value, S::Error> {
-                    let mut selected = None;
-                    while let Some(value) =
-                        sequence.next_element_seed(Batch(&mut *self.0, self.1))?
-                    {
-                        if let Some(value) = value {
-                            if selected.is_some() {
-                                return Err(serde::de::Error::custom("ambiguous session identity"));
-                            }
-                            selected = Some(value);
-                        }
-                    }
-                    Ok(selected)
-                }
+
+    #[derive(Deserialize)]
+    struct RequestSid {
+        session_id: String,
+    }
+
+    #[derive(Deserialize)]
+    struct BatchProjection {
+        request: RequestSid,
+        state: ReportBatchDeliveryState,
+        attempts: u32,
+        #[serde(default)]
+        attempted_at: Option<i64>,
+    }
+
+    #[derive(Deserialize)]
+    struct OutboxProjection {
+        batches: Vec<BatchProjection>,
+        #[allow(dead_code)]
+        reported_cursors: JsonObjectSkip,
+        #[allow(dead_code)]
+        compacted_runs: JsonObjectSkip,
+    }
+
+    let outbox: OutboxProjection =
+        serde_json::from_str(raw).context("decode report batch delivery metadata")?;
+    if outbox.batches.len() > 8192 {
+        return Err(ReportBatchLookupLimit {
+            resource: "batch records",
+        }
+        .into());
+    }
+    let mut selected = None;
+    for batch in outbox.batches {
+        if batch.request.session_id.len() > 4096 {
+            return Err(ReportBatchLookupLimit {
+                resource: "session identity",
             }
-            deserializer.deserialize_seq(Arrays(self.0, self.1))
+            .into());
         }
-    }
-    struct Root<'a, 'b>(&'a mut Budget, &'b str);
-    impl<'de> DeserializeSeed<'de> for Root<'_, '_> {
-        type Value = Option<Evidence>;
-        fn deserialize<D: serde::Deserializer<'de>>(
-            self,
-            deserializer: D,
-        ) -> std::result::Result<Self::Value, D::Error> {
-            self.0.tick()?;
-            struct Roots<'a, 'b>(&'a mut Budget, &'b str);
-            impl<'de> Visitor<'de> for Roots<'_, '_> {
-                type Value = Option<Evidence>;
-                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    f.write_str("outbox metadata object")
-                }
-                fn visit_map<M: MapAccess<'de>>(
-                    self,
-                    mut map: M,
-                ) -> std::result::Result<Self::Value, M::Error> {
-                    let mut current = None;
-                    let mut cursors = false;
-                    let mut proofs = false;
-                    while let Some(key) = map.next_key_seed(KeySeed(&mut *self.0))? {
-                        match key {
-                            Key::Batches => {
-                                if current.is_some() {
-                                    return Err(serde::de::Error::duplicate_field("batches"));
-                                }
-                                current = Some(map.next_value_seed(Array(&mut *self.0, self.1))?);
-                            }
-                            Key::Cursors => {
-                                if cursors {
-                                    return Err(serde::de::Error::duplicate_field(
-                                        "reported_cursors",
-                                    ));
-                                }
-                                map.next_value_seed(MapSkip(&mut *self.0))?;
-                                cursors = true;
-                            }
-                            Key::Proofs => {
-                                if proofs {
-                                    return Err(serde::de::Error::duplicate_field(
-                                        "compacted_runs",
-                                    ));
-                                }
-                                map.next_value_seed(MapSkip(&mut *self.0))?;
-                                proofs = true;
-                            }
-                            _ => {
-                                map.next_value_seed(Skip(&mut *self.0))?;
-                            }
-                        }
-                    }
-                    if !cursors {
-                        return Err(serde::de::Error::missing_field("reported_cursors"));
-                    }
-                    if !proofs {
-                        return Err(serde::de::Error::missing_field("compacted_runs"));
-                    }
-                    current.ok_or_else(|| serde::de::Error::missing_field("batches"))
-                }
-            }
-            deserializer.deserialize_map(Roots(self.0, self.1))
+        ensure!(
+            !batch.request.session_id.trim().is_empty() && !batch.request.session_id.contains('\0'),
+            "invalid session identity"
+        );
+        if batch.request.session_id != sid {
+            continue;
         }
-    }
-    let mut budget = Budget {
-        nodes: 0,
-        records: 0,
-        denied: None,
-    };
-    // Begin at a known power-of-two capacity above admitted numeric tokens.
-    // This also covers serde's optional float_roundtrip feature, whose initial
-    // significand uses a bulk append. The fixed prelude is metadata-priced.
-    let mut prime = [b'a'; 258];
-    prime[0] = b'"';
-    prime[257] = b'"';
-    let reader = prime.as_slice().chain(raw.as_bytes());
-    let mut deserializer = serde_json::Deserializer::from_reader(reader);
-    struct Prime;
-    impl Visitor<'_> for Prime {
-        type Value = ();
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("fixed scratch prime")
+        ensure!(selected.is_none(), "ambiguous session identity");
+        if matches!(
+            batch.state,
+            ReportBatchDeliveryState::Sending | ReportBatchDeliveryState::Uncertain
+        ) {
+            ensure!(
+                (1..=5).contains(&batch.attempts)
+                    && batch.attempted_at.is_some_and(|time| time >= 0),
+                "invalid attempted delivery metadata"
+            );
         }
-        fn visit_str<E: serde::de::Error>(self, _: &str) -> std::result::Result<(), E> {
-            Ok(())
-        }
+        selected = Some((batch.state, batch.attempted_at, batch.attempts));
     }
-    serde::Deserializer::deserialize_str(&mut deserializer, Prime)
-        .context("prime report metadata scratch")?;
-    let selected = Root(&mut budget, sid).deserialize(&mut deserializer);
-    if let Some(resource) = budget.denied {
-        return Err(ReportBatchLookupLimit { resource }.into());
-    }
-    let selected = selected.context("decode report batch delivery metadata")?;
-    deserializer
-        .end()
-        .context("decode report batch delivery metadata")?;
     Ok(selected)
 }
 

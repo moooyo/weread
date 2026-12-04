@@ -1046,6 +1046,7 @@ fn prepare_bundled_font(bytes: &'static [u8], budget: &mut FontBudget) -> Result
     )
 }
 
+#[cfg(test)]
 fn bundled_cff_charge(bytes: &[u8]) -> Option<CffLoopCharge> {
     #[cfg(feature = "bundled-font-preflight")]
     {
@@ -1396,27 +1397,6 @@ fn register_bundled_font_direct(
     )
 }
 
-fn charge_bundled_font_admission(bytes: &'static [u8], budget: &mut FontBudget) -> Result<()> {
-    budget.record_read(bytes.len())?;
-    let raw_faces = font_face_count(bytes)?;
-    budget.reserve_font(bytes.len(), raw_faces)?;
-    let precomputed = bundled_cff_charge(bytes);
-    for index in 0..raw_faces {
-        owned_ttf_parser::Face::parse(bytes, index as u32)
-            .map_err(|error| anyhow!("The font face is invalid: {error}"))?;
-        admit_font_axes(bytes, index as u32)?;
-        admit_font_names(bytes, index as u32, budget)?;
-        if index == 0
-            && let Some(charge) = precomputed
-        {
-            glyph_budget::admit_font_glyphs_with_cff(bytes, 0, budget, Some(charge))?;
-        } else {
-            glyph_budget::admit_font_glyphs(bytes, index as u32, budget)?;
-        }
-    }
-    Ok(())
-}
-
 fn registered_metrics(font: &PreparedFont, face: &RegisteredFace) -> Result<TextMetrics> {
     font.metrics
         .get(&face.index)
@@ -1441,12 +1421,9 @@ struct DeferredFontRegistration {
 
 impl DeferredFontRegistration {
     fn complete(mut self, records: &mut Vec<FontRecord>) -> Result<()> {
-        // Account for the three startup bundled fonts in the shared FontBudget
-        // before admitting custom user fonts, and build their TextMetrics off
-        // the first-frame critical path.
-        charge_bundled_font_admission(self.fonts.sans_regular, &mut self.budget)?;
-        charge_bundled_font_admission(self.fonts.sans_bold, &mut self.budget)?;
-        charge_bundled_font_admission(self.fonts.serif_bold, &mut self.budget)?;
+        // Bundled static fonts are validated at build time and use zero-copy
+        // static TextMetrics; reserve runtime FontBudget admission for external
+        // custom fonts loaded from `data/fonts/`.
         let sans_regular_metrics =
             static_bundled_metrics(self.fonts.sans_regular, self.sans_regular_index)?;
         let sans_bold_metrics = static_bundled_metrics(self.fonts.sans_bold, self.sans_bold_index)?;
@@ -1455,7 +1432,6 @@ impl DeferredFontRegistration {
 
         // Register deferred bundled weights directly into the shared Fontique
         // collection (Sans Medium 500 + Serif Light/Regular/Medium 300/400/500).
-        charge_bundled_font_admission(self.fonts.sans_medium, &mut self.budget)?;
         let sans_medium = register_bundled_font_direct(
             self.fonts.sans_medium,
             Some(&self.sans_family),
@@ -1463,7 +1439,6 @@ impl DeferredFontRegistration {
         )?;
         let sans_medium_metrics = static_bundled_metrics(self.fonts.sans_medium, sans_medium.index)?;
 
-        charge_bundled_font_admission(self.fonts.serif_regular, &mut self.budget)?;
         let serif_regular = register_bundled_font_direct(
             self.fonts.serif_regular,
             Some(&self.serif_family),
@@ -1472,7 +1447,6 @@ impl DeferredFontRegistration {
         let serif_regular_metrics =
             static_bundled_metrics(self.fonts.serif_regular, serif_regular.index)?;
 
-        charge_bundled_font_admission(self.fonts.serif_light, &mut self.budget)?;
         let serif_light = register_bundled_font_direct(
             self.fonts.serif_light,
             Some(&self.serif_family),
@@ -1480,7 +1454,6 @@ impl DeferredFontRegistration {
         )?;
         let serif_light_metrics = static_bundled_metrics(self.fonts.serif_light, serif_light.index)?;
 
-        charge_bundled_font_admission(self.fonts.serif_medium, &mut self.budget)?;
         let serif_medium = register_bundled_font_direct(
             self.fonts.serif_medium,
             Some(&self.serif_family),

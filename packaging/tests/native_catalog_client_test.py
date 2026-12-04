@@ -1,6 +1,7 @@
 """Validate the bounded catalog client against an isolated loopback service."""
 
 import copy
+import ctypes
 import json
 import os
 import signal
@@ -67,6 +68,213 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
 
+CJSON_SHIM = r'''
+#include <ctype.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef enum { J_NULL, J_BOOL, J_NUM, J_STR, J_ARR, J_OBJ } jtype;
+typedef struct cJSON {
+    jtype type;
+    int bval;
+    double nval;
+    char *sval;
+    char *key;
+    struct cJSON *child;
+    struct cJSON *next;
+} cJSON;
+
+static void skip_ws(const char **p) {
+    while (**p == ' ' || **p == '\t' || **p == '\r' || **p == '\n') (*p)++;
+}
+
+void cJSON_Delete(cJSON *item) {
+    while (item) {
+        cJSON *next = item->next;
+        cJSON_Delete(item->child);
+        free(item->sval);
+        free(item->key);
+        free(item);
+        item = next;
+    }
+}
+
+static char *parse_str(const char **p) {
+    if (**p != '"') return NULL;
+    (*p)++;
+    size_t cap = 32, len = 0;
+    char *out = malloc(cap);
+    if (!out) return NULL;
+    while (**p && **p != '"') {
+        char c = *(*p)++;
+        if (c == '\\') {
+            c = *(*p)++;
+            if (!c) { free(out); return NULL; }
+            if (c == 'n') c = '\n';
+            else if (c == 'r') c = '\r';
+            else if (c == 't') c = '\t';
+            else if (c == 'b') c = '\b';
+            else if (c == 'f') c = '\f';
+            else if (c != '"' && c != '\\' && c != '/') { free(out); return NULL; }
+        }
+        if (len + 2 > cap) {
+            cap *= 2;
+            char *tmp = realloc(out, cap);
+            if (!tmp) { free(out); return NULL; }
+            out = tmp;
+        }
+        out[len++] = c;
+    }
+    if (**p != '"') { free(out); return NULL; }
+    (*p)++;
+    out[len] = '\0';
+    return out;
+}
+
+static cJSON *parse_val(const char **p, int depth);
+
+static cJSON *parse_arr(const char **p, int depth) {
+    (*p)++;
+    cJSON *node = calloc(1, sizeof(cJSON));
+    if (!node) return NULL;
+    node->type = J_ARR;
+    skip_ws(p);
+    if (**p == ']') { (*p)++; return node; }
+    cJSON **tail = &node->child;
+    for (;;) {
+        skip_ws(p);
+        cJSON *el = parse_val(p, depth + 1);
+        if (!el) { cJSON_Delete(node); return NULL; }
+        *tail = el;
+        tail = &el->next;
+        skip_ws(p);
+        if (**p == ',') { (*p)++; continue; }
+        if (**p == ']') { (*p)++; return node; }
+        cJSON_Delete(node);
+        return NULL;
+    }
+}
+
+static cJSON *parse_obj(const char **p, int depth) {
+    (*p)++;
+    cJSON *node = calloc(1, sizeof(cJSON));
+    if (!node) return NULL;
+    node->type = J_OBJ;
+    skip_ws(p);
+    if (**p == '}') { (*p)++; return node; }
+    cJSON **tail = &node->child;
+    for (;;) {
+        skip_ws(p);
+        char *key = parse_str(p);
+        if (!key) { cJSON_Delete(node); return NULL; }
+        skip_ws(p);
+        if (**p != ':') { free(key); cJSON_Delete(node); return NULL; }
+        (*p)++;
+        skip_ws(p);
+        cJSON *val = parse_val(p, depth + 1);
+        if (!val) { free(key); cJSON_Delete(node); return NULL; }
+        val->key = key;
+        *tail = val;
+        tail = &val->next;
+        skip_ws(p);
+        if (**p == ',') { (*p)++; continue; }
+        if (**p == '}') { (*p)++; return node; }
+        cJSON_Delete(node);
+        return NULL;
+    }
+}
+
+static cJSON *parse_val(const char **p, int depth) {
+    if (depth > 32) return NULL;
+    skip_ws(p);
+    if (**p == '{') return parse_obj(p, depth);
+    if (**p == '[') return parse_arr(p, depth);
+    if (**p == '"') {
+        char *s = parse_str(p);
+        if (!s) return NULL;
+        cJSON *n = calloc(1, sizeof(cJSON));
+        if (!n) { free(s); return NULL; }
+        n->type = J_STR; n->sval = s;
+        return n;
+    }
+    if (strncmp(*p, "true", 4) == 0) {
+        *p += 4;
+        cJSON *n = calloc(1, sizeof(cJSON));
+        if (n) { n->type = J_BOOL; n->bval = 1; }
+        return n;
+    }
+    if (strncmp(*p, "false", 5) == 0) {
+        *p += 5;
+        cJSON *n = calloc(1, sizeof(cJSON));
+        if (n) { n->type = J_BOOL; n->bval = 0; }
+        return n;
+    }
+    if (strncmp(*p, "null", 4) == 0) {
+        *p += 4;
+        cJSON *n = calloc(1, sizeof(cJSON));
+        if (n) n->type = J_NULL;
+        return n;
+    }
+    if (**p == '-' || isdigit((unsigned char)**p)) {
+        char *end = NULL;
+        double v = strtod(*p, &end);
+        if (!end || end == *p) return NULL;
+        *p = end;
+        cJSON *n = calloc(1, sizeof(cJSON));
+        if (n) { n->type = J_NUM; n->nval = v; }
+        return n;
+    }
+    return NULL;
+}
+
+cJSON *cJSON_ParseWithOpts(const char *value, const char **return_parse_end, int require_null_terminated) {
+    if (!value) return NULL;
+    const char *p = value;
+    cJSON *root = parse_val(&p, 0);
+    if (!root) return NULL;
+    skip_ws(&p);
+    if (require_null_terminated && *p != '\0') { cJSON_Delete(root); return NULL; }
+    if (return_parse_end) *return_parse_end = p;
+    return root;
+}
+
+cJSON *cJSON_GetObjectItemCaseSensitive(const cJSON *object, const char *string) {
+    if (!object || object->type != J_OBJ || !string) return NULL;
+    for (cJSON *c = object->child; c; c = c->next) {
+        if (c->key && strcmp(c->key, string) == 0) return c;
+    }
+    return NULL;
+}
+
+int cJSON_GetArraySize(const cJSON *array) {
+    if (!array || array->type != J_ARR) return 0;
+    int n = 0;
+    for (cJSON *c = array->child; c; c = c->next) n++;
+    return n;
+}
+
+cJSON *cJSON_GetArrayItem(const cJSON *array, int index) {
+    if (!array || array->type != J_ARR || index < 0) return NULL;
+    cJSON *c = array->child;
+    while (c && index-- > 0) c = c->next;
+    return c;
+}
+
+char *cJSON_GetStringValue(const cJSON *item) {
+    return (item && item->type == J_STR) ? item->sval : NULL;
+}
+
+double cJSON_GetNumberValue(const cJSON *item) {
+    return (item && item->type == J_NUM) ? item->nval : NAN;
+}
+
+int cJSON_IsObject(const cJSON *item) { return item && item->type == J_OBJ; }
+int cJSON_IsArray(const cJSON *item) { return item && item->type == J_ARR; }
+int cJSON_IsTrue(const cJSON *item) { return item && item->type == J_BOOL && item->bval; }
+'''
+
+
 @unittest.skipUnless(sys.platform.startswith("linux"), "Run only through ssh test-env")
 class CatalogClientTests(unittest.TestCase):
     @classmethod
@@ -83,9 +291,20 @@ class CatalogClientTests(unittest.TestCase):
         source.write_text('#include <stdlib.h>\n#include <unistd.h>\nchar *get_lab126_session_token(void){if(getenv("TEST_TOKEN_HANG"))sleep(10);char *v=getenv("TEST_TOKEN");return v?v:"test-session-token";}\n')
         common = ["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"]
         subprocess.run([*common, "-fPIC", "-shared", str(source), "-o", str(cls.library)], check=True)
-        subprocess.run([*common, "-DENTRY_DOCUMENT_PATH=" + json.dumps(str(cls.document)),
-                        "-DCATALOG_UTILS_LIBRARY=" + json.dumps(str(cls.library)),
-                        "-DCATALOG_PORT=" + str(cls.server.server_port),
+        defines = [
+            "-DENTRY_DOCUMENT_PATH=" + json.dumps(str(cls.document)),
+            "-DCATALOG_UTILS_LIBRARY=" + json.dumps(str(cls.library)),
+            "-DCATALOG_PORT=" + str(cls.server.server_port),
+        ]
+        try:
+            ctypes.CDLL("libcjson.so.1")
+        except OSError:
+            cjson_source = cls.root / "cjson.c"
+            cjson_library = cls.root / "cjson.so"
+            cjson_source.write_text(CJSON_SHIM, encoding="utf-8")
+            subprocess.run([*common, "-fPIC", "-shared", str(cjson_source), "-o", str(cjson_library)], check=True)
+            defines.append("-DCATALOG_JSON_LIBRARY=" + json.dumps(str(cjson_library)))
+        subprocess.run([*common, *defines,
                         str(SOURCE / "catalog-client.c"), "-ldl", "-o", str(cls.binary)], check=True)
 
     @classmethod

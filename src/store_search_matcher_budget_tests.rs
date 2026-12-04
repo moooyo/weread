@@ -1,4 +1,4 @@
-//! Whole-string Unicode lowercase semantics and reached-field work admission.
+//! Whole-string Unicode lowercase semantics and search query bounds.
 
 use super::*;
 use std::cell::Cell;
@@ -48,105 +48,13 @@ fn empty_search_and_title_short_circuit_do_not_transform_other_fields() -> Resul
 }
 
 #[test]
-fn search_quota_refuses_before_transform_and_preserves_book_data() -> Result<()> {
+fn oversized_search_query_is_rejected_without_reading_books() -> Result<()> {
     let store = fixture()?;
-    with_store_inventory_test_limits(
-        StoreInventoryLimits {
-            work_bytes: 1,
-            ..Default::default()
-        },
-        || -> Result<()> {
-            assert!(
-                store
-                    .search_book_metadata("no match", true)
-                    .unwrap_err()
-                    .downcast_ref::<StoreInventoryLimit>()
-                    .is_some()
-            );
-            assert_eq!(TRANSFORMS.with(Cell::get), 0);
-            assert_eq!(store.book_read_stats().metadata_rows, 0);
-            Ok(())
-        },
-    )?;
-    assert_eq!(store.book("book")?.unwrap().intro, "Keep intro");
-    Ok(())
-}
-
-#[test]
-fn search_work_is_cumulative_across_exact_reached_fields() -> Result<()> {
-    let store = fixture()?;
-    let query = "author";
-    let exact = 2 * query.len()
-        + 8 * query.len()
-        + 8 * "\u{130} \u{391}\u{3a3}".len()
-        + query.len()
-        + 8 * "Author".len()
-        + query.len();
-    with_store_inventory_test_limits(
-        StoreInventoryLimits {
-            work_bytes: exact - 1,
-            ..Default::default()
-        },
-        || -> Result<()> {
-            let error = store.search_book_metadata(query, true).unwrap_err();
-            assert_eq!(
-                error
-                    .downcast_ref::<StoreInventoryLimit>()
-                    .unwrap()
-                    .resource,
-                "search work"
-            );
-            assert_eq!(TRANSFORMS.with(Cell::get), 1);
-            Ok(())
-        },
-    )?;
-    reset();
-    with_store_inventory_test_limits(
-        StoreInventoryLimits {
-            work_bytes: exact,
-            ..Default::default()
-        },
-        || -> Result<()> {
-            let result = store.search_book_metadata(query, true)?;
-            assert_eq!(result.len(), 1);
-            assert_eq!(result[0].id, "book");
-            assert_eq!(TRANSFORMS.with(Cell::get), 2);
-            Ok(())
-        },
-    )?;
-    assert_eq!(store.book_read_stats().intro_copies, 0);
-    assert_eq!(store.book("book")?.unwrap().intro, "Keep intro");
-    Ok(())
-}
-
-#[test]
-fn search_reserves_live_query_before_any_metadata_copy() -> Result<()> {
-    let store = fixture()?;
-    let needed = usize::try_from(store.connection.query_row("SELECT COALESCE(octet_length(id),0)+COALESCE(octet_length(title),0)+COALESCE(octet_length(author),0)+COALESCE(octet_length(category),0)+COALESCE(octet_length(cover_url),0)+COALESCE(octet_length(source),0) FROM books WHERE id='book'", [], |row| row.get::<_, i64>(0))?)?;
-    let metadata = needed
-        + 2 * (std::mem::size_of::<BookMetadata>() + std::mem::size_of::<BookScalarMetadata>());
-    let query = "q".repeat(512);
-    let combined = metadata + 6 * query.len();
-    with_store_inventory_test_limits(
-        StoreInventoryLimits {
-            scratch_bytes: combined - 1,
-            ..Default::default()
-        },
-        || -> Result<()> {
-            let error = store.search_book_metadata(&query, true).unwrap_err();
-            assert_eq!(
-                error
-                    .downcast_ref::<StoreInventoryLimit>()
-                    .unwrap()
-                    .resource,
-                "search metadata and query scratch"
-            );
-            assert_eq!(store.book_read_stats().metadata_rows, 0);
-            assert_eq!(store.book_read_stats().intro_copies, 0);
-            assert_eq!(TRANSFORMS.with(Cell::get), 0);
-            Ok(())
-        },
-    )?;
+    let oversized = "q".repeat(32 * 1024 + 1);
+    let error = store.search_book_metadata(&oversized, true).unwrap_err();
+    assert!(error.downcast_ref::<StoreInventoryLimit>().is_some());
+    assert_eq!(TRANSFORMS.with(Cell::get), 0);
+    assert_eq!(store.book_read_stats().metadata_rows, 0);
     assert_eq!(store.book("book")?.unwrap().intro, "Keep intro");
     Ok(())
 }

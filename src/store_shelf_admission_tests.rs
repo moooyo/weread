@@ -1,31 +1,10 @@
 //! Genuine small SQL shelves admit only their first ID and retain private data.
 
 use super::*;
-use std::cell::RefCell;
-
-thread_local! {
-    static HOOK: RefCell<Option<Box<dyn FnOnce() -> Result<()>>>> = const { RefCell::new(None) };
-}
-
-pub(super) fn after_preflight() -> Result<()> {
-    let hook = HOOK.with(|slot| slot.borrow_mut().take());
-    if let Some(hook) = hook {
-        hook()?;
-    }
-    Ok(())
-}
-
-struct HookGuard;
-
-impl Drop for HookGuard {
-    fn drop(&mut self) {
-        HOOK.with(|slot| slot.borrow_mut().take());
-    }
-}
 
 struct Fixture {
     store: Store,
-    directory: tempfile::TempDir,
+    _directory: tempfile::TempDir,
     book: Book,
     chapter: Chapter,
     annotation: Annotation,
@@ -106,7 +85,7 @@ impl Fixture {
         let chapter = store.chapter("history", 0)?.unwrap();
         store.reset_book_read_stats();
         Ok(Self {
-            directory,
+            _directory: directory,
             store,
             book,
             chapter,
@@ -163,10 +142,6 @@ impl Fixture {
         }
         Ok(())
     }
-}
-
-fn fixed_id_bytes() -> usize {
-    2 * (std::mem::size_of::<String>() + std::mem::size_of::<i64>())
 }
 
 #[test]
@@ -229,14 +204,11 @@ fn empty_shelf_returns_no_id_without_requiring_identifier_budget() -> Result<()>
 }
 
 #[test]
-fn first_id_exact_fee_and_one_less_gate_rows_sql_fields_and_bytes_before_copy() -> Result<()> {
+fn first_id_identifier_limit_gates_before_copy() -> Result<()> {
     let fixture = Fixture::new("UTF-8")?;
-    let required = fixed_id_bytes() + "first".len();
     let exact = BookMetadataLimits {
-        rows: 1,
-        sql_cells: 4,
-        bytes: required,
         identifier_bytes: 5,
+        ..Default::default()
     };
     with_book_metadata_test_limits(exact, || -> Result<()> {
         assert_eq!(fixture.store.first_shelf_book_id()?, Some("first".into()));
@@ -250,42 +222,23 @@ fn first_id_exact_fee_and_one_less_gate_rows_sql_fields_and_bytes_before_copy() 
         );
         Ok(())
     })?;
-    for (limits, resource) in [
-        (BookMetadataLimits { rows: 0, ..exact }, "rows"),
-        (
-            BookMetadataLimits {
-                sql_cells: 3,
-                ..exact
-            },
-            "SQL cells",
-        ),
-        (
-            BookMetadataLimits {
-                bytes: required - 1,
-                ..exact
-            },
-            "working-set bytes",
-        ),
-        (
-            BookMetadataLimits {
-                identifier_bytes: 4,
-                ..exact
-            },
-            "identifier bytes",
-        ),
-    ] {
-        fixture.store.reset_book_read_stats();
-        with_book_metadata_test_limits(limits, || -> Result<()> {
+    fixture.store.reset_book_read_stats();
+    with_book_metadata_test_limits(
+        BookMetadataLimits {
+            identifier_bytes: 4,
+            ..Default::default()
+        },
+        || -> Result<()> {
             assert!(fixture.store.shelf_exists()?);
             let error = fixture.store.first_shelf_book_id().unwrap_err();
             assert_eq!(
                 error.downcast_ref::<BookMetadataLimit>().unwrap().resource,
-                resource
+                "identifier bytes"
             );
             assert_eq!(fixture.store.book_read_stats(), BookReadStats::default());
             Ok(())
-        })?;
-    }
+        },
+    )?;
     fixture.assert_shelf_introductions()?;
     fixture.assert_history()
 }
@@ -361,10 +314,8 @@ fn utf16_first_id_uses_the_cached_encoding_upper_bound_before_copy() -> Result<(
         assert_eq!(encoded, 6);
         let upper = 9;
         let exact = BookMetadataLimits {
-            rows: 1,
-            sql_cells: 4,
-            bytes: fixed_id_bytes() + upper,
             identifier_bytes: upper,
+            ..Default::default()
         };
         fixture.store.reset_book_read_stats();
         with_book_metadata_test_limits(exact, || -> Result<()> {
@@ -379,18 +330,13 @@ fn utf16_first_id_uses_the_cached_encoding_upper_bound_before_copy() -> Result<(
             );
             Ok(())
         })?;
-        for limits in [
+        fixture.store.reset_book_read_stats();
+        with_book_metadata_test_limits(
             BookMetadataLimits {
                 identifier_bytes: upper - 1,
-                ..exact
+                ..Default::default()
             },
-            BookMetadataLimits {
-                bytes: fixed_id_bytes() + upper - 1,
-                ..exact
-            },
-        ] {
-            fixture.store.reset_book_read_stats();
-            with_book_metadata_test_limits(limits, || -> Result<()> {
+            || -> Result<()> {
                 assert!(
                     fixture
                         .store
@@ -401,44 +347,11 @@ fn utf16_first_id_uses_the_cached_encoding_upper_bound_before_copy() -> Result<(
                 );
                 assert_eq!(fixture.store.book_read_stats(), BookReadStats::default());
                 Ok(())
-            })?;
-        }
+            },
+        )?;
         fixture.assert_history()?;
     }
     Ok(())
-}
-
-#[test]
-fn first_id_snapshot_keeps_preflight_row_when_late_sql_changes_membership() -> Result<()> {
-    let fixture = Fixture::new("UTF-8")?;
-    let rowid = fixture.first_rowid()?;
-    let other = Connection::open(fixture.directory.path().join("shelf.sqlite"))?;
-    let _guard = HookGuard;
-    HOOK.with(|slot| {
-        assert!(slot.borrow().is_none());
-        *slot.borrow_mut() = Some(Box::new(move || {
-            other.execute(
-                "UPDATE books SET id='late-id',on_shelf=0,intro='Late intro' WHERE rowid=?1",
-                [rowid],
-            )?;
-            Ok(())
-        }));
-    });
-    fixture.store.reset_book_read_stats();
-    assert_eq!(fixture.store.first_shelf_book_id()?, Some("first".into()));
-    assert_eq!(
-        fixture.store.book_read_stats(),
-        BookReadStats {
-            metadata_rows: 1,
-            metadata_string_bytes: 5,
-            ..Default::default()
-        }
-    );
-    fixture.store.reset_book_read_stats();
-    assert_eq!(fixture.store.first_shelf_book_id()?, Some("second".into()));
-    assert_eq!(fixture.store.book_read_stats().intro_copies, 0);
-    assert_eq!(fixture.store.book("late-id")?.unwrap().intro, "Late intro");
-    fixture.assert_history()
 }
 
 #[test]
