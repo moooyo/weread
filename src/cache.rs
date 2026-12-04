@@ -491,6 +491,12 @@ pub struct VerificationLimitExceeded {
 #[error("cache verification metadata exceeds its allowance")]
 pub struct VerificationMetadataLimitExceeded;
 
+pub(crate) struct PreverifiedPng<'a> {
+    key: &'a str,
+    bytes: &'a [u8],
+    filename: String,
+}
+
 /// Short-lived evidence for one synchronous operation. This stores fingerprints
 /// and digest outcomes, never payload bytes, readers, or background work.
 pub(crate) struct VerificationScope {
@@ -1315,20 +1321,14 @@ impl FileCache {
         self.inventory_entries_phase(budget, usage, pinned_only, unpinned_only, true)
     }
 
-    fn inventory_entries_phase(
+    fn inventory_entries_preflight_on(
         &self,
+        connection: &Connection,
         budget: &mut InventoryBudget,
         usage: InventoryUse,
         pinned_only: bool,
         unpinned_only: bool,
-        materialize: bool,
-    ) -> Result<Vec<Entry>> {
-        let transaction = if self.connection.is_autocommit() {
-            Some(self.connection.unchecked_transaction()?)
-        } else {
-            None
-        };
-        let connection = transaction.as_deref().unwrap_or(&self.connection);
+    ) -> Result<usize> {
         let read_limit = i64::try_from(InventoryBudget::add(budget.limits.rows, 1)?)
             .map_err(|_| InventoryUnavailable)?;
         let (count, key_bytes, filename_bytes, key_cells, filename_cells, largest_key, largest_filename, valid):
@@ -1348,10 +1348,7 @@ impl FileCache {
         let count = usize::try_from(count).map_err(|_| InventoryUnavailable)?;
         budget.rows(count)?;
         if count == 0 {
-            if let Some(transaction) = transaction {
-                transaction.commit()?;
-            }
-            return Ok(Vec::new());
+            return Ok(0);
         }
         let key_encoded = usize::try_from(key_bytes).map_err(|_| InventoryUnavailable)?;
         let filename_encoded = usize::try_from(filename_bytes).map_err(|_| InventoryUnavailable)?;
@@ -1426,10 +1423,18 @@ impl FileCache {
         budget.scratch(self.text_encoding.temporary_bytes(encoded, upper)?)?;
         #[cfg(test)]
         self.observe_inventory(|stats| stats.scalar_rows += count);
-        if !materialize {
-            if let Some(transaction) = transaction {
-                transaction.commit()?;
-            }
+        Ok(count)
+    }
+
+    fn inventory_entries_load_on(
+        &self,
+        connection: &Connection,
+        budget: &InventoryBudget,
+        pinned_only: bool,
+        unpinned_only: bool,
+        count: usize,
+    ) -> Result<Vec<Entry>> {
+        if count == 0 {
             return Ok(Vec::new());
         }
         #[cfg(test)]
@@ -1470,6 +1475,35 @@ impl FileCache {
             }
         }
         ensure!(entries.len() == count, InventoryUnavailable);
+        Ok(entries)
+    }
+
+    fn inventory_entries_phase(
+        &self,
+        budget: &mut InventoryBudget,
+        usage: InventoryUse,
+        pinned_only: bool,
+        unpinned_only: bool,
+        materialize: bool,
+    ) -> Result<Vec<Entry>> {
+        let transaction = if self.connection.is_autocommit() {
+            Some(self.connection.unchecked_transaction()?)
+        } else {
+            None
+        };
+        let connection = transaction.as_deref().unwrap_or(&self.connection);
+        let count = self.inventory_entries_preflight_on(
+            connection,
+            budget,
+            usage,
+            pinned_only,
+            unpinned_only,
+        )?;
+        let entries = if materialize {
+            self.inventory_entries_load_on(connection, budget, pinned_only, unpinned_only, count)?
+        } else {
+            Vec::new()
+        };
         if let Some(transaction) = transaction {
             transaction.commit()?;
         }
@@ -1557,17 +1591,11 @@ impl FileCache {
         self.pending_cleanup_names_phase(budget, true)
     }
 
-    fn pending_cleanup_names_phase(
+    fn pending_cleanup_names_preflight_on(
         &self,
+        connection: &Connection,
         budget: &mut InventoryBudget,
-        materialize: bool,
-    ) -> Result<Vec<String>> {
-        let transaction = if self.connection.is_autocommit() {
-            Some(self.connection.unchecked_transaction()?)
-        } else {
-            None
-        };
-        let connection = transaction.as_deref().unwrap_or(&self.connection);
+    ) -> Result<usize> {
         let limit = i64::try_from(InventoryBudget::add(budget.limits.rows, 1)?)
             .map_err(|_| InventoryUnavailable)?;
         let (count, encoded, cells, largest, valid): (i64,i64,i64,i64,bool) = connection.query_row(
@@ -1583,10 +1611,7 @@ impl FileCache {
         let count = usize::try_from(count).map_err(|_| InventoryUnavailable)?;
         budget.rows(count)?;
         if count == 0 {
-            if let Some(transaction) = transaction {
-                transaction.commit()?;
-            }
-            return Ok(Vec::new());
+            return Ok(0);
         }
         let encoded = usize::try_from(encoded).map_err(|_| InventoryUnavailable)?;
         let upper = self.text_encoding.utf8_upper_total(
@@ -1624,10 +1649,15 @@ impl FileCache {
         )?;
         #[cfg(test)]
         self.observe_inventory(|stats| stats.scalar_rows += count);
-        if !materialize {
-            if let Some(transaction) = transaction {
-                transaction.commit()?;
-            }
+        Ok(count)
+    }
+
+    fn pending_cleanup_names_load_on(
+        &self,
+        connection: &Connection,
+        count: usize,
+    ) -> Result<Vec<String>> {
+        if count == 0 {
             return Ok(Vec::new());
         }
         let mut names = Vec::with_capacity(count);
@@ -1648,6 +1678,26 @@ impl FileCache {
             }
         }
         ensure!(names.len() == count, InventoryUnavailable);
+        Ok(names)
+    }
+
+    fn pending_cleanup_names_phase(
+        &self,
+        budget: &mut InventoryBudget,
+        materialize: bool,
+    ) -> Result<Vec<String>> {
+        let transaction = if self.connection.is_autocommit() {
+            Some(self.connection.unchecked_transaction()?)
+        } else {
+            None
+        };
+        let connection = transaction.as_deref().unwrap_or(&self.connection);
+        let count = self.pending_cleanup_names_preflight_on(connection, budget)?;
+        let names = if materialize {
+            self.pending_cleanup_names_load_on(connection, count)?
+        } else {
+            Vec::new()
+        };
         if let Some(transaction) = transaction {
             transaction.commit()?;
         }
@@ -1722,15 +1772,24 @@ impl FileCache {
             return Err(InventoryUnavailable.into());
         }
         // Price both complete collections under the same snapshot before the
-        // first owned key, filename or Entry vector. The second numeric pass
-        // rechecks the receipt; sort/copy passes were already included above.
-        self.inventory_entries_phase(budget, usage, false, unpinned_only, false)?;
-        self.pending_cleanup_names_phase(budget, false)?;
-        let mut emission = InventoryBudget::new();
-        emission.limits = budget.limits;
-        let entries =
-            self.inventory_entries_phase(&mut emission, usage, false, unpinned_only, true)?;
-        let names = self.pending_cleanup_names_phase(&mut emission, true)?;
+        // first owned key, filename or Entry vector, then load directly from
+        // the admitted counts without repeating the scalar preflight SQL.
+        let entry_count = self.inventory_entries_preflight_on(
+            &transaction,
+            budget,
+            usage,
+            false,
+            unpinned_only,
+        )?;
+        let name_count = self.pending_cleanup_names_preflight_on(&transaction, budget)?;
+        let entries = self.inventory_entries_load_on(
+            &transaction,
+            budget,
+            false,
+            unpinned_only,
+            entry_count,
+        )?;
+        let names = self.pending_cleanup_names_load_on(&transaction, name_count)?;
         transaction.commit()?;
         Ok((entries, names))
     }
@@ -2384,7 +2443,7 @@ impl FileCache {
     }
 
     pub fn put(&self, key: &str, bytes: &[u8]) -> Result<PathBuf> {
-        self.put_with_extension(key, bytes, "bin", None)
+        self.put_with_extension(key, bytes, "bin", None, None)
     }
 
     /// Store a PNG that has already passed the caller's image-decoding policy.
@@ -2393,20 +2452,34 @@ impl FileCache {
             bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
             "cached PNG has an invalid signature"
         );
-        self.put_with_extension(key, bytes, "png", None)
+        self.put_with_extension(key, bytes, "png", None, None)
     }
 
     /// Prepay every physical destination that put may otherwise read even when
     /// the logical index is missing. Call before recovery, pins or publication.
+    #[cfg(test)]
     pub(crate) fn preverify_png_destinations(
         &self,
         candidates: &[(&str, &[u8])],
         scope: &mut VerificationScope,
     ) -> Result<()> {
+        self.preverify_png_destinations_checked(candidates, scope)
+            .map(drop)
+    }
+
+    /// Prepay every physical destination and return immutable receipts that
+    /// carry the verified content-addressed filenames so publication does not
+    /// re-hash the same PNG bytes with SHA-256.
+    pub(crate) fn preverify_png_destinations_checked<'a>(
+        &self,
+        candidates: &[(&'a str, &'a [u8])],
+        scope: &mut VerificationScope,
+    ) -> Result<HashMap<&'a str, PreverifiedPng<'a>>> {
         scope.bind(self)?;
         self.validate_verification(scope)?;
         let mut seen = HashSet::new();
-        for (key, bytes) in candidates {
+        let mut verified = HashMap::with_capacity(candidates.len());
+        for &(key, bytes) in candidates {
             ensure!(
                 bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
                 "cached PNG has an invalid signature"
@@ -2416,6 +2489,11 @@ impl FileCache {
                 "invalid PNG destination candidate"
             );
             let filename = format!("{}-{}.png", digest(key.as_bytes()), digest(bytes));
+            verified.entry(key).or_insert_with(|| PreverifiedPng {
+                key,
+                bytes,
+                filename: filename.clone(),
+            });
             if !seen.insert(filename.clone()) {
                 continue;
             }
@@ -2437,9 +2515,25 @@ impl FileCache {
                 "cache destination changed during operation preflight"
             );
         }
-        Ok(())
+        Ok(verified)
     }
 
+    pub(crate) fn put_preverified_png(
+        &self,
+        candidate: &PreverifiedPng<'_>,
+        scope: &mut VerificationScope,
+    ) -> Result<PathBuf> {
+        scope.bind(self)?;
+        self.put_with_extension(
+            candidate.key,
+            candidate.bytes,
+            "png",
+            Some(&candidate.filename),
+            Some(scope),
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn put_png_preverified(
         &self,
         key: &str,
@@ -2451,7 +2545,7 @@ impl FileCache {
             "cached PNG has an invalid signature"
         );
         scope.bind(self)?;
-        self.put_with_extension(key, bytes, "png", Some(scope))
+        self.put_with_extension(key, bytes, "png", None, Some(scope))
     }
 
     /// Store a raw 8bpp grayscale thumbnail (`WRG8`) that has already passed
@@ -2461,7 +2555,7 @@ impl FileCache {
             decode_gray8_raw(bytes, (2048, 2048)).is_some(),
             "cached raw gray8 image has an invalid header or length"
         );
-        self.put_with_extension(key, bytes, "g8", None)
+        self.put_with_extension(key, bytes, "g8", None, None)
     }
 
     /// Decode within explicit limits, resize, and quantize to 16 grayscale values
@@ -2609,12 +2703,12 @@ impl FileCache {
 
     /// Commit only a sealed, already encoded preparation; never decode on the owner.
     pub fn put_prepared_png(&self, key: &str, prepared: &PreparedPng) -> Result<PathBuf> {
-        self.put_with_extension(key, &prepared.encoded, "png", None)
+        self.put_with_extension(key, &prepared.encoded, "png", None, None)
     }
 
     /// Commit only a sealed, already encoded raw 8bpp thumbnail; never decode on the owner.
     pub fn put_prepared_gray8(&self, key: &str, prepared: &PreparedGray8) -> Result<PathBuf> {
-        self.put_with_extension(key, &prepared.encoded, "g8", None)
+        self.put_with_extension(key, &prepared.encoded, "g8", None, None)
     }
 
     pub fn set_pinned(&self, key: &str, pinned: bool) -> Result<bool> {
@@ -2751,6 +2845,7 @@ impl FileCache {
         key: &str,
         bytes: &[u8],
         extension: &str,
+        precomputed_filename: Option<&str>,
         mut verification: Option<&mut VerificationScope>,
     ) -> Result<PathBuf> {
         self.complete_deferred_maintenance()?;
@@ -2790,7 +2885,10 @@ impl FileCache {
                 "cache row changed after publication admission"
             );
         }
-        let filename = format!("{}-{}.{}", digest(key.as_bytes()), digest(bytes), extension);
+        let filename = match precomputed_filename {
+            Some(filename) => filename.to_owned(),
+            None => format!("{}-{}.{}", digest(key.as_bytes()), digest(bytes), extension),
+        };
         let destination = self.object_path(&filename)?;
         let protection = verification
             .as_deref()

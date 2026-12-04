@@ -331,7 +331,7 @@ impl Store {
             "cached chapter does not match the current owner"
         );
         let transaction = self.connection.unchecked_transaction()?;
-        require_current_task_on(&transaction, self.text_encoding, task, true)?;
+        let task_bytes = require_current_task_on(&transaction, self.text_encoding, task, true)?;
         require_pending_chapter_on(
             &transaction,
             task,
@@ -347,7 +347,7 @@ impl Store {
             task,
             chapter_uid,
             chapter_index,
-            admit_chapter_task(task)?,
+            task_bytes,
         )? {
             return Err(ContentConflict.into());
         }
@@ -464,7 +464,7 @@ fn require_current_task_on(
     encoding: TextEncoding,
     task: &DownloadTask,
     running: bool,
-) -> Result<()> {
+) -> Result<usize> {
     require_current_task_reserved_on(connection, encoding, task, running, 0)
 }
 
@@ -474,8 +474,9 @@ fn require_current_task_reserved_on(
     task: &DownloadTask,
     running: bool,
     extra_held: usize,
-) -> Result<()> {
-    let held = inventory_sum(&[admit_chapter_task(task)?, extra_held])?;
+) -> Result<usize> {
+    let task_bytes = admit_chapter_task(task)?;
+    let held = inventory_sum(&[task_bytes, extra_held])?;
     let limits = store_inventory_limits();
     inventory_admit("chapter task held metadata", held, limits.metadata_bytes)?;
     inventory_admit("chapter task held scratch", held, limits.scratch_bytes)?;
@@ -505,7 +506,7 @@ fn require_current_task_reserved_on(
         stored.as_ref() == Some(task),
         "chapter operation has a stale task or plan"
     );
-    Ok(())
+    Ok(task_bytes)
 }
 
 fn chapter_states_on(
@@ -1110,15 +1111,15 @@ fn admit_chapter_body_work(encoding: TextEncoding, raw: usize, held: usize) -> R
     Ok(upper)
 }
 
-fn validate_independent_chapter_on(
+fn validate_independent_chapter_on<'a>(
     connection: &Connection,
     encoding: TextEncoding,
     task: &DownloadTask,
-    chapter: &Chapter,
+    chapter: &'a Chapter,
     ordinal: usize,
     now: Option<i64>,
-) -> Result<ValidatedDownloadChapter> {
-    require_current_task_on(connection, encoding, task, true)?;
+) -> Result<ValidatedDownloadChapter<'a>> {
+    let task_bytes = require_current_task_on(connection, encoding, task, true)?;
     require_pending_chapter_on(
         connection,
         task,
@@ -1129,7 +1130,7 @@ fn validate_independent_chapter_on(
         true,
     )?;
     let held = inventory_sum(&[
-        admit_chapter_task(task)?,
+        task_bytes,
         chapter
             .body
             .as_ref()

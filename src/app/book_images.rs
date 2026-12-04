@@ -206,7 +206,7 @@ impl App {
         let hardware = effective == crate::preferences::ImageDithering::Hardware;
         let mut fallback = LayoutVec::with_capacity(budget, if hardware { count } else { 0 })?;
         let (viewport, scale) = self.image_viewport();
-        let _raster = super::image_raster::RasterBudget::new(viewport)?;
+        super::image_raster::validate_viewport(viewport)?;
         let mut regions = Vec::new();
         let mut clean = true;
         let mut identity = super::image_processing::SceneIdentityHasher::new();
@@ -438,7 +438,7 @@ impl App {
         let (requested, effective) = self.image_processing_choices();
         let hardware = effective == crate::preferences::ImageDithering::Hardware;
         let (viewport, scale) = self.image_viewport();
-        let _raster = super::image_raster::RasterBudget::new(viewport)?;
+        super::image_raster::validate_viewport(viewport)?;
         let show_heading = page_index == 0;
 
         let mut identity = super::image_processing::SceneIdentityHasher::new();

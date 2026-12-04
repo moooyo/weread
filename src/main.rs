@@ -14,7 +14,6 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use slint::{ComponentHandle, fontique_010::fontique};
 use weread::{
     app::{App, AppOptions, FontRecord},
@@ -31,8 +30,8 @@ mod glyph_budget;
 #[path = "main_glyph_cff.rs"]
 mod glyph_cff;
 use font_budget::{
-    CffLoopCharge, FontBudget, FontLimitError, MAX_FAMILY_BYTES, MAX_VARIATION_AXES,
-    font_inventory, read_font_payload,
+    FontBudget, FontLimitError, MAX_FAMILY_BYTES, MAX_VARIATION_AXES, font_inventory,
+    read_font_payload,
 };
 
 #[cfg(test)]
@@ -1032,40 +1031,18 @@ fn prepare_font(bytes: Arc<Vec<u8>>, budget: &mut FontBudget) -> Result<Prepared
 }
 
 fn prepare_font_after_read(bytes: Arc<Vec<u8>>, budget: &mut FontBudget) -> Result<PreparedFont> {
-    prepare_font_payload(bytes, None, None, budget)
+    prepare_font_payload(bytes, None, budget)
 }
 
 #[cfg(test)]
 fn prepare_bundled_font(bytes: &'static [u8], budget: &mut FontBudget) -> Result<PreparedFont> {
     budget.record_read(bytes.len())?;
-    prepare_font_payload(
-        Arc::new(bytes),
-        Some(bytes),
-        bundled_cff_charge(bytes),
-        budget,
-    )
-}
-
-#[cfg(test)]
-fn bundled_cff_charge(bytes: &[u8]) -> Option<CffLoopCharge> {
-    #[cfg(feature = "bundled-font-preflight")]
-    {
-        // A filename, equal length or copied font bytes cannot select a proof.
-        BUNDLED_CFF_RECEIPTS
-            .iter()
-            .find_map(|&(source, charge)| std::ptr::eq(source, bytes).then_some(charge))
-    }
-    #[cfg(not(feature = "bundled-font-preflight"))]
-    {
-        let _ = bytes;
-        None
-    }
+    prepare_font_payload(Arc::new(bytes), Some(bytes), budget)
 }
 
 fn prepare_font_payload(
     bytes: FontBytes,
     static_source: Option<&'static [u8]>,
-    precomputed: Option<CffLoopCharge>,
     budget: &mut FontBudget,
 ) -> Result<PreparedFont> {
     let data = bytes.as_ref().as_ref();
@@ -1078,13 +1055,7 @@ fn prepare_font_payload(
             .map_err(|error| anyhow!("The font face is invalid: {error}"))?;
         admit_font_axes(data, index as u32)?;
         admit_font_names(data, index as u32, budget)?;
-        if index == 0
-            && let Some(charge) = precomputed
-        {
-            glyph_budget::admit_font_glyphs_with_cff(data, 0, budget, Some(charge))?;
-        } else {
-            glyph_budget::admit_font_glyphs(data, index as u32, budget)?;
-        }
+        glyph_budget::admit_font_glyphs(data, index as u32, budget)?;
     }
     let mut temporary = fontique::Collection::new(fontique::CollectionOptions {
         shared: false,
@@ -1605,7 +1576,7 @@ fn load_custom_font(
     }
     let bytes = Arc::new(read_font_payload(file, MAX_FONT_BYTES, budget)?);
     let font = prepare_font_after_read(bytes, budget)?;
-    let digest = hex::encode(Sha256::digest(font.bytes.as_ref().as_ref()));
+    let digest = custom_font_id_prefix(font.bytes.as_ref().as_ref());
     // Stage the complete file before mutating old selections or the shared
     // registry. TextMetrics clones below only clone their prepared Arc owners.
     budget.reserve_metadata(font_record_copy_bytes(records, chosen_weights)?)?;
@@ -1616,6 +1587,31 @@ fn load_custom_font(
     *records = staged_records;
     *chosen_weights = staged_weights;
     Ok(())
+}
+
+/// Fast deterministic 64-bit fingerprint for local custom font record IDs.
+fn custom_font_id_prefix(bytes: &[u8]) -> String {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET ^ (bytes.len() as u64);
+    hash = hash.wrapping_mul(PRIME);
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_le_bytes(chunk.try_into().unwrap());
+        hash ^= word;
+        hash = hash.wrapping_mul(PRIME);
+    }
+    for &byte in chunks.remainder() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    // Final splitmix64 avalanche for uniform 16-hex distribution.
+    hash ^= hash >> 30;
+    hash = hash.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    hash ^= hash >> 27;
+    hash = hash.wrapping_mul(0x94d0_49bb_1331_11eb);
+    hash ^= hash >> 31;
+    format!("{hash:016x}")
 }
 
 fn font_record_copy_bytes(

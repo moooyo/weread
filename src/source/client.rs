@@ -1085,13 +1085,11 @@ impl WeReadClient {
         let mut books = Vec::new();
         let mut seen = BTreeSet::new();
         for entry in search_book_records(&result) {
-            if book_fields(entry).id.is_empty() {
+            let id = book_fields(entry).id;
+            if id.is_empty() || !seen.insert(id) {
                 continue;
             }
-            let book = materialize_book(entry);
-            if seen.insert(book.id.clone()) {
-                books.push(book);
-            }
+            books.push(materialize_book(entry));
         }
         Ok(books)
     }
@@ -1910,13 +1908,14 @@ impl WeReadClient {
         maximum_bytes: usize,
     ) -> Result<Vec<u8>> {
         let mut current = resource_url(url)?;
+        validate_resource_referer(referer)?;
         let mut credentials_allowed = credentialed_resource_origin(&current);
         let limit = maximum_bytes.min(32 * 1024 * 1024);
         if limit == 0 {
             return Err(SourceError::ResponseTooLarge);
         }
         for _ in 0..=5 {
-            let request = self.resource_request(&current, referer, credentials_allowed)?;
+            let request = self.resource_request_validated(&current, referer, credentials_allowed)?;
             let response = if credentials_allowed && current.host_str() == Some("weread.qq.com") {
                 self.web_response(request, true).await?
             } else {
@@ -1934,7 +1933,8 @@ impl WeReadClient {
                 let next = current
                     .join(location)
                     .map_err(|_| SourceError::InvalidResponse("resource_redirect"))?;
-                current = resource_url(next.as_str())?;
+                validate_parsed_resource_url(&next)?;
+                current = next;
                 if !credentialed_resource_origin(&current) {
                     credentials_allowed = false;
                 }
@@ -1953,30 +1953,24 @@ impl WeReadClient {
         Err(SourceError::InvalidResponse("too_many_redirects"))
     }
 
+    #[cfg(test)]
     fn resource_request(
         &self,
         url: &reqwest::Url,
         referer: &str,
         credentials_allowed: bool,
     ) -> Result<RequestBuilder> {
-        resource_url(url.as_str())?;
-        super::protocol::admit_reader_referer(referer)?;
-        #[cfg(test)]
-        reader_resource_budget_tests::observe_url_parse();
-        let referer_url = reqwest::Url::parse(referer)
-            .map_err(|_| SourceError::InvalidResponse("resource_url"))?;
-        if referer_url.scheme() != "https"
-            || !referer_url.username().is_empty()
-            || referer_url.password().is_some()
-        {
-            return Err(SourceError::InvalidResponse("resource_url"));
-        }
-        super::protocol::admit_reader_referer(referer_url.as_str())?;
-        if referer_url.host_str() != Some("weread.qq.com")
-            || referer_url.port_or_known_default() != Some(443)
-        {
-            return Err(SourceError::InvalidResponse("resource_referer"));
-        }
+        validate_parsed_resource_url(url)?;
+        validate_resource_referer(referer)?;
+        self.resource_request_validated(url, referer, credentials_allowed)
+    }
+
+    fn resource_request_validated(
+        &self,
+        url: &reqwest::Url,
+        referer: &str,
+        credentials_allowed: bool,
+    ) -> Result<RequestBuilder> {
         // Select transport and credential permission from the original URL,
         // including the complete cookie budget, before any test destination.
         let transport = self.resource_transport(url);
@@ -2139,12 +2133,7 @@ fn retry_chapter_read(error: &SourceError) -> bool {
     )
 }
 
-fn resource_url(value: &str) -> Result<reqwest::Url> {
-    super::protocol::admit_resource_url(value, super::protocol::ResourceUrlStage::Reused, 0)?;
-    #[cfg(test)]
-    reader_resource_budget_tests::observe_url_parse();
-    let url =
-        reqwest::Url::parse(value).map_err(|_| SourceError::InvalidResponse("resource_url"))?;
+fn validate_parsed_resource_url(url: &reqwest::Url) -> Result<()> {
     if url.scheme() != "https"
         || url.host_str().is_none()
         || !url.username().is_empty()
@@ -2152,7 +2141,37 @@ fn resource_url(value: &str) -> Result<reqwest::Url> {
     {
         return Err(SourceError::InvalidResponse("resource_url"));
     }
-    super::protocol::check_normalized_resource_url(url.as_str())?;
+    super::protocol::check_normalized_resource_url(url.as_str())
+}
+
+fn validate_resource_referer(referer: &str) -> Result<()> {
+    super::protocol::admit_reader_referer(referer)?;
+    #[cfg(test)]
+    reader_resource_budget_tests::observe_url_parse();
+    let referer_url =
+        reqwest::Url::parse(referer).map_err(|_| SourceError::InvalidResponse("resource_url"))?;
+    if referer_url.scheme() != "https"
+        || !referer_url.username().is_empty()
+        || referer_url.password().is_some()
+    {
+        return Err(SourceError::InvalidResponse("resource_url"));
+    }
+    super::protocol::admit_reader_referer(referer_url.as_str())?;
+    if referer_url.host_str() != Some("weread.qq.com")
+        || referer_url.port_or_known_default() != Some(443)
+    {
+        return Err(SourceError::InvalidResponse("resource_referer"));
+    }
+    Ok(())
+}
+
+fn resource_url(value: &str) -> Result<reqwest::Url> {
+    super::protocol::admit_resource_url(value, super::protocol::ResourceUrlStage::Reused, 0)?;
+    #[cfg(test)]
+    reader_resource_budget_tests::observe_url_parse();
+    let url =
+        reqwest::Url::parse(value).map_err(|_| SourceError::InvalidResponse("resource_url"))?;
+    validate_parsed_resource_url(&url)?;
     Ok(url)
 }
 
@@ -2581,17 +2600,23 @@ fn validate_cookie_totals(count: usize, payload_bytes: usize) -> Result<()> {
 /// Bound retained cookie state, including separators in its outgoing header.
 /// The policy rejects a whole update instead of evicting authentication cookies.
 pub(crate) fn validate_cookie_jar(cookies: &BTreeMap<String, String>) -> Result<()> {
+    validated_cookie_jar_bytes(cookies).map(drop)
+}
+
+fn validated_cookie_jar_bytes(cookies: &BTreeMap<String, String>) -> Result<usize> {
     if cookies.len() > MAX_COOKIE_COUNT {
         return Err(cookie_budget_error());
     }
-    validate_cookie_totals(cookies.len(), cookie_payload_bytes(cookies)?)
+    let payload_bytes = cookie_payload_bytes(cookies)?;
+    validate_cookie_totals(cookies.len(), payload_bytes)?;
+    Ok(payload_bytes)
 }
 
 pub(crate) fn merge_response_cookies(
     cookies: &mut BTreeMap<String, String>,
     headers: &reqwest::header::HeaderMap,
 ) -> Result<()> {
-    validate_cookie_jar(cookies)?;
+    let mut payload_bytes = validated_cookie_jar_bytes(cookies)?;
     // Borrow update payloads from the bounded transport response. This map has
     // its own distinct-name limit, so staging a rejected batch cannot grow an
     // unbounded collection before the retained-jar check. Last occurrence wins.
@@ -2620,8 +2645,10 @@ pub(crate) fn merge_response_cookies(
             return Err(cookie_budget_error());
         }
     }
+    if updates.is_empty() {
+        return Ok(());
+    }
     let mut count = cookies.len();
-    let mut payload_bytes = cookie_payload_bytes(cookies)?;
     for (name, value) in &updates {
         if let Some(previous) = cookies.get(*name) {
             count -= 1;
@@ -2635,17 +2662,15 @@ pub(crate) fn merge_response_cookies(
         }
     }
     validate_cookie_totals(count, payload_bytes)?;
-    if !updates.is_empty() {
-        let mut candidate = cookies.clone();
-        for (name, value) in updates {
-            if value.is_empty() {
-                candidate.remove(name);
-            } else {
-                candidate.insert(name.into(), value.into());
-            }
+    let mut candidate = cookies.clone();
+    for (name, value) in updates {
+        if value.is_empty() {
+            candidate.remove(name);
+        } else {
+            candidate.insert(name.into(), value.into());
         }
-        *cookies = candidate;
     }
+    *cookies = candidate;
     Ok(())
 }
 

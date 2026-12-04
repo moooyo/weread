@@ -833,7 +833,7 @@ impl ReportOutbox {
     pub fn validate_loaded_input(&self) -> Result<()> {
         self.admit_input(ReportInputPhase::Validation, 0)?;
         report_input_encoded_bytes(self, self.input_operation_limits().encoded_bytes)?;
-        self.validate()
+        self.validate_admitted()
     }
 
     fn admit_input_with_limits(
@@ -1360,10 +1360,16 @@ impl ReportOutbox {
     /// Callers must fail closed if any retained delivery history is inconsistent.
     pub fn validate(&self) -> Result<()> {
         self.admit_input(ReportInputPhase::Validation, 0)?;
+        self.validate_admitted()
+    }
+
+    fn validate_admitted(&self) -> Result<()> {
         observe_report_input(|stats| stats.validation_builds += 1);
         observe_allocation(|stats| stats.validation_calls += 1);
         let mut sessions = BTreeSet::new();
         let mut runs: BTreeMap<&str, Vec<&ReportBatch>> = BTreeMap::new();
+        let mut compacted_namespaces: Vec<(String, &str, &ConfirmedRun)> =
+            Vec::with_capacity(self.compacted_runs.len());
         let mut sending = 0;
         let mut derived_cursors = BTreeMap::new();
         for (run_id, proof) in &self.compacted_runs {
@@ -1371,12 +1377,14 @@ impl ReportOutbox {
                 valid_identifier(run_id, 512),
                 "invalid compacted report run"
             );
+            let Some(namespace) = canonical_session_namespace(&proof.account_key, run_id) else {
+                bail!("invalid compacted report proof");
+            };
             ensure!(
                 valid_identifier(&proof.account_key, 512)
                     && valid_identifier(&proof.book_id, 2048)
                     && proof.started_at > 0
-                    && (proof.confirmed_until > 0 || !proof.confirmed_ranges.is_empty())
-                    && canonical_session_namespace(&proof.account_key, run_id).is_some(),
+                    && (proof.confirmed_until > 0 || !proof.confirmed_ranges.is_empty()),
                 "invalid compacted report proof"
             );
             let mut previous_end = proof.confirmed_until;
@@ -1387,6 +1395,7 @@ impl ReportOutbox {
                 );
                 previous_end = range.to;
             }
+            compacted_namespaces.push((namespace, run_id.as_str(), proof));
             runs.entry(run_id.as_str()).or_default();
         }
         for batch in &self.batches {
@@ -1394,7 +1403,14 @@ impl ReportOutbox {
             validate_batch_shape(batch)?;
             ensure!(
                 sessions.insert(batch.request.session_id.as_str())
-                    && !self.contains_compacted_session(&batch.request.session_id),
+                    && !compacted_namespaces.iter().any(|(namespace, run_id, proof)| {
+                        session_matches_compacted_proof(
+                            &batch.request.session_id,
+                            namespace,
+                            run_id,
+                            proof,
+                        )
+                    }),
                 "duplicate report session identity"
             );
             sending += usize::from(batch.state == BatchState::Sending);
@@ -1403,18 +1419,45 @@ impl ReportOutbox {
         }
 
         for (run_id, batches) in runs {
+            let compacted = self.compacted_runs.get(run_id);
             if let Some(first) = batches.first() {
-                self.ensure_run_identity(
-                    run_id,
-                    &first.request.account_key,
-                    &first.request.book_id,
-                    first.request.started_at,
-                )?;
+                let account_key = first.request.account_key.as_str();
+                let book_id = first.request.book_id.as_str();
+                let started_at = first.request.started_at;
+                if let Some(prefix) = compacted {
+                    ensure!(
+                        prefix.account_key == account_key
+                            && prefix.book_id == book_id
+                            && prefix.started_at == started_at,
+                        "compacted report run identity changed"
+                    );
+                }
+                for batch in &batches[1..] {
+                    ensure!(
+                        batch.request.account_key == account_key
+                            && batch.request.book_id == book_id
+                            && batch.request.started_at == started_at,
+                        "report run identity changed"
+                    );
+                }
             }
+            observe_report_input(|stats| stats.interval_builds += 1);
+            let mut intervals = compacted
+                .into_iter()
+                .flat_map(ConfirmedRun::intervals)
+                .map(|range| (range.from, range.to, true))
+                .chain(
+                    batches
+                        .iter()
+                        .map(|batch| (batch.from, batch.to, batch.state == BatchState::Confirmed)),
+                )
+                .collect::<Vec<_>>();
+            intervals.sort_unstable_by_key(|interval| interval.0);
+            observe_report_input(|stats| stats.interval_items += intervals.len());
             let mut cursor = 0;
             let mut previous_end = None;
             let mut contiguous = true;
-            for (from, to, confirmed) in self.run_intervals(run_id) {
+            for (from, to, confirmed) in intervals {
                 ensure!(
                     previous_end.is_none_or(|end| from >= end),
                     "report intervals overlap"
@@ -1692,24 +1735,9 @@ impl ReportOutbox {
 
     fn contains_compacted_session(&self, session_id: &str) -> bool {
         self.compacted_runs.iter().any(|(run_id, proof)| {
-            let Some(namespace) = canonical_session_namespace(&proof.account_key, run_id) else {
-                return false;
-            };
-            let Some(offsets) = session_id.strip_prefix(&namespace) else {
-                return false;
-            };
-            let Some((from, to)) = offsets.split_once('-') else {
-                return false;
-            };
-            let (Ok(from), Ok(to)) = (from.parse::<u64>(), to.parse::<u64>()) else {
-                return false;
-            };
-            from < to
-                && proof
-                    .intervals()
-                    .any(|range| range.from <= from && to <= range.to)
-                && canonical_session_id(&proof.account_key, run_id, from, to).as_deref()
-                    == Some(session_id)
+            canonical_session_namespace(&proof.account_key, run_id).is_some_and(|namespace| {
+                session_matches_compacted_proof(session_id, &namespace, run_id, proof)
+            })
         })
     }
 
@@ -1883,6 +1911,28 @@ impl ReportOutbox {
         observe_report_input(|stats| stats.interval_items += intervals.len());
         intervals
     }
+}
+
+fn session_matches_compacted_proof(
+    session_id: &str,
+    namespace: &str,
+    run_id: &str,
+    proof: &ConfirmedRun,
+) -> bool {
+    let Some(offsets) = session_id.strip_prefix(namespace) else {
+        return false;
+    };
+    let Some((from, to)) = offsets.split_once('-') else {
+        return false;
+    };
+    let (Ok(from), Ok(to)) = (from.parse::<u64>(), to.parse::<u64>()) else {
+        return false;
+    };
+    from < to
+        && proof
+            .intervals()
+            .any(|range| range.from <= from && to <= range.to)
+        && canonical_session_id(&proof.account_key, run_id, from, to).as_deref() == Some(session_id)
 }
 
 fn canonical_session_namespace(account_key: &str, run_id: &str) -> Option<String> {

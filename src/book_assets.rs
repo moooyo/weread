@@ -465,7 +465,7 @@ struct PreparedInventory {
     manifests: Vec<InventoryManifestEntry>,
     inspected: Option<CacheInspection>,
     removals: RemovalPlan,
-    replacements: Vec<Option<ChapterManifest>>,
+    replacements: Vec<Option<String>>,
     revision: (u64, u64),
     cache_revision: (u64, u64),
 }
@@ -662,10 +662,10 @@ fn forecast_manifest_output(
     Ok(())
 }
 
-fn admit_manifest_serialization(
+fn encode_admitted_manifest(
     budget: &mut InventoryBudget,
     manifest: &ChapterManifest,
-) -> Result<()> {
+) -> Result<String> {
     let mut strings = 0_usize;
     for value in [
         &manifest.html,
@@ -690,13 +690,56 @@ fn admit_manifest_serialization(
         InventoryBudget::mul(strings, 8)?,
         InventoryBudget::mul(manifest.images.len(), 512)?,
     )?)?;
-    let mut counter = JsonByteCounter::default();
-    serde_json::to_writer(&mut counter, manifest)?;
+    struct BoundedJsonBuffer {
+        bytes: Vec<u8>,
+        max_bytes: usize,
+        overflowed: usize,
+    }
+    impl std::io::Write for BoundedJsonBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let Some(next) = self.bytes.len().checked_add(buf.len()) else {
+                self.overflowed = usize::MAX;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "manifest JSON exceeds scratch allowance",
+                ));
+            };
+            if next > self.max_bytes {
+                self.overflowed = next;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "manifest JSON exceeds scratch allowance",
+                ));
+            }
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let max_bytes = budget.limits.metadata_bytes.saturating_sub(4096) / 3;
+    let mut buffer = BoundedJsonBuffer {
+        bytes: Vec::new(),
+        max_bytes,
+        overflowed: 0,
+    };
+    if let Err(error) = serde_json::to_writer(&mut buffer, manifest) {
+        if buffer.overflowed > 0 {
+            budget.scratch(InventoryBudget::add(
+                InventoryBudget::mul(buffer.overflowed, 3)?,
+                4096,
+            )?)?;
+        }
+        return Err(error.into());
+    }
+    let encoded_len = buffer.bytes.len();
     budget.scratch(InventoryBudget::add(
-        InventoryBudget::mul(counter.bytes, 3)?,
+        InventoryBudget::mul(encoded_len, 3)?,
         4096,
     )?)?;
-    budget.work(InventoryBudget::mul(counter.bytes, 2)?)
+    budget.work(InventoryBudget::mul(encoded_len, 2)?)?;
+    Ok(String::from_utf8(buffer.bytes)?)
 }
 
 fn digest_matches_text(digest: &[u8; 32], expected: &str) -> bool {
@@ -1451,8 +1494,8 @@ impl BookAssetStore {
                 .into();
                 validate_manifest(&manifest.key, &replacement)?;
                 replacement.complete = false;
-                admit_manifest_serialization(budget, &replacement)?;
-                replacements.push(Some(replacement));
+                let encoded = encode_admitted_manifest(budget, &replacement)?;
+                replacements.push(Some(encoded));
             } else {
                 replacements.push(None);
             }
@@ -1544,13 +1587,13 @@ impl BookAssetStore {
                     self.cache.set_pinned_with_verification(key, true, scope)?;
                 }
             }
-            if let Some(replacement) = replacement {
+            if let Some(encoded_replacement) = replacement {
                 ensure!(
                     store.resource_revision()? == inventory.revision,
                     crate::store::StoreInventoryUnavailable
                 );
                 self.cache.validate_verification(scope)?;
-                store.set_setting(&manifest.key, replacement)?;
+                store.set_encoded_setting(&manifest.key, encoded_replacement)?;
                 let revision = store.resource_revision()?;
                 ensure!(
                     revision.0 == inventory.revision.0
@@ -1855,10 +1898,16 @@ impl BookAssetStore {
         // A valid physical destination may survive without this logical index
         // entry, or be held by another alias. Put would still inspect its bytes.
         // Admit those reads before recovery can retire debt or change any pin.
-        if let Err(error) = self.cache.preverify_png_destinations(&candidates, scope) {
-            self.reconcile_required.set(true);
-            return Err(error).context("verify existing image destinations before publication");
-        }
+        let preverified_pngs = match self
+            .cache
+            .preverify_png_destinations_checked(&candidates, scope)
+        {
+            Ok(verified) => verified,
+            Err(error) => {
+                self.reconcile_required.set(true);
+                return Err(error).context("verify existing image destinations before publication");
+            }
+        };
         // Build one borrowed source projection before recovery can change pins
         // or debt. Ambiguity is retained as metadata until the original lookup
         // requests it; an unrelated old source cannot abort a shared repair.
@@ -2064,8 +2113,10 @@ impl BookAssetStore {
                         // corrupt index entry shared with another chapter/book.
                         let existed = attempts[&cache_key].available_before;
                         if !existed {
-                            self.cache
-                                .put_png_preverified(&cache_key, &asset.bytes, scope)?;
+                            let preverified = preverified_pngs
+                                .get(cache_key.as_str())
+                                .context("preverified PNG receipt disappeared")?;
+                            self.cache.put_preverified_png(preverified, scope)?;
                         }
                         let dimensions = (asset.width, asset.height);
                         ensure!(

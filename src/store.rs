@@ -3776,7 +3776,7 @@ impl Store {
         annotation_admit("rows", rows, limits.rows)?;
         let transaction = self.connection.unchecked_transaction()?;
         let total = annotation_count_on(&transaction, book_id, None, None, None)?;
-        let headers = annotation_headers_on(
+        let headers = annotation_headers_checked_on(
             &transaction,
             self.text_encoding,
             AnnotationFilter {
@@ -4799,8 +4799,12 @@ impl Store {
     }
 
     pub fn set_setting<T: Serialize>(&self, key: &str, value: &T) -> Result<()> {
+        self.set_encoded_setting(key, &serde_json::to_string(value)?)
+    }
+
+    pub(crate) fn set_encoded_setting(&self, key: &str, encoded_json: &str) -> Result<()> {
         validate_identifier(key)?;
-        self.connection.execute("INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key, serde_json::to_string(value)?])?;
+        self.connection.execute("INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key, encoded_json])?;
         Ok(())
     }
 
@@ -5534,8 +5538,8 @@ impl Store {
     }
 }
 
-struct ValidatedDownloadChapter {
-    body: Option<String>,
+struct ValidatedDownloadChapter<'a> {
+    body: Option<std::borrow::Cow<'a, str>>,
     was_full: bool,
     is_full: bool,
     marker_boundary: Option<u32>,
@@ -5991,12 +5995,12 @@ fn apply_completed_task_pauses_on(
     Ok(())
 }
 
-fn validate_download_chapter_on(
+fn validate_download_chapter_on<'a>(
     connection: &Connection,
     task: &DownloadTask,
-    chapter: &Chapter,
+    chapter: &'a Chapter,
     next_index: usize,
-) -> Result<ValidatedDownloadChapter> {
+) -> Result<ValidatedDownloadChapter<'a>> {
     validate_identifier(&task.id)?;
     validate_identifier(&task.book_id)?;
     validate_identifier(&chapter.id)?;
@@ -6076,12 +6080,12 @@ fn validate_download_chapter_on(
     validate_download_content_on(connection, task, chapter, old)
 }
 
-fn validate_download_content_on(
+fn validate_download_content_on<'a>(
     connection: &Connection,
     task: &DownloadTask,
-    chapter: &Chapter,
+    chapter: &'a Chapter,
     old: (Option<String>, String, String, String),
-) -> Result<ValidatedDownloadChapter> {
+) -> Result<ValidatedDownloadChapter<'a>> {
     let is_full = has_full_body(chapter);
     ensure!(
         task.book_id == chapter.book_id
@@ -6145,7 +6149,11 @@ fn validate_download_content_on(
         }
     }
     Ok(ValidatedDownloadChapter {
-        body: chapter.body.clone().or(old_body),
+        body: chapter
+            .body
+            .as_deref()
+            .map(std::borrow::Cow::Borrowed)
+            .or_else(|| old_body.map(std::borrow::Cow::Owned)),
         was_full,
         is_full,
         marker_boundary,
@@ -6156,7 +6164,7 @@ fn write_download_chapter_on(
     connection: &Connection,
     task: &DownloadTask,
     chapter: &Chapter,
-    validated: &ValidatedDownloadChapter,
+    validated: &ValidatedDownloadChapter<'_>,
 ) -> Result<()> {
     ensure!(
         connection.execute(
@@ -6166,7 +6174,7 @@ fn write_download_chapter_on(
                 chapter.book_id,
                 chapter.index,
                 chapter.id,
-                validated.body,
+                validated.body.as_deref(),
                 chapter.content_status.as_str(),
                 chapter.content_account_key
             ],
@@ -6383,122 +6391,13 @@ fn parse_book_introduction_metadata(
     raw: &str,
     limits: BookIntroductionLimits,
 ) -> Result<IntroductionFields> {
-    use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
-    use std::{cell::Cell, fmt};
+    use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
+    use std::fmt;
 
-    struct NodeBudget {
-        nodes: usize,
-        maximum: usize,
-        denied: bool,
-        book_info: bool,
-        book: bool,
-    }
-    struct CountSeed<'a>(&'a mut NodeBudget, bool);
-    struct CountVisitor<'a>(&'a mut NodeBudget, bool);
-    struct CountKey<'a>(&'a mut NodeBudget);
-    impl<'de> DeserializeSeed<'de> for CountKey<'_> {
-        type Value = Key;
-        fn deserialize<D: serde::Deserializer<'de>>(
-            self,
-            deserializer: D,
-        ) -> std::result::Result<Key, D::Error> {
-            self.0.nodes = self
-                .0
-                .nodes
-                .checked_add(1)
-                .ok_or_else(|| serde::de::Error::custom("metadata node count overflow"))?;
-            if self.0.nodes > self.0.maximum {
-                self.0.denied = true;
-                return Err(serde::de::Error::custom("metadata node allowance exceeded"));
-            }
-            KeySeed.deserialize(deserializer)
-        }
-    }
-    impl<'de> DeserializeSeed<'de> for CountSeed<'_> {
-        type Value = ();
-        fn deserialize<D: serde::Deserializer<'de>>(
-            self,
-            deserializer: D,
-        ) -> std::result::Result<(), D::Error> {
-            self.0.nodes = self
-                .0
-                .nodes
-                .checked_add(1)
-                .ok_or_else(|| serde::de::Error::custom("metadata node count overflow"))?;
-            if self.0.nodes > self.0.maximum {
-                self.0.denied = true;
-                return Err(serde::de::Error::custom("metadata node allowance exceeded"));
-            }
-            deserializer.deserialize_any(CountVisitor(self.0, self.1))
-        }
-    }
-    impl<'de> Visitor<'de> for CountVisitor<'_> {
-        type Value = ();
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("bounded metadata JSON")
-        }
-        fn visit_bool<E: serde::de::Error>(self, _: bool) -> std::result::Result<(), E> {
-            Ok(())
-        }
-        fn visit_i64<E: serde::de::Error>(self, _: i64) -> std::result::Result<(), E> {
-            Ok(())
-        }
-        fn visit_u64<E: serde::de::Error>(self, _: u64) -> std::result::Result<(), E> {
-            Ok(())
-        }
-        fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<(), E> {
-            Ok(())
-        }
-        fn visit_str<E: serde::de::Error>(self, _: &str) -> std::result::Result<(), E> {
-            Ok(())
-        }
-        fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<(), E> {
-            Ok(())
-        }
-        fn visit_seq<S: SeqAccess<'de>>(
-            self,
-            mut sequence: S,
-        ) -> std::result::Result<(), S::Error> {
-            while sequence
-                .next_element_seed(CountSeed(&mut *self.0, false))?
-                .is_some()
-            {}
-            Ok(())
-        }
-        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> std::result::Result<(), M::Error> {
-            while let Some(key) = map.next_key_seed(CountKey(&mut *self.0))? {
-                if self.1 {
-                    match key {
-                        Key::BookInfo => self.0.book_info = true,
-                        Key::Book => self.0.book = true,
-                        _ => {}
-                    }
-                }
-                map.next_value_seed(CountSeed(&mut *self.0, false))?;
-            }
-            Ok(())
-        }
-    }
-    let mut budget = NodeBudget {
-        nodes: 0,
-        maximum: limits.metadata_nodes,
-        denied: false,
-        book_info: false,
-        book: false,
-    };
-    let mut deserializer = serde_json::Deserializer::from_str(raw);
-    let counted = CountSeed(&mut budget, true).deserialize(&mut deserializer);
-    if budget.denied {
-        return Err(BookMetadataLimit {
-            resource: "introduction metadata nodes",
-            limit: limits.metadata_nodes,
-            requested: budget.nodes,
-        }
-        .into());
-    }
-    counted.context("decode introduction metadata")?;
-    deserializer.end().context("decode introduction metadata")?;
-
+    // Single-pass bounded Serde walk: counts every JSON node against
+    // `limits.metadata_nodes` while collecting publisher/isbn for root, book,
+    // and bookInfo, deferring field-length rejection until wrapper precedence
+    // (bookInfo > book > root, last duplicate key wins) is known.
     enum Key {
         Publisher,
         Isbn,
@@ -6506,13 +6405,40 @@ fn parse_book_introduction_metadata(
         Book,
         Other,
     }
-    struct KeySeed;
-    impl<'de> DeserializeSeed<'de> for KeySeed {
+    type BoundedField = std::result::Result<Option<String>, usize>;
+    #[derive(Default)]
+    struct ScopedFields {
+        publisher: Option<BoundedField>,
+        isbn: Option<BoundedField>,
+    }
+    struct WalkState {
+        nodes: usize,
+        max_nodes: usize,
+        max_field_bytes: usize,
+        node_denied: bool,
+    }
+    impl WalkState {
+        fn charge_node<E: serde::de::Error>(&mut self) -> std::result::Result<(), E> {
+            self.nodes = self
+                .nodes
+                .checked_add(1)
+                .ok_or_else(|| serde::de::Error::custom("metadata node count overflow"))?;
+            if self.nodes > self.max_nodes {
+                self.node_denied = true;
+                return Err(serde::de::Error::custom("metadata node allowance exceeded"));
+            }
+            Ok(())
+        }
+    }
+
+    struct KeySeed<'a>(&'a mut WalkState);
+    impl<'de> DeserializeSeed<'de> for KeySeed<'_> {
         type Value = Key;
         fn deserialize<D: serde::Deserializer<'de>>(
             self,
             deserializer: D,
         ) -> std::result::Result<Key, D::Error> {
+            self.0.charge_node()?;
             struct KeyVisitor;
             impl Visitor<'_> for KeyVisitor {
                 type Value = Key;
@@ -6532,137 +6458,183 @@ fn parse_book_introduction_metadata(
             deserializer.deserialize_identifier(KeyVisitor)
         }
     }
-    struct TextSeed<'a> {
-        maximum: usize,
-        denied: &'a Cell<Option<usize>>,
-    }
-    impl<'de> DeserializeSeed<'de> for TextSeed<'_> {
-        type Value = Option<String>;
+
+    struct SkipSeed<'a>(&'a mut WalkState);
+    impl<'de> DeserializeSeed<'de> for SkipSeed<'_> {
+        type Value = ();
         fn deserialize<D: serde::Deserializer<'de>>(
             self,
             deserializer: D,
-        ) -> std::result::Result<Self::Value, D::Error> {
-            struct TextVisitor<'a>(TextSeed<'a>);
-            impl<'de> Visitor<'de> for TextVisitor<'_> {
-                type Value = Option<String>;
+        ) -> std::result::Result<(), D::Error> {
+            self.0.charge_node()?;
+            struct SkipVisitor<'a>(&'a mut WalkState);
+            impl<'de> Visitor<'de> for SkipVisitor<'_> {
+                type Value = ();
+                fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    formatter.write_str("bounded metadata JSON")
+                }
+                fn visit_bool<E: serde::de::Error>(self, _: bool) -> std::result::Result<(), E> {
+                    Ok(())
+                }
+                fn visit_i64<E: serde::de::Error>(self, _: i64) -> std::result::Result<(), E> {
+                    Ok(())
+                }
+                fn visit_u64<E: serde::de::Error>(self, _: u64) -> std::result::Result<(), E> {
+                    Ok(())
+                }
+                fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<(), E> {
+                    Ok(())
+                }
+                fn visit_str<E: serde::de::Error>(self, _: &str) -> std::result::Result<(), E> {
+                    Ok(())
+                }
+                fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<(), E> {
+                    Ok(())
+                }
+                fn visit_seq<S: SeqAccess<'de>>(
+                    self,
+                    mut sequence: S,
+                ) -> std::result::Result<(), S::Error> {
+                    while sequence.next_element_seed(SkipSeed(&mut *self.0))?.is_some() {}
+                    Ok(())
+                }
+                fn visit_map<M: MapAccess<'de>>(
+                    self,
+                    mut map: M,
+                ) -> std::result::Result<(), M::Error> {
+                    while map.next_key_seed(KeySeed(&mut *self.0))?.is_some() {
+                        map.next_value_seed(SkipSeed(&mut *self.0))?;
+                    }
+                    Ok(())
+                }
+            }
+            deserializer.deserialize_any(SkipVisitor(self.0))
+        }
+    }
+
+    struct FieldSeed<'a>(&'a mut WalkState);
+    impl<'de> DeserializeSeed<'de> for FieldSeed<'_> {
+        type Value = BoundedField;
+        fn deserialize<D: serde::Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> std::result::Result<BoundedField, D::Error> {
+            self.0.charge_node()?;
+            struct FieldVisitor<'a>(&'a mut WalkState);
+            impl<'de> Visitor<'de> for FieldVisitor<'_> {
+                type Value = BoundedField;
                 fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
                     formatter.write_str("optional bounded metadata text")
                 }
                 fn visit_str<E: serde::de::Error>(
                     self,
                     text: &str,
-                ) -> std::result::Result<Self::Value, E> {
-                    if text.len() > self.0.maximum {
-                        self.0.denied.set(Some(text.len()));
-                        return Err(serde::de::Error::custom(
-                            "metadata field allowance exceeded",
-                        ));
+                ) -> std::result::Result<BoundedField, E> {
+                    if text.len() > self.0.max_field_bytes {
+                        return Ok(Err(text.len()));
                     }
                     let text = text.trim();
-                    Ok((!text.is_empty()).then(|| text.to_owned()))
+                    Ok(Ok((!text.is_empty()).then(|| text.to_owned())))
                 }
                 fn visit_bool<E: serde::de::Error>(
                     self,
                     _: bool,
-                ) -> std::result::Result<Self::Value, E> {
-                    Ok(None)
+                ) -> std::result::Result<BoundedField, E> {
+                    Ok(Ok(None))
                 }
                 fn visit_i64<E: serde::de::Error>(
                     self,
                     _: i64,
-                ) -> std::result::Result<Self::Value, E> {
-                    Ok(None)
+                ) -> std::result::Result<BoundedField, E> {
+                    Ok(Ok(None))
                 }
                 fn visit_u64<E: serde::de::Error>(
                     self,
                     _: u64,
-                ) -> std::result::Result<Self::Value, E> {
-                    Ok(None)
+                ) -> std::result::Result<BoundedField, E> {
+                    Ok(Ok(None))
                 }
                 fn visit_f64<E: serde::de::Error>(
                     self,
                     _: f64,
-                ) -> std::result::Result<Self::Value, E> {
-                    Ok(None)
+                ) -> std::result::Result<BoundedField, E> {
+                    Ok(Ok(None))
                 }
-                fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
-                    Ok(None)
+                fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<BoundedField, E> {
+                    Ok(Ok(None))
                 }
                 fn visit_seq<S: SeqAccess<'de>>(
                     self,
                     mut sequence: S,
-                ) -> std::result::Result<Self::Value, S::Error> {
-                    while sequence.next_element::<IgnoredAny>()?.is_some() {}
-                    Ok(None)
+                ) -> std::result::Result<BoundedField, S::Error> {
+                    while sequence.next_element_seed(SkipSeed(&mut *self.0))?.is_some() {}
+                    Ok(Ok(None))
                 }
                 fn visit_map<M: MapAccess<'de>>(
                     self,
                     mut map: M,
-                ) -> std::result::Result<Self::Value, M::Error> {
-                    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                    Ok(None)
+                ) -> std::result::Result<BoundedField, M::Error> {
+                    while map.next_key_seed(KeySeed(&mut *self.0))?.is_some() {
+                        map.next_value_seed(SkipSeed(&mut *self.0))?;
+                    }
+                    Ok(Ok(None))
                 }
             }
-            deserializer.deserialize_any(TextVisitor(self))
+            deserializer.deserialize_any(FieldVisitor(self.0))
         }
     }
-    struct FieldsSeed<'a> {
+
+    struct ScopeSeed<'a> {
+        state: &'a mut WalkState,
         root: bool,
-        selection: u8,
-        maximum: usize,
-        denied: &'a Cell<Option<usize>>,
     }
-    impl<'de> DeserializeSeed<'de> for FieldsSeed<'_> {
-        type Value = IntroductionFields;
+    impl<'de> DeserializeSeed<'de> for ScopeSeed<'_> {
+        type Value = ScopedFields;
         fn deserialize<D: serde::Deserializer<'de>>(
             self,
             deserializer: D,
-        ) -> std::result::Result<Self::Value, D::Error> {
-            struct FieldsVisitor<'a>(FieldsSeed<'a>);
-            impl<'de> Visitor<'de> for FieldsVisitor<'_> {
-                type Value = IntroductionFields;
+        ) -> std::result::Result<ScopedFields, D::Error> {
+            self.state.charge_node()?;
+            struct ScopeVisitor<'a> {
+                state: &'a mut WalkState,
+                root: bool,
+            }
+            impl<'de> Visitor<'de> for ScopeVisitor<'_> {
+                type Value = ScopedFields;
                 fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
                     formatter.write_str("metadata fields")
                 }
                 fn visit_map<M: MapAccess<'de>>(
                     self,
                     mut map: M,
-                ) -> std::result::Result<Self::Value, M::Error> {
-                    let mut fields = IntroductionFields::default();
+                ) -> std::result::Result<ScopedFields, M::Error> {
+                    let mut fields = ScopedFields::default();
                     let mut book_info = None;
                     let mut book = None;
-                    while let Some(key) = map.next_key_seed(KeySeed)? {
+                    while let Some(key) = map.next_key_seed(KeySeed(&mut *self.state))? {
                         match key {
-                            Key::Publisher if !self.0.root || self.0.selection == 0 => {
-                                fields.publisher = map.next_value_seed(TextSeed {
-                                    maximum: self.0.maximum,
-                                    denied: self.0.denied,
-                                })?
+                            Key::Publisher => {
+                                fields.publisher =
+                                    Some(map.next_value_seed(FieldSeed(&mut *self.state))?);
                             }
-                            Key::Isbn if !self.0.root || self.0.selection == 0 => {
-                                fields.isbn = map.next_value_seed(TextSeed {
-                                    maximum: self.0.maximum,
-                                    denied: self.0.denied,
-                                })?
+                            Key::Isbn => {
+                                fields.isbn =
+                                    Some(map.next_value_seed(FieldSeed(&mut *self.state))?);
                             }
-                            Key::BookInfo if self.0.root && self.0.selection == 1 => {
-                                book_info = Some(map.next_value_seed(FieldsSeed {
+                            Key::BookInfo if self.root => {
+                                book_info = Some(map.next_value_seed(ScopeSeed {
+                                    state: &mut *self.state,
                                     root: false,
-                                    selection: self.0.selection,
-                                    maximum: self.0.maximum,
-                                    denied: self.0.denied,
-                                })?)
+                                })?);
                             }
-                            Key::Book if self.0.root && self.0.selection == 2 => {
-                                book = Some(map.next_value_seed(FieldsSeed {
+                            Key::Book if self.root => {
+                                book = Some(map.next_value_seed(ScopeSeed {
+                                    state: &mut *self.state,
                                     root: false,
-                                    selection: self.0.selection,
-                                    maximum: self.0.maximum,
-                                    denied: self.0.denied,
-                                })?)
+                                })?);
                             }
                             _ => {
-                                map.next_value::<IgnoredAny>()?;
+                                map.next_value_seed(SkipSeed(&mut *self.state))?;
                             }
                         }
                     }
@@ -6673,77 +6645,105 @@ fn parse_book_introduction_metadata(
                 fn visit_seq<S: SeqAccess<'de>>(
                     self,
                     mut sequence: S,
-                ) -> std::result::Result<Self::Value, S::Error> {
-                    while sequence.next_element::<IgnoredAny>()?.is_some() {}
-                    Ok(IntroductionFields::default())
+                ) -> std::result::Result<ScopedFields, S::Error> {
+                    while sequence
+                        .next_element_seed(SkipSeed(&mut *self.state))?
+                        .is_some()
+                    {}
+                    Ok(ScopedFields::default())
                 }
                 fn visit_bool<E: serde::de::Error>(
                     self,
                     _: bool,
-                ) -> std::result::Result<Self::Value, E> {
-                    Ok(IntroductionFields::default())
+                ) -> std::result::Result<ScopedFields, E> {
+                    Ok(ScopedFields::default())
                 }
                 fn visit_i64<E: serde::de::Error>(
                     self,
                     _: i64,
-                ) -> std::result::Result<Self::Value, E> {
-                    Ok(IntroductionFields::default())
+                ) -> std::result::Result<ScopedFields, E> {
+                    Ok(ScopedFields::default())
                 }
                 fn visit_u64<E: serde::de::Error>(
                     self,
                     _: u64,
-                ) -> std::result::Result<Self::Value, E> {
-                    Ok(IntroductionFields::default())
+                ) -> std::result::Result<ScopedFields, E> {
+                    Ok(ScopedFields::default())
                 }
                 fn visit_f64<E: serde::de::Error>(
                     self,
                     _: f64,
-                ) -> std::result::Result<Self::Value, E> {
-                    Ok(IntroductionFields::default())
+                ) -> std::result::Result<ScopedFields, E> {
+                    Ok(ScopedFields::default())
                 }
                 fn visit_str<E: serde::de::Error>(
                     self,
                     _: &str,
-                ) -> std::result::Result<Self::Value, E> {
-                    Ok(IntroductionFields::default())
+                ) -> std::result::Result<ScopedFields, E> {
+                    Ok(ScopedFields::default())
                 }
-                fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
-                    Ok(IntroductionFields::default())
+                fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<ScopedFields, E> {
+                    Ok(ScopedFields::default())
                 }
             }
-            deserializer.deserialize_any(FieldsVisitor(self))
+            deserializer.deserialize_any(ScopeVisitor {
+                state: self.state,
+                root: self.root,
+            })
         }
     }
-    let denied = Cell::new(None);
-    let mut deserializer = serde_json::Deserializer::from_str(raw);
-    let selection = if budget.book_info {
-        1
-    } else if budget.book {
-        2
-    } else {
-        0
+
+    let mut state = WalkState {
+        nodes: 0,
+        max_nodes: limits.metadata_nodes,
+        max_field_bytes: limits.field_bytes,
+        node_denied: false,
     };
-    let fields = FieldsSeed {
+    let mut deserializer = serde_json::Deserializer::from_str(raw);
+    let parsed = ScopeSeed {
+        state: &mut state,
         root: true,
-        selection,
-        maximum: limits.field_bytes,
-        denied: &denied,
     }
     .deserialize(&mut deserializer);
-    if let Some(requested) = denied.get() {
+    if state.node_denied {
         return Err(BookMetadataLimit {
-            resource: "introduction metadata field bytes",
-            limit: limits.field_bytes,
-            requested,
+            resource: "introduction metadata nodes",
+            limit: limits.metadata_nodes,
+            requested: state.nodes,
         }
         .into());
     }
-    let mut fields = fields.context("decode introduction metadata fields")?;
-    deserializer
-        .end()
-        .context("decode introduction metadata fields")?;
-    fields.nodes = budget.nodes;
-    Ok(fields)
+    let scoped = parsed.context("decode introduction metadata")?;
+    deserializer.end().context("decode introduction metadata")?;
+    let publisher = match scoped.publisher {
+        Some(Ok(value)) => value,
+        Some(Err(requested)) => {
+            return Err(BookMetadataLimit {
+                resource: "introduction metadata field bytes",
+                limit: limits.field_bytes,
+                requested,
+            }
+            .into());
+        }
+        None => None,
+    };
+    let isbn = match scoped.isbn {
+        Some(Ok(value)) => value,
+        Some(Err(requested)) => {
+            return Err(BookMetadataLimit {
+                resource: "introduction metadata field bytes",
+                limit: limits.field_bytes,
+                requested,
+            }
+            .into());
+        }
+        None => None,
+    };
+    Ok(IntroductionFields {
+        publisher,
+        isbn,
+        nodes: state.nodes,
+    })
 }
 
 fn book_metadata_preflight(
@@ -8360,6 +8360,27 @@ fn annotation_headers_on(
     limits: AnnotationLimits,
 ) -> Result<Vec<AnnotationHeader>> {
     annotation_numeric_types_on(connection, filter.book_id)?;
+    annotation_headers_checked_on(
+        connection,
+        encoding,
+        filter,
+        offset,
+        selected_rows,
+        complete,
+        limits,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn annotation_headers_checked_on(
+    connection: &Connection,
+    encoding: TextEncoding,
+    filter: AnnotationFilter<'_>,
+    offset: usize,
+    selected_rows: usize,
+    complete: bool,
+    limits: AnnotationLimits,
+) -> Result<Vec<AnnotationHeader>> {
     annotation_admit("rows", selected_rows, limits.rows)?;
     let read_limit = if complete {
         selected_rows.checked_add(1).ok_or(AnnotationUnavailable)?

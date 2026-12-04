@@ -1010,21 +1010,21 @@ fn remote_details(
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let mut summary_count = 0usize;
+    let mut selected_summaries = Vec::new();
     for item in summaries {
         budget.visit()?;
-        if let Some((label, value)) = remote_summary(item) {
-            if summary_count < selection.summary {
-                budget.output(
-                    &[Some(label), Some(value)],
-                    std::mem::size_of::<SummaryValue>(),
-                    2,
-                )?;
-            }
-            summary_count += 1;
+        if let Some((label, value)) = remote_summary(item)
+            && selected_summaries.len() < selection.summary
+        {
+            budget.output(
+                &[Some(label), Some(value)],
+                std::mem::size_of::<SummaryValue>(),
+                2,
+            )?;
+            selected_summaries.push((label, value));
         }
     }
-    let mut rank_count = 0usize;
+    let mut selected_ranks = Vec::new();
     let mut maximum = 0u64;
     for item in ranks {
         budget.visit()?;
@@ -1036,14 +1036,14 @@ fn remote_details(
             maximum = maximum.max(seconds);
             // Selected ranks can also create one missing SQL book before their
             // UI row. Admit those bounded inherited-field copies up front.
-            if rank_count < selection.ranking {
+            if selected_ranks.len() < selection.ranking {
                 budget.output(
                     &[id, Some(title), author],
                     std::mem::size_of::<CloudRank>(),
                     4,
                 )?;
+                selected_ranks.push((id, title, author, seconds));
             }
-            rank_count += 1;
         }
     }
     let mut total = 0u128;
@@ -1062,39 +1062,36 @@ fn remote_details(
             category_count += 1;
         }
     }
+    let mut selected_categories = Vec::new();
     if total != 0 {
         for item in categories {
-            if let Some((category, _)) = remote_category(item) {
+            if let Some((category, seconds)) = remote_category(item) {
                 budget.output(&[Some(category)], std::mem::size_of::<Preference>(), 2)?;
+                selected_categories.push((category, seconds));
             }
         }
     }
     // No owned output exists until the entire selected and complete-category
     // forecast has succeeded. The original raw response is always borrowed.
-    let mut summary = Vec::with_capacity(summary_count.min(selection.summary));
-    for (label, value) in summaries
-        .iter()
-        .filter_map(remote_summary)
-        .take(selection.summary)
-    {
-        summary.push(SummaryValue {
+    let summary: Vec<SummaryValue> = selected_summaries
+        .into_iter()
+        .map(|(label, value)| SummaryValue {
             label: label.own(),
             value: value.own(),
-        });
-    }
-    let mut ranking = Vec::with_capacity(rank_count.min(selection.ranking));
-    for (id, title, author, seconds) in ranks.iter().filter_map(remote_rank).take(selection.ranking)
-    {
-        ranking.push(CloudRank {
+        })
+        .collect();
+    let ranking: Vec<CloudRank> = selected_ranks
+        .into_iter()
+        .map(|(id, title, author, seconds)| CloudRank {
             book_id: id.map(RemoteText::own).unwrap_or_default(),
             title: title.own(),
             author: author.map(RemoteText::own).unwrap_or_default(),
             seconds,
-        });
-    }
+        })
+        .collect();
     let mut preferences = Vec::with_capacity(if total == 0 { 0 } else { category_count });
     if total != 0 {
-        for (category, seconds) in categories.iter().filter_map(remote_category) {
+        for (category, seconds) in selected_categories {
             preferences.push(Preference {
                 category: category.own(),
                 seconds,

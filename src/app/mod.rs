@@ -1776,7 +1776,6 @@ impl App {
         slint::SharedString,
         crate::reader::layout_budget::LayoutLease,
     )> {
-        let (copy, mut owner) = budget.copy(text)?;
         let shared_bytes = text
             .len()
             .checked_add(1)
@@ -1786,12 +1785,8 @@ impl App {
                 requested: usize::MAX,
                 limit: crate::reader::layout_budget::DEFAULT_LAYOUT_METADATA_BYTES,
             })?;
-        let shared_owner = budget.copy_storage(shared_bytes)?;
-        let shared = slint::SharedString::from(copy.as_str());
-        drop(copy);
-        owner.release(text.len());
-        owner.merge(shared_owner);
-        Ok((shared, owner))
+        let owner = budget.copy_storage(shared_bytes)?;
+        Ok((slint::SharedString::from(text), owner))
     }
 
     fn preflight_view_fields<'a, T>(
@@ -1818,8 +1813,7 @@ impl App {
         for field in fields {
             bytes = field
                 .len()
-                .checked_mul(2)
-                .and_then(|text| text.checked_add(1))
+                .checked_add(1)
                 .and_then(|text| bytes.checked_add(text))
                 .ok_or(crate::reader::LayoutLimitError {
                     kind: crate::reader::LayoutLimitKind::Metadata,

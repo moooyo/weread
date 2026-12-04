@@ -656,8 +656,17 @@ pub(super) fn reader_account_key(
     Ok(format!("context:{}", hex::encode(Sha256::digest(material))))
 }
 
+/// Fast deterministic change-detection fingerprint for local chapter text.
+/// No security contract applies here; `reader_account_key` keeps SHA-256.
 fn body_digest(body: &str) -> String {
-    hex::encode(Sha256::digest(body.as_bytes()))
+    const OFFSET: u128 = 0x6c62272e_07bb0142_62b82175_6295c58d;
+    const PRIME: u128 = 0x00000000_01000000_00000000_0000013b;
+    let mut hash = OFFSET;
+    for &byte in body.as_bytes() {
+        hash ^= u128::from(byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    format!("{:x}-{hash:032x}", body.len())
 }
 
 #[cfg(test)]

@@ -298,7 +298,7 @@ fn prepare_bundled_fonts(output: &Path) {
     )
     .unwrap();
     #[cfg(feature = "bundled-font-preflight")]
-    let (mut charges, mut preflight_budget) = {
+    let mut preflight_budget = {
         for path in [
             "src/main_font_budget.rs",
             "src/main_glyph_budget.rs",
@@ -306,7 +306,7 @@ fn prepare_bundled_fonts(output: &Path) {
         ] {
             println!("cargo:rerun-if-changed={path}");
         }
-        (String::new(), font_budget::FontBudget::default())
+        font_budget::FontBudget::default()
     };
     for &(symbol, name) in BUNDLED_FONT_FILES {
         let source = format!("assets/fonts/{name}.gz");
@@ -363,23 +363,10 @@ fn prepare_bundled_fonts(output: &Path) {
                 !face.is_variable(),
                 "Expected a static bundled font without variation axes: {name}"
             );
-            let charge = glyph_budget::admit_font_glyphs_with_cff(
-                &bytes,
-                0,
-                &mut preflight_budget,
-                None,
-            )
-            .unwrap_or_else(|e| panic!("Bundled glyph preflight failed for {name}: {e}"))
-            .expect("Expected a CFF1 font in the bundled manifest");
-            writeln!(charges, "    ({symbol}, font_budget::CffLoopCharge {{ work: {}, visits: {}, points: {}, memory: {} }}),", charge.work, charge.visits, charge.points, charge.memory).unwrap();
+            glyph_budget::admit_font_glyphs(&bytes, 0, &mut preflight_budget)
+                .unwrap_or_else(|e| panic!("Bundled glyph preflight failed for {name}: {e}"));
         }
     }
-    #[cfg(feature = "bundled-font-preflight")]
-    write!(
-        declarations,
-        "#[cfg(test)]\nstatic BUNDLED_CFF_RECEIPTS: &[(&[u8], font_budget::CffLoopCharge)] = &[\n{charges}];\n"
-    )
-    .unwrap();
     let generated = output.join("bundled_fonts.rs");
     if fs::read(&generated).ok().as_deref() != Some(declarations.as_bytes()) {
         fs::write(&generated, declarations).expect("Write bundled font declarations");

@@ -17,8 +17,6 @@ const MAX_SOURCE_EDGE: u32 = 8192;
 const MAX_SOURCE_PIXELS: u64 = 16_000_000;
 const MAX_DECODE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_VIEWPORT_PIXELS: u64 = 8_000_000;
-const MAX_SCENE_RGB_BYTES: u64 = 64 * 1024 * 1024;
-const RGB_BYTES: u64 = std::mem::size_of::<slint::Rgb8Pixel>() as u64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PictureFit {
@@ -46,48 +44,36 @@ fn limited(resource: &'static str, requested: u64, limit: u64) -> Result<()> {
     Ok(())
 }
 
-/// A staged scene pays for every output picture, including its hardware fallback.
-/// Failed preparation consumes no retained-picture allowance.
+pub(super) fn validate_viewport(viewport: (u32, u32)) -> Result<u64> {
+    ensure!(viewport.0 > 0 && viewport.1 > 0, "invalid image viewport");
+    let pixels = u64::from(viewport.0) * u64::from(viewport.1);
+    limited("viewport pixels", pixels, MAX_VIEWPORT_PIXELS)?;
+    Ok(pixels)
+}
+
+/// A staged scene pays for every output picture. Failed preparation consumes
+/// no retained-picture allowance.
 pub(super) struct RasterBudget {
     maximum_pixels: u64,
     pixels: u64,
-    bytes: u64,
 }
 
 impl RasterBudget {
     pub(super) fn new(viewport: (u32, u32)) -> Result<Self> {
-        ensure!(viewport.0 > 0 && viewport.1 > 0, "invalid image viewport");
-        let pixels = u64::from(viewport.0) * u64::from(viewport.1);
-        limited("viewport pixels", pixels, MAX_VIEWPORT_PIXELS)?;
         Ok(Self {
-            maximum_pixels: pixels,
+            maximum_pixels: validate_viewport(viewport)?,
             pixels: 0,
-            bytes: 0,
         })
     }
 
-    fn forecast(&self, dimensions: (u32, u32), method: ImageDithering) -> Result<(u64, u64)> {
+    fn forecast(&self, dimensions: (u32, u32)) -> Result<u64> {
         let pixels = u64::from(dimensions.0) * u64::from(dimensions.1);
-        let models = if method == ImageDithering::Hardware {
-            2
-        } else {
-            1
-        };
-        let bytes = pixels
-            .checked_mul(RGB_BYTES)
-            .and_then(|bytes| bytes.checked_mul(models))
-            .context("image raster storage overflow")?;
         let total_pixels = self
             .pixels
             .checked_add(pixels)
             .context("image pixel sum overflow")?;
-        let total_bytes = self
-            .bytes
-            .checked_add(bytes)
-            .context("image storage sum overflow")?;
         limited("scene pixels", total_pixels, self.maximum_pixels)?;
-        limited("scene RGB bytes", total_bytes, MAX_SCENE_RGB_BYTES)?;
-        Ok((total_pixels, total_bytes))
+        Ok(total_pixels)
     }
 }
 
@@ -409,7 +395,7 @@ fn prepare_encoded_picture(
         .context("inspect canonical picture dimensions")?;
     source_dimensions(source)?;
     let plan = raster_plan(source, frame, fit)?;
-    let charge = budget.forecast(plan.output, method)?;
+    let next_pixels = budget.forecast(plan.output)?;
     check_cancelled(cancelled)?;
     let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     reader.limits(limits);
@@ -435,8 +421,7 @@ fn prepare_encoded_picture(
     };
     check_cancelled(cancelled)?;
     let prepared = picture_pixels(&raster, method, cancelled)?;
-    budget.pixels = charge.0;
-    budget.bytes = charge.1;
+    budget.pixels = next_pixels;
     Ok(prepared)
 }
 
@@ -630,15 +615,6 @@ mod tests {
                 legacy_luminances(&expected, fallback)
             );
             assert_eq!(budget.pixels, 20);
-            assert_eq!(
-                budget.bytes,
-                20 * RGB_BYTES
-                    * if method == ImageDithering::Hardware {
-                        2
-                    } else {
-                        1
-                    }
-            );
         }
         Ok(())
     }
@@ -657,7 +633,7 @@ mod tests {
             &AtomicBool::new(true),
         );
         assert!(result.unwrap_err().is::<PreparationCancelled>());
-        assert_eq!((budget.pixels, budget.bytes), (0, 0));
+        assert_eq!(budget.pixels, 0);
         Ok(())
     }
 
@@ -681,7 +657,7 @@ mod tests {
             &AtomicBool::new(false),
         );
         assert!(result.is_err());
-        assert_eq!((budget.pixels, budget.bytes), (0, 0));
+        assert_eq!(budget.pixels, 0);
         Ok(())
     }
 
@@ -705,7 +681,7 @@ mod tests {
         let fallback = luminances(&prepared.software);
         assert!(fallback.iter().all(|value| value % 17 == 0));
         assert_eq!(fallback.iter().copied().collect::<BTreeSet<_>>().len(), 16);
-        assert_eq!((budget.pixels, budget.bytes), (256, 256 * RGB_BYTES * 2));
+        assert_eq!(budget.pixels, 256);
         Ok(())
     }
 
@@ -809,7 +785,7 @@ mod tests {
             ImageDithering::Hardware,
             &mut budget,
         )?;
-        let usage = (budget.pixels, budget.bytes);
+        let usage = budget.pixels;
         let error = prepare_picture(
             source.path(),
             (1, 1),
@@ -823,7 +799,7 @@ mod tests {
             error.downcast_ref::<RasterLimitError>().unwrap().resource,
             "scene pixels"
         );
-        assert_eq!((budget.pixels, budget.bytes), usage);
+        assert_eq!(budget.pixels, usage);
         let mut invalid = tempfile::NamedTempFile::new()?;
         invalid.write_all(b"not a PNG")?;
         let mut empty = RasterBudget::new((2, 2))?;
@@ -837,14 +813,14 @@ mod tests {
             )
             .is_err()
         );
-        assert_eq!((empty.pixels, empty.bytes), (0, 0));
+        assert_eq!(empty.pixels, 0);
         Ok(())
     }
 
     #[test]
     fn encoded_source_and_viewport_limits_are_independent() -> Result<()> {
-        assert!(RasterBudget::new((0, 1)).is_err());
-        assert!(RasterBudget::new((8192, 8192)).is_err());
+        assert!(validate_viewport((0, 1)).is_err());
+        assert!(validate_viewport((8192, 8192)).is_err());
         assert!(source_dimensions((8193, 1)).is_err());
         assert!(source_dimensions((4000, 4001)).is_err());
         let source = tempfile::NamedTempFile::new()?;
@@ -862,27 +838,6 @@ mod tests {
         assert_eq!(
             error.downcast_ref::<RasterLimitError>().unwrap().resource,
             "encoded bytes"
-        );
-        let mut full_bytes = RasterBudget {
-            maximum_pixels: 4,
-            pixels: 0,
-            bytes: MAX_SCENE_RGB_BYTES - 1,
-        };
-        assert_eq!(
-            full_bytes
-                .forecast((1, 1), ImageDithering::Hardware)
-                .err()
-                .unwrap()
-                .downcast_ref::<RasterLimitError>()
-                .unwrap()
-                .resource,
-            "scene RGB bytes"
-        );
-        full_bytes.bytes = 0;
-        assert!(
-            full_bytes
-                .forecast((1, 1), ImageDithering::Hardware)
-                .is_ok()
         );
         Ok(())
     }

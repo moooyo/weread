@@ -51,7 +51,7 @@ impl SessionFile {
     }
 
     pub fn save(&self, session: &AuthSession) -> Result<()> {
-        validate_session(session)?;
+        let encoded = session.encode_validated()?;
         let parent = self.path.parent().context("Account directory")?;
         fs::create_dir_all(parent)?;
         #[cfg(unix)]
@@ -67,7 +67,7 @@ impl SessionFile {
         let temporary = self.path.with_extension("pending");
         let mut pending = PendingAccount::create(temporary)?;
         let result = pending
-            .write(session)
+            .write_bytes(&encoded)
             .and_then(|()| pending.commit(&self.path));
         if let Err(error) = result {
             if let Err(cleanup) = pending.abort() {
@@ -141,40 +141,6 @@ fn validate_session(session: &AuthSession) -> Result<()> {
     Ok(())
 }
 
-struct BoundedWriter<W> {
-    inner: W,
-    written: u64,
-    limit: u64,
-}
-
-impl<W> BoundedWriter<W> {
-    fn new(inner: W, limit: u64) -> Self {
-        Self {
-            inner,
-            written: 0,
-            limit,
-        }
-    }
-}
-
-impl<W: Write> Write for BoundedWriter<W> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() as u64 > self.limit.saturating_sub(self.written) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Local account material exceeds its encoded file budget",
-            ));
-        }
-        let count = self.inner.write(bytes)?;
-        self.written += count as u64;
-        Ok(count)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
-}
-
 /// A fixed temporary slot belongs to the single application owner. Remove its
 /// old regular directory entry before creating a new file, so even a hard-link
 /// alias cannot truncate a published account. Directories and symlinks remain.
@@ -219,14 +185,14 @@ impl PendingAccount {
         })
     }
 
-    fn write(&mut self, session: &AuthSession) -> Result<()> {
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
         let file = self
             .file
             .as_mut()
             .context("Account temporary file is closed")?;
-        let mut writer = BoundedWriter::new(&mut *file, MAX_ACCOUNT_FILE_BYTES);
-        serde_json::to_writer(&mut writer, session).context("Write local account material")?;
-        writer.flush()?;
+        file.write_all(bytes)
+            .context("Write local account material")?;
+        file.flush().context("Flush local account material")?;
         file.sync_all()
             .context("Synchronize local account material")?;
         Ok(())
@@ -534,9 +500,7 @@ mod tests {
             Some(crate::source::SourceError::ResponseTooLarge)
         ));
         for _ in 0..8 {
-            let mut writer = BoundedWriter::new(io::sink(), MAX_ACCOUNT_FILE_BYTES);
-            assert!(serde_json::to_writer(&mut writer, &escaped).is_err());
-            assert!(writer.written <= MAX_ACCOUNT_FILE_BYTES);
+            assert!(escaped.encode_validated().is_err());
             assert!(file.save(&escaped).is_err());
             assert!(fs::read(&file.path).unwrap() == previous);
             assert_only_account(directory.path());
@@ -580,16 +544,15 @@ mod tests {
             {
                 let mut pending =
                     PendingAccount::create(file.path.with_extension("pending")).unwrap();
-                let mut writer = BoundedWriter::new(pending.file.as_mut().unwrap(), 16);
-                assert!(serde_json::to_writer(&mut writer, &account()).is_err());
-                assert!(writer.written <= 16);
+                pending.file.as_mut().unwrap().write_all(b"partial").unwrap();
             }
             assert!(fs::read(&file.path).unwrap() == previous);
             assert_only_account(directory.path());
             {
                 let mut pending =
                     PendingAccount::create(file.path.with_extension("pending")).unwrap();
-                pending.write(&account()).unwrap();
+                let encoded = account().encode_validated().unwrap();
+                pending.write_bytes(&encoded).unwrap();
                 // This is a real rename error after the owned file was synced.
                 // No destination parent exists, and the published account stays intact.
                 assert!(
@@ -662,8 +625,7 @@ mod tests {
 
         {
             let mut output = PendingAccount::create(pending.clone()).unwrap();
-            let mut writer = BoundedWriter::new(output.file.as_mut().unwrap(), 16);
-            assert!(serde_json::to_writer(&mut writer, &account()).is_err());
+            output.file.as_mut().unwrap().write_all(b"partial").unwrap();
         }
         assert!(fs::read(&file.path).unwrap() == previous);
         assert_only_account(directory.path());
@@ -671,7 +633,8 @@ mod tests {
         fs::hard_link(&file.path, &pending).unwrap();
         {
             let mut output = PendingAccount::create(pending.clone()).unwrap();
-            output.write(&account()).unwrap();
+            let encoded = account().encode_validated().unwrap();
+            output.write_bytes(&encoded).unwrap();
             assert!(fs::read(&file.path).unwrap() == previous);
             assert!(
                 output

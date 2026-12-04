@@ -26,7 +26,6 @@ impl PreparedImageWork {
     pub(super) fn prepare(
         images: Vec<ArticleImage>,
     ) -> Result<Self, crate::article::ImageLimitError> {
-        crate::article::image_work_preflight(&images)?;
         let budget = LayoutBudget::default();
         let bytes = images
             .iter()
@@ -44,10 +43,11 @@ impl PreparedImageWork {
             .expect("The small image fixture storage fits usize");
         let owner = budget.hold(bytes).expect("Hold the ordinary image fixture");
         let buffer = images.capacity() * std::mem::size_of::<ArticleImage>();
-        Ok(
-            Self::prepare_admitted(AdmittedLayout::from_vec(images, owner, buffer), &budget)
-                .expect("Admit the ordinary image fixture indexes"),
-        )
+        match Self::prepare_admitted(AdmittedLayout::from_vec(images, owner, buffer), &budget) {
+            Ok(work) => Ok(work),
+            Err(crate::article::ArticleParseError::Image(error)) => Err(error),
+            Err(error) => panic!("Admit the ordinary image fixture indexes: {error}"),
+        }
     }
 
     pub(super) fn prepare_admitted(

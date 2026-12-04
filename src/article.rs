@@ -488,13 +488,24 @@ struct AnchorImageFields<'a> {
     caption_override: bool,
 }
 
+fn fnv1a_128(bytes: &[u8]) -> u128 {
+    const OFFSET: u128 = 0x6c62272e_07bb0142_62b82175_6295c58d;
+    const PRIME: u128 = 0x00000000_01000000_00000000_0000013b;
+    let mut hash = OFFSET;
+    for &byte in bytes {
+        hash ^= u128::from(byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
 impl<'a> AnchorCollector<'a> {
     fn materialize_images(&mut self) {
         // The complete traversal already admitted every image/caption field
-        // and count. Only now may any source clone, normalization, or SHA run.
+        // and count. Only now may any source clone, normalization, or hashing run.
         for (index, (image, fields)) in self.images.iter_mut().zip(&self.image_fields).enumerate() {
             self.image_budget.hash();
-            let digest = hex::encode(Sha256::digest(fields.source.as_bytes()));
+            let digest = format!("{:032x}", fnv1a_128(fields.source.as_bytes()));
             image.id = format!("image-{}-{index}", &digest[..20]);
             self.image_budget.input_copy();
             image.source = fields.source.to_owned();
@@ -1918,7 +1929,6 @@ impl<'a> Collector<'a> {
                         continue;
                     };
                     self.image_budget.hash();
-                    let _digest = self.layout.copy_storage(64)?;
                     let digest = hex::encode(Sha256::digest(image.url.as_bytes()));
                     let (id, owner) = self
                         .layout

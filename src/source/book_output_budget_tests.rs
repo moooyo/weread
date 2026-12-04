@@ -421,8 +421,8 @@ async fn actual_search_keeps_first_seen_numeric_ids_and_only_retains_unique_raw_
     assert_eq!(output[1].raw, value["results"][0]["books"][2]);
     assert_eq!(
         probe().materializations,
-        3,
-        "Duplicate work was not part of this admitted response"
+        2,
+        "Duplicate entries should be skipped before materializing and cloning raw records"
     );
     let requests = fixture.finish();
     assert_eq!(requests.len(), 1);

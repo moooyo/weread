@@ -505,7 +505,7 @@ impl App {
         }
         let (requested, mut effective) = self.image_processing_choices();
         let (viewport, scale) = self.image_viewport();
-        let _raster = super::image_raster::RasterBudget::new(viewport)?;
+        super::image_raster::validate_viewport(viewport)?;
         let (width, height) = self.platform.logical_viewport_size();
         let margin = if self.profile.is_scribe() { 72.0 } else { 32.0 };
         let top = if self.profile.is_scribe() { 80.0 } else { 54.0 };

@@ -247,6 +247,71 @@ impl AuthSession {
     pub(crate) fn validate_resource_budget(&self) -> Result<()> {
         AuthSessionView::from_session(self)?.admit().map(drop)
     }
+
+    pub(crate) fn encode_validated(&self) -> Result<Vec<u8>> {
+        let view = AuthSessionView::from_session(self)?;
+        #[cfg(test)]
+        observe_work(|work| work.preflights += 1);
+        view.cookies.validate()?;
+        let mut field_bytes = 0usize;
+        for field in [
+            view.api_key,
+            view.account_name,
+            view.user_vid,
+            view.wr_ticket,
+            view.wr_wrpa,
+        ] {
+            field_bytes = field_bytes
+                .checked_add(field.len())
+                .filter(|bytes| *bytes <= Self::MAX_ENCODED_BYTES)
+                .ok_or(SourceError::ResponseTooLarge)?;
+        }
+        struct BoundedBuffer {
+            bytes: Vec<u8>,
+            limit: usize,
+            exceeded: bool,
+        }
+        impl io::Write for BoundedBuffer {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                let Some(next) = self
+                    .bytes
+                    .len()
+                    .checked_add(data.len())
+                    .filter(|len| *len <= self.limit)
+                else {
+                    self.exceeded = true;
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Encoded account budget exceeded",
+                    ));
+                };
+                let _ = next;
+                self.bytes.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut buffer = BoundedBuffer {
+            bytes: Vec::new(),
+            limit: Self::MAX_ENCODED_BYTES,
+            exceeded: false,
+        };
+        if serde_json::to_writer(&mut buffer, &view).is_err() {
+            return Err(if buffer.exceeded {
+                SourceError::ResponseTooLarge
+            } else {
+                SourceError::InvalidResponse("auth_session_encoding")
+            });
+        }
+        #[cfg(test)]
+        observe_work(|work| {
+            work.admissions += 1;
+            work.encoded_bytes += buffer.bytes.len();
+        });
+        Ok(buffer.bytes)
+    }
 }
 
 struct EncodedCounter {

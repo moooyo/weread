@@ -793,7 +793,6 @@ pub fn read_payload_with_clock_checked(
     timestamp: i64,
     nonce: u32,
 ) -> Result<Value> {
-    session.validate_opaque()?;
     let end = position
         .summary
         .char_indices()

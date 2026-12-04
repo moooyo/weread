@@ -218,9 +218,7 @@ fn normalize_catalog_checked_with_limit(
             )?;
         }
     }
-    let chapters = normalize_catalog_admitted(payload, book_id);
-    catalog_metadata_bytes(book_id, &chapters)?;
-    Ok(chapters)
+    Ok(normalize_catalog_admitted(payload, book_id))
 }
 
 #[cfg(test)]
@@ -371,8 +369,9 @@ impl ReaderSession {
                 &timestamp,
             )?;
             self.pclts = Some(super::protocol::encoded_id(&timestamp));
+            self.validate_opaque()?;
         }
-        self.validate_opaque()
+        Ok(())
     }
 }
 
