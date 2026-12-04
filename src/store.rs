@@ -2060,13 +2060,7 @@ impl Store {
             )?;
             let used = book_metadata_add(
                 strings,
-                book_metadata_mul(
-                    2,
-                    book_metadata_add(
-                        std::mem::size_of::<BookMetadata>(),
-                        std::mem::size_of::<BookScalarMetadata>(),
-                    )?,
-                )?,
+                book_metadata_mul(2, std::mem::size_of::<BookMetadata>())?,
             )?;
             let remaining = limits
                 .bytes
@@ -6752,7 +6746,6 @@ fn book_metadata_preflight(
     id: Option<&str>,
     statistics: bool,
     output_size: usize,
-    scalar_size: usize,
     limits: BookMetadataLimits,
 ) -> Result<usize> {
     let sql = if statistics {
@@ -6767,7 +6760,8 @@ fn book_metadata_preflight(
           +(COALESCE(octet_length(category),0)>0)+(COALESCE(octet_length(cover_url),0)>0)+(COALESCE(octet_length(source),0)>0)),0),
          COALESCE(MAX(COALESCE(octet_length(id),0)),0),COALESCE(MIN(typeof(id)='text' AND typeof(title)='text' AND typeof(author)='text'
           AND typeof(category)='text' AND typeof(cover_url)='text' AND typeof(source)='text'
-          AND typeof(progress) IN ('real','integer') AND typeof(total_chapters)='integer' AND typeof(cached_chapters)='integer'
+          AND typeof(progress) IN ('real','integer') AND progress>=0.0 AND progress<=1.0
+          AND typeof(total_chapters)='integer' AND total_chapters>=0 AND typeof(cached_chapters)='integer' AND cached_chapters>=0
           AND typeof(updated)='integer' AND typeof(finished)='integer' AND typeof(on_shelf)='integer'),1)
          FROM books NOT INDEXED WHERE (?1 IS NULL OR id=?1)"
     };
@@ -6786,7 +6780,7 @@ fn book_metadata_preflight(
     }
     let count = usize::try_from(count).map_err(|_| BookMetadataUnavailable)?;
     book_metadata_admit("rows", count, limits.rows)?;
-    let projected = if statistics { 5 } else { 13 };
+    let projected = if statistics { 4 } else { 12 };
     book_metadata_admit(
         "SQL cells",
         book_metadata_add(5, book_metadata_mul(count, projected)?)?,
@@ -6802,26 +6796,13 @@ fn book_metadata_preflight(
             usize::try_from(cells).map_err(|_| BookMetadataUnavailable)?,
         )
         .map_err(|_| BookMetadataUnavailable)?;
-    let fixed = book_metadata_mul(
-        count,
-        book_metadata_mul(2, book_metadata_add(output_size, scalar_size)?)?,
-    )?;
+    let fixed = book_metadata_mul(count, book_metadata_mul(2, output_size)?)?;
     book_metadata_admit(
         "working-set bytes",
         book_metadata_add(bytes, fixed)?,
         limits.bytes,
     )?;
     Ok(count)
-}
-
-struct BookScalarMetadata {
-    rowid: i64,
-    progress: f32,
-    total: u32,
-    cached: u32,
-    updated: bool,
-    finished: bool,
-    on_shelf: bool,
 }
 
 fn book_metadata_on(
@@ -6836,43 +6817,24 @@ fn book_metadata_on(
         id,
         false,
         std::mem::size_of::<BookMetadata>(),
-        std::mem::size_of::<BookScalarMetadata>(),
         limits,
     )?;
-    let mut scalars = Vec::with_capacity(count);
-    {
-        let mut statement = connection.prepare("SELECT rowid,CASE WHEN typeof(progress) IN ('real','integer') THEN progress END,
-            CASE WHEN typeof(total_chapters)='integer' THEN total_chapters END,CASE WHEN typeof(cached_chapters)='integer' THEN cached_chapters END,
-            CASE WHEN typeof(updated)='integer' THEN updated END,CASE WHEN typeof(finished)='integer' THEN finished END,
-            CASE WHEN typeof(on_shelf)='integer' THEN on_shelf END FROM books WHERE (?1 IS NULL OR id=?1) ORDER BY rowid DESC")?;
-        let mut rows = statement.query([id])?;
-        while let Some(row) = rows.next()? {
-            let value = BookScalarMetadata {
-                rowid: row.get(0).map_err(|_| BookMetadataUnavailable)?,
-                progress: row.get(1).map_err(|_| BookMetadataUnavailable)?,
-                total: row.get(2).map_err(|_| BookMetadataUnavailable)?,
-                cached: row.get(3).map_err(|_| BookMetadataUnavailable)?,
-                updated: row.get(4).map_err(|_| BookMetadataUnavailable)?,
-                finished: row.get(5).map_err(|_| BookMetadataUnavailable)?,
-                on_shelf: row.get(6).map_err(|_| BookMetadataUnavailable)?,
-            };
-            if !value.progress.is_finite() || !(0.0..=1.0).contains(&value.progress) {
-                return Err(BookMetadataUnavailable.into());
-            }
-            scalars.push(value);
-        }
-    }
     #[cfg(test)]
     book_metadata_tests::after_preflight()?;
     let mut books = Vec::with_capacity(count);
-    if scalars.is_empty() {
+    if count == 0 {
         return Ok(books);
     }
-    let mut statement = connection
-        .prepare("SELECT id,title,author,category,cover_url,source FROM books WHERE rowid=?1")?;
-    for scalar in scalars {
-        let mut rows = statement.query([scalar.rowid])?;
-        let row = rows.next()?.ok_or(BookMetadataUnavailable)?;
+    let mut statement = connection.prepare(
+        "SELECT id,title,author,category,cover_url,source,progress,total_chapters,cached_chapters,updated,finished,on_shelf
+         FROM books WHERE (?1 IS NULL OR id=?1) ORDER BY rowid DESC",
+    )?;
+    let mut rows = statement.query([id])?;
+    while let Some(row) = rows.next()? {
+        let progress: f32 = row.get(6).map_err(|_| BookMetadataUnavailable)?;
+        if !progress.is_finite() || !(0.0..=1.0).contains(&progress) {
+            return Err(BookMetadataUnavailable.into());
+        }
         let id = book_metadata_text(row, 0, limits.identifier_bytes)?;
         let title = book_metadata_text(row, 1, limits.bytes)?;
         let author = book_metadata_text(row, 2, limits.bytes)?;
@@ -6894,12 +6856,12 @@ fn book_metadata_on(
             category: category.to_owned(),
             cover_url: cover.to_owned(),
             source: source.to_owned(),
-            progress: scalar.progress,
-            total_chapters: scalar.total,
-            cached_chapters: scalar.cached,
-            updated: scalar.updated,
-            finished: scalar.finished,
-            on_shelf: scalar.on_shelf,
+            progress,
+            total_chapters: row.get(7).map_err(|_| BookMetadataUnavailable)?,
+            cached_chapters: row.get(8).map_err(|_| BookMetadataUnavailable)?,
+            updated: row.get(9).map_err(|_| BookMetadataUnavailable)?,
+            finished: row.get(10).map_err(|_| BookMetadataUnavailable)?,
+            on_shelf: row.get(11).map_err(|_| BookMetadataUnavailable)?,
         });
     }
     Ok(books)
@@ -6916,32 +6878,22 @@ fn book_statistics_metadata_on(
         None,
         true,
         std::mem::size_of::<BookStatisticsMetadata>(),
-        std::mem::size_of::<(i64, bool)>(),
         limits,
     )?;
-    let mut scalars = Vec::with_capacity(count);
-    {
-        let mut statement =
-            connection.prepare("SELECT rowid,CASE WHEN typeof(finished)='integer' THEN finished END FROM books ORDER BY rowid DESC")?;
-        let mut rows = statement.query([])?;
-        while let Some(row) = rows.next()? {
-            scalars.push((
-                row.get::<_, i64>(0).map_err(|_| BookMetadataUnavailable)?,
-                row.get::<_, bool>(1).map_err(|_| BookMetadataUnavailable)?,
-            ));
-        }
-    }
     #[cfg(test)]
     book_metadata_tests::after_preflight()?;
     let mut books = Vec::with_capacity(count);
-    for (rowid, finished) in scalars {
-        let mut statement =
-            connection.prepare("SELECT id,title,category FROM books WHERE rowid=?1")?;
-        let mut rows = statement.query([rowid])?;
-        let row = rows.next()?.ok_or(BookMetadataUnavailable)?;
+    if count == 0 {
+        return Ok(books);
+    }
+    let mut statement =
+        connection.prepare("SELECT id,title,category,finished FROM books ORDER BY rowid DESC")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
         let id = book_metadata_text(row, 0, limits.identifier_bytes)?;
         let title = book_metadata_text(row, 1, limits.bytes)?;
         let category = book_metadata_text(row, 2, limits.bytes)?;
+        let finished = row.get::<_, bool>(3).map_err(|_| BookMetadataUnavailable)?;
         #[cfg(test)]
         book_metadata_copied(book_metadata_add(
             book_metadata_add(id.len(), title.len())?,
@@ -8482,8 +8434,7 @@ fn annotation_records_on(
     let mut bytes = annotation_record_fixed(keys.len())?;
     annotation_admit("working-set bytes", bytes, limits.bytes)?;
     let mut metadata = Vec::with_capacity(keys.len());
-    for key in keys {
-        annotation_input_id(&key.id, limits.id_bytes)?;
+    {
         let mut statement = connection.prepare(
             "SELECT rowid,CASE WHEN typeof(chapter_index)='integer' THEN chapter_index END,CASE WHEN typeof(start_offset)='integer' THEN start_offset END,CASE WHEN typeof(end_offset)='integer' THEN end_offset END,CASE WHEN typeof(created_at)='integer' THEN created_at END,
                 typeof(id)='text' AND typeof(book_id)='text' AND typeof(quote)='text' AND typeof(note)='text',
@@ -8491,59 +8442,66 @@ fn annotation_records_on(
                 COALESCE(octet_length(quote),0),COALESCE(octet_length(note),0)
                 FROM annotations WHERE rowid=?1",
         )?;
-        let mut rows = statement.query([key.rowid])?;
-        let row = rows.next()?.ok_or(AnnotationUnavailable)?;
-        if !row.get::<_, bool>(5)? {
-            return Err(AnnotationUnavailable.into());
+        for key in keys {
+            annotation_input_id(&key.id, limits.id_bytes)?;
+            let mut rows = statement.query([key.rowid])?;
+            let row = rows.next()?.ok_or(AnnotationUnavailable)?;
+            if !row.get::<_, bool>(5)? {
+                return Err(AnnotationUnavailable.into());
+            }
+            let id_bytes = annotation_encoded(row, 6, encoding)?;
+            let book_bytes = annotation_encoded(row, 7, encoding)?;
+            let quote_bytes = annotation_encoded(row, 8, encoding)?;
+            let note_bytes = annotation_encoded(row, 9, encoding)?;
+            annotation_admit("identifier bytes", id_bytes, limits.id_bytes)?;
+            annotation_admit("book identifier bytes", book_bytes, 4096)?;
+            annotation_admit("quote bytes", quote_bytes, limits.quote_bytes)?;
+            annotation_admit("note bytes", note_bytes, limits.note_bytes)?;
+            for field in [id_bytes, id_bytes, book_bytes, quote_bytes, note_bytes] {
+                bytes = annotation_sum(bytes, field)?;
+            }
+            annotation_admit("working-set bytes", bytes, limits.bytes)?;
+            metadata.push(annotation_metadata(row)?);
         }
-        let id_bytes = annotation_encoded(row, 6, encoding)?;
-        let book_bytes = annotation_encoded(row, 7, encoding)?;
-        let quote_bytes = annotation_encoded(row, 8, encoding)?;
-        let note_bytes = annotation_encoded(row, 9, encoding)?;
-        annotation_admit("identifier bytes", id_bytes, limits.id_bytes)?;
-        annotation_admit("book identifier bytes", book_bytes, 4096)?;
-        annotation_admit("quote bytes", quote_bytes, limits.quote_bytes)?;
-        annotation_admit("note bytes", note_bytes, limits.note_bytes)?;
-        for field in [id_bytes, id_bytes, book_bytes, quote_bytes, note_bytes] {
-            bytes = annotation_sum(bytes, field)?;
-        }
-        annotation_admit("working-set bytes", bytes, limits.bytes)?;
-        metadata.push(annotation_metadata(row)?);
     }
     #[cfg(test)]
     annotation_budget_tests::after_preflight()?;
     // Validate every admitted identity before projecting any quote or note.
-    for key in keys {
+    {
         let mut statement =
             connection.prepare("SELECT id,book_id FROM annotations WHERE rowid=?1")?;
-        let mut rows = statement.query([key.rowid])?;
-        let row = rows.next()?.ok_or(AnnotationUnavailable)?;
-        if annotation_text(row, 0, limits.id_bytes)? != key.id
-            || annotation_text(row, 1, 4096)? != book_id
-        {
-            return Err(AnnotationUnavailable.into());
+        for key in keys {
+            let mut rows = statement.query([key.rowid])?;
+            let row = rows.next()?.ok_or(AnnotationUnavailable)?;
+            if annotation_text(row, 0, limits.id_bytes)? != key.id
+                || annotation_text(row, 1, 4096)? != book_id
+            {
+                return Err(AnnotationUnavailable.into());
+            }
         }
     }
     let mut records = Vec::with_capacity(keys.len());
-    for (key, metadata) in keys.iter().zip(metadata) {
+    {
         let mut statement =
             connection.prepare("SELECT quote,note FROM annotations WHERE rowid=?1")?;
-        let mut rows = statement.query([key.rowid])?;
-        let row = rows.next()?.ok_or(AnnotationUnavailable)?;
-        let quote = annotation_text(row, 0, limits.quote_bytes)?;
-        let note = annotation_text(row, 1, limits.note_bytes)?;
-        #[cfg(test)]
-        annotation_copied(Some(key.id.len()), Some(quote.len()), Some(note.len()));
-        records.push(Annotation {
-            id: key.id.clone(),
-            book_id: book_id.to_owned(),
-            chapter_index: metadata.chapter_index,
-            start: metadata.start,
-            end: metadata.end,
-            quote: quote.to_owned(),
-            note: note.to_owned(),
-            created_at: metadata.created_at,
-        });
+        for (key, metadata) in keys.iter().zip(metadata) {
+            let mut rows = statement.query([key.rowid])?;
+            let row = rows.next()?.ok_or(AnnotationUnavailable)?;
+            let quote = annotation_text(row, 0, limits.quote_bytes)?;
+            let note = annotation_text(row, 1, limits.note_bytes)?;
+            #[cfg(test)]
+            annotation_copied(Some(key.id.len()), Some(quote.len()), Some(note.len()));
+            records.push(Annotation {
+                id: key.id.clone(),
+                book_id: book_id.to_owned(),
+                chapter_index: metadata.chapter_index,
+                start: metadata.start,
+                end: metadata.end,
+                quote: quote.to_owned(),
+                note: note.to_owned(),
+                created_at: metadata.created_at,
+            });
+        }
     }
     Ok(records)
 }

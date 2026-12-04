@@ -246,7 +246,7 @@ impl ReviewOutputBudget {
         }
     }
 
-    fn admit(&mut self, value: &Value) -> Result<()> {
+    fn admit<'a>(&mut self, value: &'a Value) -> Result<ReviewFields<'a>> {
         self.records = self
             .records
             .checked_add(1)
@@ -276,7 +276,8 @@ impl ReviewOutputBudget {
         let fee = fee
             .checked_add(review_scalar_work_bytes(fields.node)?)
             .ok_or(SourceError::ResponseTooLarge)?;
-        reserve_output_work(&mut self.work_bytes, fee, self.limits.work_bytes)
+        reserve_output_work(&mut self.work_bytes, fee, self.limits.work_bytes)?;
+        Ok(fields)
     }
 }
 
@@ -299,21 +300,16 @@ fn thought_review_records(value: &Value) -> impl Iterator<Item = &Value> + Clone
 }
 
 fn normalize_review_candidates<'a>(
-    records: impl Iterator<Item = &'a Value> + Clone,
+    records: impl Iterator<Item = &'a Value>,
     budget: &mut ReviewOutputBudget,
 ) -> Result<Vec<RemoteReview>> {
-    let mut count = 0usize;
-    // An immutable borrowed prepass prices the complete response before Vec
-    // allocation, any selected string copy, or HTML conversion.
-    for record in records.clone() {
-        budget.admit(record)?;
-        count += 1;
-    }
-    let mut output = Vec::with_capacity(count);
+    // Borrowed prepass extracts and prices every record once before any owned
+    // string copy or HTML conversion.
+    let mut admitted = Vec::new();
     for record in records {
-        output.push(materialize_review(record));
+        admitted.push(budget.admit(record)?);
     }
-    Ok(output)
+    Ok(admitted.into_iter().map(materialize_review).collect())
 }
 
 #[derive(Clone, Copy)]
@@ -2747,6 +2743,7 @@ fn materialize_book(value: &Value) -> RemoteBook {
     }
 }
 
+#[cfg(test)]
 fn normalize_position(value: &Value, book_id: &str) -> Result<ReadingPosition> {
     let mut budget =
         super::protocol::ReadingPositionBudget::new().map_err(|_| SourceError::ResponseTooLarge)?;
@@ -2937,10 +2934,9 @@ fn normalize_position_in(
 }
 
 /// Materialize only after the complete response's immutable output admission.
-fn materialize_review(value: &Value) -> RemoteReview {
+fn materialize_review(fields: ReviewFields<'_>) -> RemoteReview {
     #[cfg(test)]
     review_output_budget_tests::observe_materialization();
-    let fields = review_fields(value);
     let node = fields.node;
     let star = number_at(node, &["star"]);
     let star = if star > 10 { star / 10 } else { star };

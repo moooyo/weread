@@ -950,32 +950,17 @@ impl ArticleDocument {
         budget: &LayoutBudget,
     ) -> Result<AdmittedLayout<Vec<ArticleImage>>, LayoutLimitError> {
         let _document = budget.hold_lease(&self.admission)?;
-        let mut seen: LayoutVec<&str> = LayoutVec::new(budget);
+        let mut seen = std::collections::HashSet::new();
         let mut images = LayoutVec::new(budget);
         for block in &self.blocks {
             let SourceBlock::Image { image, .. } = block else {
                 continue;
             };
-            let mut duplicate = false;
-            for &prior in seen.iter() {
-                budget.work(image.id.len().checked_add(prior.len()).ok_or(
-                    LayoutLimitError {
-                        kind: crate::reader::LayoutLimitKind::AllocationWork,
-                        used: 0,
-                        requested: usize::MAX,
-                        limit: crate::reader::layout_budget::DEFAULT_LAYOUT_ALLOCATION_WORK,
-                    },
-                )?)?;
-                if prior == image.id.as_str() {
-                    duplicate = true;
-                    break;
-                }
-            }
-            if duplicate {
+            budget.work(image.id.len())?;
+            if !seen.insert(image.id.as_str()) {
                 continue;
             }
             images.reserve_one()?;
-            seen.push(image.id.as_str())?;
             let (id, mut owner) = budget.copy(&image.id)?;
             let (url, next) = budget.copy(&image.url)?;
             owner.merge(next);

@@ -892,45 +892,7 @@ fn json_string_price(
     let mut at = 1;
     let end = token.len().checked_sub(1)?;
     while at < end {
-        let character = if token.as_bytes()[at] != b'\\' {
-            let character = token[at..].chars().next()?;
-            at += character.len_utf8();
-            character
-        } else {
-            at += 1;
-            let escape = *token.as_bytes().get(at)?;
-            at += 1;
-            match escape {
-                b'"' => '"',
-                b'\\' => '\\',
-                b'/' => '/',
-                b'b' => '\u{08}',
-                b'f' => '\u{0c}',
-                b'n' => '\n',
-                b'r' => '\r',
-                b't' => '\t',
-                b'u' => {
-                    let unit = u16::from_str_radix(token.get(at..at + 4)?, 16).ok()?;
-                    at += 4;
-                    let scalar = if (0xd800..=0xdbff).contains(&unit) {
-                        if token.get(at..at + 2)? != "\\u" {
-                            return None;
-                        }
-                        at += 2;
-                        let low = u16::from_str_radix(token.get(at..at + 4)?, 16).ok()?;
-                        at += 4;
-                        if !(0xdc00..=0xdfff).contains(&low) {
-                            return None;
-                        }
-                        0x10000 + ((u32::from(unit) - 0xd800) << 10) + u32::from(low) - 0xdc00
-                    } else {
-                        u32::from(unit)
-                    };
-                    char::from_u32(scalar)?
-                }
-                _ => return None,
-            }
-        };
+        let character = json_character(token, &mut at)?;
         price.character(character).ok()?;
         visit(character);
     }

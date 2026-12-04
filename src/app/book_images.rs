@@ -118,7 +118,7 @@ impl App {
                 requested: usize::MAX,
                 limit: u32::MAX as usize,
             })?;
-        let mut identities: LayoutVec<&str> = LayoutVec::new(budget);
+        let mut identities = std::collections::HashSet::new();
         for (index, image) in snapshot.manifest.images.iter().enumerate() {
             let Some(anchor) = image.anchor.filter(|anchor| *anchor <= length) else {
                 continue;
@@ -126,23 +126,11 @@ impl App {
             if image.id.is_empty() {
                 continue;
             }
-            let work = image
-                .id
-                .len()
-                .checked_mul(identities.len())
-                .and_then(|work| work.checked_mul(2))
-                .ok_or(crate::reader::LayoutLimitError {
-                    kind: crate::reader::LayoutLimitKind::AllocationWork,
-                    used: 0,
-                    requested: usize::MAX,
-                    limit: crate::reader::layout_budget::DEFAULT_LAYOUT_ALLOCATION_WORK,
-                })?;
-            budget.work(work)?;
-            if identities.iter().any(|prior| *prior == image.id.as_str()) {
+            budget.work(image.id.len())?;
+            if !identities.insert(image.id.as_str()) {
                 continue;
             }
             output.reserve_one()?;
-            identities.push(image.id.as_str())?;
             let (id, owner) = budget.copy(&image.id)?;
             let cached = snapshot.paths[index].is_some();
             let (width, height) =

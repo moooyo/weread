@@ -1678,7 +1678,7 @@ impl ReportOutbox {
     /// Return a validated replacement without changing the caller before commit.
     pub fn compacted(&self) -> Result<(Self, Vec<String>)> {
         self.admit_input(ReportInputPhase::Compaction, 0)?;
-        self.validate()?;
+        self.validate_admitted()?;
         let preview = self.compaction_preview()?;
         let encoded =
             report_input_encoded_bytes(&preview, self.input_operation_limits().encoded_bytes)?;
@@ -1711,26 +1711,58 @@ impl ReportOutbox {
 
     pub fn encode_persistence(&self) -> Result<String> {
         self.admit_input(ReportInputPhase::Compaction, 0)?;
-        let encoded =
-            report_input_encoded_bytes(self, self.input_operation_limits().encoded_bytes)?;
+        let encoded_limit = self.input_operation_limits().encoded_bytes;
+        struct BoundedBytes {
+            bytes: Vec<u8>,
+            limit: usize,
+            exceeded: bool,
+        }
+        impl std::io::Write for BoundedBytes {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                if self
+                    .bytes
+                    .len()
+                    .checked_add(data.len())
+                    .is_none_or(|next| next > self.limit)
+                {
+                    self.exceeded = true;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "report persistence JSON exceeds encoded limit",
+                    ));
+                }
+                self.bytes.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut buffer = BoundedBytes {
+            bytes: Vec::new(),
+            limit: encoded_limit,
+            exceeded: false,
+        };
+        if let Err(error) = serde_json::to_writer(&mut buffer, self) {
+            if buffer.exceeded {
+                return Err(ReportInputCapacity {
+                    resource: "encoded bytes",
+                }
+                .into());
+            }
+            return Err(error.into());
+        }
+        let encoded = buffer.bytes.len();
         self.admit_input_with_work(
             ReportInputPhase::Compaction,
             encoded,
             input_mul(encoded, 3)?,
         )?;
-        // Exact compact output was measured while borrowed. Reserve its actual
-        // length once instead of letting a growing serializer double capacity.
-        let mut bytes = Vec::with_capacity(encoded);
-        serde_json::to_writer(&mut bytes, self)?;
-        ensure!(
-            bytes.len() == encoded,
-            "report persistence encoding changed after admission"
-        );
         observe_report_input(|stats| {
             stats.persistence_encodes += 1;
-            stats.persistence_bytes += bytes.len();
+            stats.persistence_bytes += encoded;
         });
-        Ok(String::from_utf8(bytes)?)
+        Ok(String::from_utf8(buffer.bytes)?)
     }
 
     fn contains_compacted_session(&self, session_id: &str) -> bool {

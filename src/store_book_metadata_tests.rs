@@ -151,9 +151,7 @@ fn exact_needed_field_budget_and_one_less_keep_full_book_history() -> Result<()>
         + book.category.len()
         + book.cover_url.len()
         + book.source.len();
-    let required = 2
-        * (std::mem::size_of::<BookMetadata>() + std::mem::size_of::<BookScalarMetadata>())
-        + string_bytes;
+    let required = 2 * std::mem::size_of::<BookMetadata>() + string_bytes;
     for maximum in [required, required - 1] {
         store.reset_book_read_stats();
         let result = store.book_metadata_with_limits(BookMetadataLimits {
