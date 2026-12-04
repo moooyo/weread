@@ -316,11 +316,11 @@ fn exact_and_one_less() -> Result<()> {
     let raw = retained(&fixture.app())?;
     for limits in [
         PublicationFilterLimits {
-            work_bytes: 71,
+            work_bytes: 47,
             scratch_bytes: small_article_scratch(),
         },
         PublicationFilterLimits {
-            work_bytes: 72,
+            work_bytes: 48,
             scratch_bytes: small_article_scratch() - 1,
         },
     ] {
@@ -347,7 +347,7 @@ fn exact_and_one_less() -> Result<()> {
     fixture.reset_stats();
     with_publication_filter_test_limits(
         PublicationFilterLimits {
-            work_bytes: 72,
+            work_bytes: 48,
             scratch_bytes: small_article_scratch(),
         },
         || fixture.event("mp.edit-query", "z"),
@@ -355,8 +355,7 @@ fn exact_and_one_less() -> Result<()> {
     {
         let state = fixture.app();
         let stats = state.publication_stats.get();
-        assert_eq!(stats.filter_work_bytes, 72);
-        assert_eq!(stats.filter_preflight_chars, 6);
+        assert_eq!(stats.filter_work_bytes, 48);
         assert_eq!(stats.filter_article_transforms, 1);
         assert_eq!(stats.filter_join_copies, 1);
         assert_eq!(stats.filter_join_source_bytes, 5);
@@ -401,8 +400,7 @@ fn filtered_out_tail() -> Result<()> {
         let state = fixture.app();
         let stats = state.publication_stats.get();
         assert_eq!(stats.article_visits, 2);
-        assert_eq!(stats.filter_work_bytes, 60);
-        assert_eq!(stats.filter_preflight_chars, 5);
+        assert_eq!(stats.filter_work_bytes, 40);
         assert_eq!(stats.filter_article_transforms, 1);
         assert_eq!(stats.filter_join_source_bytes, 4);
         assert_eq!(stats.presence_reads, 1);
@@ -470,7 +468,7 @@ fn owner_short_circuit() -> Result<()> {
     fixture.reset_stats();
     with_publication_filter_test_limits(
         PublicationFilterLimits {
-            work_bytes: 96,
+            work_bytes: 64,
             scratch_bytes: 2 * 28 + std::mem::size_of::<String>(),
         },
         || fixture.event("mp.edit-query", "z"),
@@ -478,7 +476,7 @@ fn owner_short_circuit() -> Result<()> {
     {
         let state = fixture.app();
         let stats = state.publication_stats.get();
-        assert_eq!(stats.filter_work_bytes, 96);
+        assert_eq!(stats.filter_work_bytes, 64);
         assert_eq!(stats.filter_name_transforms, 1);
         assert_eq!(stats.filter_article_transforms, 0);
         assert_eq!(stats.filter_join_copies, 0);
@@ -503,7 +501,6 @@ fn owner_short_circuit() -> Result<()> {
         assert_eq!(stats.filter_name_transforms, 0);
         assert_eq!(stats.filter_article_transforms, 0);
         assert_eq!(stats.filter_work_bytes, 0);
-        assert_eq!(stats.filter_preflight_chars, 0);
         assert_eq!(stats.filter_rejections, 0);
         assert_eq!(view(&fixture).rows.len(), 1);
         assert_retained(&state, &raw, "")?;
@@ -532,7 +529,7 @@ fn first_article_short_circuit() -> Result<()> {
     fixture.reset_stats();
     with_publication_filter_test_limits(
         PublicationFilterLimits {
-            work_bytes: 108,
+            work_bytes: 72,
             ..Default::default()
         },
         || fixture.event("mp.edit-query", "z"),
@@ -540,7 +537,7 @@ fn first_article_short_circuit() -> Result<()> {
     {
         let state = fixture.app();
         let stats = state.publication_stats.get();
-        assert_eq!(stats.filter_work_bytes, 108);
+        assert_eq!(stats.filter_work_bytes, 72);
         assert_eq!(stats.filter_name_transforms, 1);
         assert_eq!(stats.filter_article_transforms, 1);
         assert_eq!(stats.filter_join_source_bytes, 3);
@@ -637,7 +634,7 @@ fn cumulative_and_peak() -> Result<()> {
     fixture.reset_stats();
     with_publication_filter_test_limits(
         PublicationFilterLimits {
-            work_bytes: 131,
+            work_bytes: 87,
             scratch_bytes: small_article_scratch(),
         },
         || fixture.event("mp.edit-query", "z"),
@@ -646,8 +643,7 @@ fn cumulative_and_peak() -> Result<()> {
         let state = fixture.app();
         let stats = state.publication_stats.get();
         assert_eq!(stats.filter_join_copies, 1);
-        assert_eq!(stats.filter_work_bytes, 124);
-        assert_eq!(stats.filter_preflight_chars, 11);
+        assert_eq!(stats.filter_work_bytes, 48);
         assert_eq!(stats.row_source_bytes, 0);
         assert_eq!(view(&fixture), previous);
         assert_retained(&state, &raw, "z")?;
@@ -656,7 +652,7 @@ fn cumulative_and_peak() -> Result<()> {
     fixture.reset_stats();
     with_publication_filter_test_limits(
         PublicationFilterLimits {
-            work_bytes: 132,
+            work_bytes: 88,
             scratch_bytes: small_article_scratch(),
         },
         || fixture.event("mp.edit-query", "z"),
@@ -664,7 +660,7 @@ fn cumulative_and_peak() -> Result<()> {
     {
         let state = fixture.app();
         let stats = state.publication_stats.get();
-        assert_eq!(stats.filter_work_bytes, 132);
+        assert_eq!(stats.filter_work_bytes, 88);
         assert_eq!(stats.filter_join_copies, 2);
         assert_eq!(stats.filter_join_source_bytes, 10);
         assert_eq!(stats.filter_peak_scratch_bytes, small_article_scratch());

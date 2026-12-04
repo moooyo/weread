@@ -2335,9 +2335,9 @@ impl App {
                     self.store.save_task(&task)?;
                     return Ok(None);
                 }
-                // Admit the body-free catalog and selection before durable
-                // recovery work, then inspect selected cached images once.
-                if let Err(error) = crate::jobs::DownloadPlan::from_headers(&task, &chapters) {
+                // Validate the body-free catalog and selection before durable
+                // recovery work without cloning a throwaway plan.
+                if let Err(error) = crate::jobs::DownloadPlan::validate_headers(&task, &chapters) {
                     if matches!(error, source::SourceError::ResponseTooLarge) {
                         return Err(error.into());
                     }

@@ -7,7 +7,7 @@ use source::{
     RemoteBook, RemoteChapter, RemoteReview, RemoteUnderline, ShelfSnapshot, SourceCapabilities,
     SourceError, StatisticsPeriod, WeReadClient,
 };
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::sync::{
     Arc, Mutex, OnceLock,
@@ -63,6 +63,16 @@ impl DownloadPlanEntry {
 }
 
 impl DownloadPlan {
+    /// Validate a task and body-free chapter headers without cloning owned plan
+    /// entries before durable state reconciliation.
+    pub fn validate_headers(
+        task: &domain::DownloadTask,
+        headers: &[domain::Chapter],
+    ) -> source::Result<()> {
+        let _ = Self::admit_headers_and_states(task, headers, None, MAX_DOWNLOAD_METADATA_BYTES)?;
+        Ok(())
+    }
+
     pub fn from_headers(
         task: &domain::DownloadTask,
         headers: &[domain::Chapter],
@@ -87,12 +97,12 @@ impl DownloadPlan {
         Self::from_headers_and_states(task, headers, Some(states), MAX_DOWNLOAD_METADATA_BYTES)
     }
 
-    fn from_headers_and_states(
+    fn admit_headers_and_states<'a>(
         task: &domain::DownloadTask,
-        headers: &[domain::Chapter],
+        headers: &'a [domain::Chapter],
         persisted: Option<&[domain::DownloadChapterState]>,
         maximum_bytes: usize,
-    ) -> source::Result<Self> {
+    ) -> source::Result<(HashMap<u32, &'a domain::Chapter>, Vec<DownloadPlanState>)> {
         validate_download_task(task)?;
         if headers.len() > MAX_DOWNLOAD_CHAPTERS {
             return Err(SourceError::ResponseTooLarge);
@@ -117,7 +127,6 @@ impl DownloadPlan {
                 .checked_mul(std::mem::size_of::<DownloadPlanState>() + std::mem::size_of::<bool>())
                 .ok_or(SourceError::ResponseTooLarge)?,
             task.chapters.len().div_ceil(u64::BITS as usize) * std::mem::size_of::<u64>(),
-            // Borrowed maps and duplicate sets are bounded metadata too.
             headers
                 .len()
                 .checked_mul(256)
@@ -148,8 +157,8 @@ impl DownloadPlan {
                 }
             }
         }
-        let mut seen_indices = HashSet::new();
-        let mut seen_ids = HashSet::new();
+        let mut by_index = HashMap::with_capacity(headers.len());
+        let mut seen_ids = HashSet::with_capacity(headers.len());
         for header in headers {
             if header.body.is_some() {
                 return Err(SourceError::InvalidResponse("download_plan_body"));
@@ -158,7 +167,7 @@ impl DownloadPlan {
                 || !valid_download_identifier(&header.id)
                 || header.content_account_key.len() > MAX_DOWNLOAD_IDENTIFIER_BYTES
                 || header.content_account_key.chars().any(char::is_control)
-                || !seen_indices.insert(header.index)
+                || by_index.insert(header.index, header).is_some()
                 || !seen_ids.insert(header.id.as_str())
             {
                 return Err(SourceError::InvalidResponse("download_header"));
@@ -173,60 +182,43 @@ impl DownloadPlan {
                 reserve_download_metadata(&mut bytes, part, maximum_bytes)?;
             }
         }
-        let by_index = headers
-            .iter()
-            .map(|header| (header.index, header))
-            .collect::<BTreeMap<_, _>>();
-        let states = task
-            .chapters
-            .iter()
-            .enumerate()
-            .map(|(ordinal, index)| {
-                let state = persisted.and_then(|states| states.get(ordinal));
-                if let Some(state) = state {
-                    let header = by_index
-                        .get(index)
-                        .ok_or(SourceError::InvalidResponse("missing_chapter"))?;
-                    if state.chapter_uid != header.id {
-                        return Err(SourceError::InvalidResponse("download_states"));
-                    }
-                    let reusable = header.cached
-                        && header.content_status == domain::ContentStatus::Full
-                        && header.content_account_key == task.account_key;
-                    // The owner reconciles image proofs before supplying these
-                    // states. Stale text evidence returns only this chapter to
-                    // pending instead of losing the other completions.
-                    let status =
-                        if state.status == domain::DownloadChapterStatus::Complete && !reusable {
-                            domain::DownloadChapterStatus::Pending
-                        } else {
-                            state.status
-                        };
-                    Ok(DownloadPlanState {
-                        status,
-                        retry_not_before: state.retry_not_before,
-                    })
-                } else {
-                    Ok(DownloadPlanState {
-                        status: if ordinal < task.next_index {
-                            domain::DownloadChapterStatus::Complete
-                        } else {
-                            domain::DownloadChapterStatus::Pending
-                        },
-                        retry_not_before: 0,
-                    })
+        let mut states = Vec::with_capacity(task.chapters.len());
+        for (ordinal, index) in task.chapters.iter().enumerate() {
+            let state = if let Some(persisted_state) = persisted.and_then(|s| s.get(ordinal)) {
+                let header = by_index
+                    .get(index)
+                    .ok_or(SourceError::InvalidResponse("missing_chapter"))?;
+                if persisted_state.chapter_uid != header.id {
+                    return Err(SourceError::InvalidResponse("download_states"));
                 }
-            })
-            .collect::<source::Result<Vec<_>>>()?;
-        let remaining = task
-            .chapters
-            .iter()
-            .zip(&states)
-            .filter(|(_, state)| state.status != domain::DownloadChapterStatus::Complete)
-            .map(|(index, _)| *index)
-            .collect::<HashSet<_>>();
-        for header in headers {
-            if remaining.contains(&header.index) {
+                let reusable = header.cached
+                    && header.content_status == domain::ContentStatus::Full
+                    && header.content_account_key == task.account_key;
+                let status = if persisted_state.status == domain::DownloadChapterStatus::Complete
+                    && !reusable
+                {
+                    domain::DownloadChapterStatus::Pending
+                } else {
+                    persisted_state.status
+                };
+                DownloadPlanState {
+                    status,
+                    retry_not_before: persisted_state.retry_not_before,
+                }
+            } else {
+                DownloadPlanState {
+                    status: if ordinal < task.next_index {
+                        domain::DownloadChapterStatus::Complete
+                    } else {
+                        domain::DownloadChapterStatus::Pending
+                    },
+                    retry_not_before: 0,
+                }
+            };
+            if state.status != domain::DownloadChapterStatus::Complete {
+                let header = by_index
+                    .get(index)
+                    .ok_or(SourceError::InvalidResponse("missing_chapter"))?;
                 for part in [
                     header.id.len(),
                     header.title.len(),
@@ -235,37 +227,41 @@ impl DownloadPlan {
                     reserve_download_metadata(&mut bytes, part, maximum_bytes)?;
                 }
             }
+            states.push(state);
         }
         reserve_download_metadata(&mut bytes, task.id.len(), maximum_bytes)?;
         reserve_download_metadata(&mut bytes, task.book_id.len(), maximum_bytes)?;
         reserve_download_metadata(&mut bytes, task.account_key.len(), maximum_bytes)?;
+        Ok((by_index, states))
+    }
 
-        let mut selected = BTreeMap::new();
-        for header in headers {
-            if remaining.contains(&header.index) {
-                selected.insert(header.index, header);
+    fn from_headers_and_states(
+        task: &domain::DownloadTask,
+        headers: &[domain::Chapter],
+        persisted: Option<&[domain::DownloadChapterState]>,
+        maximum_bytes: usize,
+    ) -> source::Result<Self> {
+        let (by_index, states) =
+            Self::admit_headers_and_states(task, headers, persisted, maximum_bytes)?;
+        let mut chapters = BTreeMap::new();
+        for (index, state) in task.chapters.iter().zip(&states) {
+            if state.status == domain::DownloadChapterStatus::Complete {
+                continue;
             }
+            let header = by_index[index];
+            chapters.insert(
+                *index,
+                DownloadPlanEntry {
+                    id: header.id.clone(),
+                    title: header.title.clone(),
+                    cached_full: header.cached
+                        && header.content_status == domain::ContentStatus::Full
+                        && !header.content_account_key.is_empty()
+                        && header.content_account_key == task.account_key,
+                    cached_images: false,
+                },
+            );
         }
-        if selected.len() != remaining.len() {
-            return Err(SourceError::InvalidResponse("missing_chapter"));
-        }
-        let chapters = selected
-            .into_iter()
-            .map(|(index, header)| {
-                (
-                    index,
-                    DownloadPlanEntry {
-                        id: header.id.clone(),
-                        title: header.title.clone(),
-                        cached_full: header.cached
-                            && header.content_status == domain::ContentStatus::Full
-                            && !header.content_account_key.is_empty()
-                            && header.content_account_key == task.account_key,
-                        cached_images: false,
-                    },
-                )
-            })
-            .collect();
         Ok(Self {
             task_id: task.id.clone(),
             book_id: task.book_id.clone(),
@@ -280,6 +276,7 @@ impl DownloadPlan {
 
     /// Record only a fresh, complete image-cache decision for this exact UID.
     /// The UI verifies the actual resources again before acknowledging reuse.
+    #[cfg(test)]
     pub(crate) fn mark_complete_cached_images(
         &mut self,
         index: u32,
@@ -297,7 +294,14 @@ impl DownloadPlan {
     }
 
     fn validate_for(&self, task: &domain::DownloadTask) -> source::Result<()> {
-        validate_download_task(task)?;
+        if task.chapters.len() > MAX_DOWNLOAD_CHAPTERS
+            || task
+                .error
+                .as_ref()
+                .is_some_and(|error| error.len() > MAX_DOWNLOAD_IDENTIFIER_BYTES)
+        {
+            return Err(SourceError::ResponseTooLarge);
+        }
         if self.task_id != task.id
             || self.book_id != task.book_id
             || self.account_key != task.account_key

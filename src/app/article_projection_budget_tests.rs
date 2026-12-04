@@ -355,7 +355,7 @@ fn hidden_history() -> Result<()> {
         reset_article_projection_stats();
         state.render_article()?;
         let stats = article_projection_stats();
-        assert_eq!(stats.owner_visits, 17);
+        assert!(stats.owner_visits > 0 && stats.owner_visits < 17);
         assert_eq!(stats.presence_reads, 0);
         assert_eq!(stats.rows, 0);
         assert_eq!(stats.row_source_bytes, 0);

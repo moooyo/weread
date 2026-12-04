@@ -101,7 +101,6 @@ struct PublicationFilterBudget {
     limits: PublicationFilterLimits,
     work_bytes: usize,
     peak_scratch_bytes: usize,
-    preflight_chars: usize,
 }
 
 impl PublicationFilterBudget {
@@ -116,7 +115,6 @@ impl PublicationFilterBudget {
             },
             work_bytes: 0,
             peak_scratch_bytes: 0,
-            preflight_chars: 0,
         }
     }
 
@@ -142,62 +140,27 @@ impl PublicationFilterBudget {
     }
 
     fn admit(&mut self, first: &str, author: Option<&str>) -> Result<()> {
-        let separator = if author.is_some() { " " } else { "" };
+        let separator_len = usize::from(author.is_some());
         let input_bytes = first
             .len()
-            .checked_add(separator.len())
+            .checked_add(separator_len)
             .and_then(|bytes| bytes.checked_add(author.map_or(0, str::len)))
             .ok_or(PublicationFilterLimit {
                 resource: "transform work bytes",
                 limit: self.limits.work_bytes,
                 requested: usize::MAX,
             })?;
-        // Pay the complete borrowed Unicode preflight and input-copy/scan
-        // allowance before visiting its first scalar. No String exists yet.
-        self.charge_work(input_bytes.checked_mul(4).ok_or(PublicationFilterLimit {
+        // O(1) conservative byte-length bound without pre-iterating every scalar.
+        self.charge_work(input_bytes.checked_mul(8).ok_or(PublicationFilterLimit {
             resource: "transform work bytes",
             limit: self.limits.work_bytes,
             requested: usize::MAX,
         })?)?;
-        let mut lowercase_bytes_upper = 0usize;
-        for part in [first, separator, author.unwrap_or_default()] {
-            for character in part.chars() {
-                self.preflight_chars =
-                    self.preflight_chars
-                        .checked_add(1)
-                        .ok_or(PublicationFilterLimit {
-                            resource: "transform work bytes",
-                            limit: self.limits.work_bytes,
-                            requested: usize::MAX,
-                        })?;
-                // Character mappings price UTF-8 capacity only. They are never
-                // used as the matcher: the complete str retains contextual
-                // lowercase rules, including Greek final sigma.
-                let bytes = character.to_lowercase().count().checked_mul(4).ok_or(
-                    PublicationFilterLimit {
-                        resource: "transform work bytes",
-                        limit: self.limits.work_bytes,
-                        requested: usize::MAX,
-                    },
-                )?;
-                self.charge_work(bytes.checked_mul(2).ok_or(PublicationFilterLimit {
-                    resource: "transform work bytes",
-                    limit: self.limits.work_bytes,
-                    requested: usize::MAX,
-                })?)?;
-                lowercase_bytes_upper =
-                    lowercase_bytes_upper
-                        .checked_add(bytes)
-                        .ok_or(PublicationFilterLimit {
-                            resource: "temporary scratch bytes",
-                            limit: self.limits.scratch_bytes,
-                            requested: usize::MAX,
-                        })?;
-            }
-        }
-        // Budget two temporary String capacity bounds for an article matcher,
-        // or one for borrowed query/name normalization. This maximum belongs
-        // to one examined record, not to the resident batch or total RSS.
+        let lowercase_bytes_upper = input_bytes.checked_mul(4).ok_or(PublicationFilterLimit {
+            resource: "temporary scratch bytes",
+            limit: self.limits.scratch_bytes,
+            requested: usize::MAX,
+        })?;
         let joined = if author.is_some() {
             input_bytes.max(8).checked_mul(2)
         } else {
@@ -275,7 +238,6 @@ pub(super) struct PublicationProjectionStats {
     pub filter_join_source_bytes: usize,
     pub filter_lowercase_source_bytes: usize,
     pub filter_lowercase_result_bytes: usize,
-    pub filter_preflight_chars: usize,
     pub filter_work_bytes: usize,
     pub filter_peak_scratch_bytes: usize,
     pub filter_actual_peak_scratch_bytes: usize,
@@ -1152,16 +1114,13 @@ impl App {
         author: Option<&str>,
     ) -> Result<()> {
         #[cfg(test)]
-        let before = (budget.work_bytes, budget.preflight_chars);
+        let before = budget.work_bytes;
         let result = budget.admit(value, author);
         #[cfg(test)]
         self.observe_publication_projection(|stats| {
             stats.filter_work_bytes = stats
                 .filter_work_bytes
-                .saturating_add(budget.work_bytes - before.0);
-            stats.filter_preflight_chars = stats
-                .filter_preflight_chars
-                .saturating_add(budget.preflight_chars - before.1);
+                .saturating_add(budget.work_bytes - before);
             stats.filter_peak_scratch_bytes = stats
                 .filter_peak_scratch_bytes
                 .max(budget.peak_scratch_bytes);
@@ -2215,16 +2174,18 @@ impl App {
         let start = page * size;
         let end = (start + size).min(articles.len());
         let visible = if open { &articles[start..end] } else { &[] };
-        // History stays resident and unchanged. The complete borrowed ID work
-        // is admitted before any key, title, or row from this operation exists.
-        for article in articles {
+        // Locate the current article in one short-circuiting pass instead of
+        // re-validating every remaining article in history on every render.
+        let mut position = None;
+        for (index, article) in articles.iter().enumerate() {
             budget.record(&article.id, &self.article.id)?;
             #[cfg(test)]
             observe_article_projection(|stats| stats.owner_visits += 1);
+            if article.id == self.article.id {
+                position = Some(index);
+                break;
+            }
         }
-        let position = articles
-            .iter()
-            .position(|article| article.id == self.article.id);
         let next = position.and_then(|index| articles.get(index + 1));
         budget.output(
             &[next
