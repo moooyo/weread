@@ -194,6 +194,303 @@ class SymbolOrderTests(unittest.TestCase):
             classify("lib.o", "_ZN12", "png::decoder::Decoder::read_info", hot)
         )
 
+    def test_ring_exclusion_does_not_drop_string_reordering_or_sqlite_symbols(self):
+        hot = {"InnerAppWindow"}
+        classify = self.mod.classify_startup_phase
+
+        self.assertEqual(
+            classify(
+                "liblibsqlite3_sys.rlib(sqlite3.o)",
+                "sqlite3VdbeMemStringify",
+                "sqlite3VdbeMemStringify",
+                hot,
+            ),
+            50,
+        )
+        self.assertEqual(
+            classify(
+                "weread.harfrust.o",
+                "_RN_reord",
+                "harfrust::hb::ot_shaper_indic::initial_reordering",
+                hot,
+            ),
+            60,
+        )
+        self.assertEqual(
+            classify(
+                "weread.alloc.o",
+                "_RN_str",
+                "<alloc::string::String as core::fmt::Display>::fmt",
+                hot,
+            ),
+            10,
+        )
+        self.assertEqual(
+            classify(
+                "weread.o",
+                "_RN_vecmodel",
+                "<i_slint_core::model::VecModel<i_slint_core::string::SharedString> as i_slint_core::model::Model>::row_data",
+                hot,
+            ),
+            32,
+        )
+        # Actual ring crate symbols must remain excluded.
+        self.assertIsNone(
+            classify("libring.rlib(ring.o)", "_RN_ring", "ring::aead::open_in_place", hot)
+        )
+        self.assertIsNone(
+            classify(
+                "libring.rlib(x25519.o)",
+                "ring_core_0_17_14__x25519_NEON",
+                "ring_core_0_17_14__x25519_NEON",
+                hot,
+            )
+        )
+
+    def test_cold_object_cgu_does_not_exclude_hot_generic_monomorphizations(self):
+        hot = {"InnerAppWindow"}
+        classify = self.mod.classify_startup_phase
+
+        self.assertEqual(
+            classify(
+                "weread.gimli-1234.rcgu.o",
+                "_RN_grow",
+                "<alloc::raw_vec::RawVecInner>::grow_amortized",
+                hot,
+            ),
+            10,
+        )
+        self.assertEqual(
+            classify(
+                "weread.pulldown_cmark-5678.rcgu.o",
+                "_RN_rawtable",
+                "<hashbrown::raw::RawTableInner>::fallible_with_capacity::<alloc::alloc::Global>",
+                hot,
+            ),
+            60,
+        )
+
+    def test_text_unlikely_keeps_startup_initializers_and_excludes_panics_and_cold_screens(self):
+        hot = {"InnerAppWindow", "InnerLibraryScreen_root_144"}
+        classify = self.mod.classify_startup_phase
+
+        self.assertEqual(
+            classify(
+                "weread.o",
+                "_RN_oncebox_hot",
+                "<once_cell::race::once_box::OnceBox<[vtable::VOffset<weread::ui::slint_generatedReaderPrerenderWindow::InnerLibraryScreen_root_144>]>>::init",
+                hot,
+                is_unlikely=True,
+            ),
+            31,
+        )
+        self.assertIsNone(
+            classify(
+                "weread.o",
+                "_RN_oncebox_cold",
+                "<once_cell::race::once_box::OnceBox<[vtable::VOffset<weread::ui::slint_generatedReaderPrerenderWindow::InnerReaderScreen_root_88>]>>::init",
+                hot,
+                is_unlikely=True,
+            )
+        )
+        self.assertEqual(
+            classify(
+                "weread.o",
+                "_RN_oncelock",
+                "<std::sync::once_lock::OnceLock<std::collections::hash::map::HashMap<&str, u32>>>::initialize",
+                hot,
+                is_unlikely=True,
+            ),
+            10,
+        )
+        self.assertEqual(
+            classify(
+                "weread.o",
+                "_RN_grow_one",
+                "<alloc::raw_vec::RawVec<u8>>::grow_one",
+                hot,
+                is_unlikely=True,
+            ),
+            10,
+        )
+        self.assertEqual(
+            classify(
+                "weread.o",
+                "_RN_rehash",
+                "<hashbrown::raw::RawTable<usize>>::reserve_rehash::<hashbrown::map::make_hasher>",
+                hot,
+                is_unlikely=True,
+            ),
+            60,
+        )
+        self.assertIsNone(
+            classify(
+                "weread.o",
+                "_RN_panic",
+                "alloc::sync::panic_arc_overflow",
+                hot,
+                is_unlikely=True,
+            )
+        )
+        self.assertIsNone(
+            classify(
+                "weread.o",
+                "_RN_assert",
+                "<alloc::vec::Vec<_, _>>::insert_mut::assert_failed",
+                hot,
+                is_unlikely=True,
+            )
+        )
+
+    def test_pagemap_startup_spillover_symbols_are_classified(self):
+        hot = {"InnerAppWindow"}
+        classify = self.mod.classify_startup_phase
+
+        self.assertEqual(
+            classify("weread.o", "_RN_fc", "<fontconfig_sys::Fc>::open", hot), 40
+        )
+        self.assertEqual(
+            classify(
+                "weread.o",
+                "_RN_libload",
+                "<libloading::os::unix::Library>::get_impl::<unsafe extern \"C\" fn()>",
+                hot,
+            ),
+            40,
+        )
+        self.assertEqual(
+            classify("weread.o", "_RN_parl", "<parlance::language::Language>::script", hot),
+            40,
+        )
+        self.assertEqual(
+            classify(
+                "weread.o",
+                "_RN_chrono",
+                "<chrono::format::strftime::StrftimeItems as core::iter::traits::iterator::Iterator>::next",
+                hot,
+            ),
+            40,
+        )
+        self.assertEqual(
+            classify(
+                "weread.o",
+                "_RN_path",
+                "i_slint_renderer_software::path::render_path_with_style::<rgb::Rgb<u8>>",
+                hot,
+            ),
+            60,
+        )
+        self.assertEqual(
+            classify(
+                "weread.o",
+                "_RN_glyf",
+                "<skrifa::outline::glyf::FreeTypeScaler as skrifa::outline::glyf::Scaler>::load_simple",
+                hot,
+            ),
+            60,
+        )
+        self.assertEqual(
+            classify("weread.o", "_RN_lower", "<str>::to_lowercase", hot), 10
+        )
+        self.assertEqual(
+            classify("weread.o", "_RN_radix", "<u32>::from_ascii_bytes_radix_impl", hot),
+            10,
+        )
+        self.assertEqual(
+            classify("weread.o", "_RN_pubfont", "weread::publish_font", hot), 20
+        )
+        self.assertEqual(
+            classify(
+                "weread.o", "_RN_regfont", "weread::register_bundled_font_direct", hot
+            ),
+            20,
+        )
+        self.assertIsNone(
+            classify("weread.o", "_RN_capwin", "weread::capture_window", hot)
+        )
+        self.assertEqual(
+            classify(
+                "liblibsqlite3_sys.rlib(sqlite3.o)",
+                "sqlite3RtreeInit",
+                "sqlite3RtreeInit",
+                hot,
+            ),
+            50,
+        )
+        self.assertIsNone(
+            classify(
+                "liblibsqlite3_sys.rlib(sqlite3.o)",
+                "sqlite3Fts3Incrmerge",
+                "sqlite3Fts3Incrmerge",
+                hot,
+            )
+        )
+        self.assertEqual(
+            classify(
+                "weread.o",
+                "_RN_lyonp",
+                "<lyon_path::builder::WithSvg<lyon_path::path::BuilderImpl>>::insert_move_to",
+                hot,
+            ),
+            60,
+        )
+        self.assertEqual(
+            classify(
+                "weread.o",
+                "_RN_u8as",
+                "<u8 as <[_]>::to_vec_in::ConvertVec>::to_vec::<alloc::alloc::Global>",
+                hot,
+            ),
+            10,
+        )
+        self.assertEqual(
+            classify(
+                "weread.o",
+                "_RN_u32de",
+                "<u32 as serde_core::de::Deserialize>::deserialize::<&mut serde_json::de::Deserializer<serde_json::read::StrRead>>",
+                hot,
+            ),
+            50,
+        )
+        self.assertEqual(
+            classify(
+                "weread.o",
+                "_RN_tm",
+                "<weread::reader::TextMetrics>::from_static_font",
+                hot,
+            ),
+            40,
+        )
+        self.assertEqual(
+            classify("weread.o", "_RN_nb", "anyhow::error::no_backtrace", hot), 10
+        )
+        self.assertEqual(
+            classify(
+                "weread.o",
+                "_RN_glob",
+                "<weread::ui::slint_generatedReaderPrerenderWindow::ReaderModel as i_slint_core::api::Global<weread::ui::slint_generatedReaderPrerenderWindow::AppWindow>>::get",
+                hot,
+            ),
+            30,
+        )
+        self.assertEqual(
+            classify(
+                "weread.o",
+                "_RN_sort_hot",
+                "core::slice::sort::stable::quicksort::quicksort::<std::path::PathBuf, fn>",
+                hot,
+            ),
+            10,
+        )
+        self.assertIsNone(
+            classify(
+                "weread.o",
+                "_RN_sort_cold",
+                "core::slice::sort::stable::quicksort::quicksort::<(u32, weread::jobs::DownloadPlanEntry), fn>",
+                hot,
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

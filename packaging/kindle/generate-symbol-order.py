@@ -129,56 +129,73 @@ COLD_SYMBOL_EXCLUDE = (
     "weread::book_assets",
     "weread::store::chapter_state",
     "i_slint_core::accessibility",
-    "i_slint_renderer_software::path",
-    "skrifa::outline::glyf",
-    "skrifa::outline::autohint",
     "skrifa::outline::varc",
-    "zeno::stroke",
-    "zeno::path_data",
     "sqlite3Fts",
     "sqlite3Rtree",
-    "reqwest",
-    "hyper",
-    "rustls",
-    "ring",
-    "webpki",
-    "h2::",
-    "tower",
-    "scraper",
-    "html5ever",
-    "markup5ever",
-    "selectors",
-    "cssparser",
-    "zip::",
-    "qrcode",
-    "roxmltree",
-    "flate2",
-    "miniz_oxide",
-    "zlib_rs",
-    "zune_jpeg",
-    "gif::",
-    "weezl::",
-    "image_webp",
-    "moxcms",
-    "png::",
-    "fdeflate",
-    "pulldown_cmark",
+    "ring_core_",
     "item_element_infos",
     "accessible_string_property",
     "accessibility_action",
     "supported_accessibility_actions",
-    "backtrace_rs",
     "std::backtrace::",
-    "gimli",
-    "addr2line",
-    "object::",
     "core::fmt::float",
     "core::num::flt2dec",
     "core::num::dec2flt",
-    "core::slice::sort::stable",
     "drop_in_place",
     "Debug>::fmt",
-    "Display>::fmt",
+)
+
+COLD_CRATE_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9_])(?:"
+    r"reqwest|hyper|hyper_util|rustls|rustls_webpki|rustls_pki_types|ring|webpki|"
+    r"h2|tower|tower_service|tower_http|scraper|html5ever|markup5ever|selectors|"
+    r"cssparser|zip|qrcode|roxmltree|flate2|miniz_oxide|zlib_rs|zune_jpeg|gif|"
+    r"weezl|image_webp|moxcms|png|fdeflate|pulldown_cmark|backtrace_rs|gimli|"
+    r"addr2line|object"
+    r")::"
+)
+
+HOT_UNLIKELY_TOKENS = (
+    "once_cell::",
+    "core::cell::once::",
+    "std::sync::once_lock::",
+    "std::sync::once::",
+    "std::sys::thread_local::",
+    "alloc::raw_vec::RawVec",
+    "hashbrown::raw::RawTable",
+    "smallvec::SmallVec",
+    "ItemTreeVTable>::new::get_subtree",
+    "foldhash::hash_bytes_long",
+    "parking_lot",
+    "weread::app::App>::",
+    "weread::app::session_restore::",
+)
+
+COLD_UNLIKELY_TOKENS = (
+    "assert_failed",
+    "panic",
+    "handle_error",
+    "handle_alloc_error",
+    "capacity_overflow",
+    "expect_failed",
+    "unwrap_failed",
+    "slice_index",
+    "out_of_bounds",
+    "fabricate_nul_error",
+    "invalid_type",
+    "content_unexpected",
+    "ext_context",
+    "Error>::construct",
+)
+
+STARTUP_GLOBAL_MODELS = (
+    "ReaderModel",
+    "ArticleModel",
+    "DetailModel",
+    "LoginModel",
+    "SearchModel",
+    "AuxiliaryModel",
+    "SleepScreenModel",
 )
 
 HEX_ROW_RE = re.compile(
@@ -267,12 +284,13 @@ def collect_hot_slint_inners(app_rs: Path) -> set[str]:
     return hot
 
 
-def parse_lld_text_symbols(map_path: Path) -> list[tuple[int, str, str, str]]:
+def parse_lld_text_symbols(map_path: Path) -> list[tuple[int, str, str, str, bool]]:
     in_text = False
-    entries: list[tuple[int, str, str, str]] = []
+    entries: list[tuple[int, str, str, str, bool]] = []
     cur_obj = ""
     cur_sz = 0
     cur_mangled: str | None = None
+    cur_unlikely = False
 
     with map_path.open("r", errors="replace") as handle:
         for line in handle:
@@ -286,6 +304,7 @@ def parse_lld_text_symbols(map_path: Path) -> list[tuple[int, str, str, str]]:
             if lead == 0:
                 in_text = text == ".text"
                 cur_mangled = None
+                cur_unlikely = False
                 continue
             if not in_text:
                 continue
@@ -294,21 +313,24 @@ def parse_lld_text_symbols(map_path: Path) -> list[tuple[int, str, str, str]]:
                 cur_sec = cur_sec[:-1]
                 cur_sz = size
                 if cur_sec.startswith(".text.unlikely."):
-                    cur_mangled = None
-                    cur_sz = 0
+                    cur_mangled = cur_sec[15:]
+                    cur_unlikely = True
                 elif cur_sec.startswith(".text."):
                     cur_mangled = cur_sec[6:]
+                    cur_unlikely = False
                 else:
                     cur_mangled = None
+                    cur_unlikely = False
             elif lead == 16 and text and not text.startswith("$"):
                 if cur_sz == 0 and cur_mangled is None:
                     continue
                 mangled = cur_mangled if cur_mangled else text
                 use_sz = size if size > 0 else cur_sz
-                entries.append((use_sz, cur_obj, mangled, text))
+                entries.append((use_sz, cur_obj, mangled, text, cur_unlikely))
                 if cur_mangled:
                     cur_mangled = None
                     cur_sz = 0
+                    cur_unlikely = False
     return entries
 
 
@@ -318,9 +340,23 @@ def normalize_demangled(symbol: str) -> str:
 
 
 def classify_startup_phase(
-    obj: str, mangled: str, demangled: str, hot_inners: set[str]
+    obj: str,
+    mangled: str,
+    demangled: str,
+    hot_inners: set[str],
+    *,
+    is_unlikely: bool = False,
 ) -> int | None:
-    if any(pat in demangled or pat in obj for pat in COLD_SYMBOL_EXCLUDE):
+    if is_unlikely:
+        if any(pat in demangled for pat in COLD_UNLIKELY_TOKENS):
+            return None
+        if not any(pat in demangled for pat in HOT_UNLIKELY_TOKENS):
+            return None
+    if any(pat in demangled for pat in COLD_SYMBOL_EXCLUDE) or COLD_CRATE_RE.search(
+        demangled
+    ):
+        if mangled in ("sqlite3RtreeInit", "sqlite3Fts3Init", "sqlite3Fts5Init"):
+            return 50
         return None
     ndm = normalize_demangled(demangled)
 
@@ -341,6 +377,10 @@ def classify_startup_phase(
             ) and ("::init" in tail or "::new" in tail):
                 return 30
             return None
+        if "as i_slint_core::api::Global<" in tail or any(
+            f"{model}>::set_" in tail for model in STARTUP_GLOBAL_MODELS
+        ):
+            return 30
         if any(cold in tail for cold in COLD_SLINT_TAIL_TOKENS):
             return None
         return 30
@@ -384,6 +424,8 @@ def classify_startup_phase(
             "alloc::boxed",
             "alloc::slice",
             "alloc::fmt",
+            "alloc::io::",
+            "alloc::ffi::",
             "core::slice::",
             "core::str::",
             "core::ptr::",
@@ -402,42 +444,55 @@ def classify_startup_phase(
             "core::panicking::",
             "core::array::",
             "core::ascii::",
+            "core::io::",
+            "str>",
+            "str as ",
+            "u8>",
+            "u16>",
+            "u32>",
+            "u64>",
+            "i32>",
+            "i64>",
+            "usize>",
+            "isize>",
+            "char>",
+            "f32>",
+            "f64>",
+            "anyhow::error::no_backtrace",
         )
-    ):
+    ) or (ndm.startswith("[") and "]>::" in ndm):
         return 10
-    if "slint_backend_kindle::" in demangled or ndm.startswith(
-        (
-            "weread::main",
-            "weread::run",
-            "weread::Arguments",
-            "weread::BundledFonts",
-            "weread::initialize_startup_fonts",
-            "weread::load_custom_fonts",
-            "weread::install_shutdown_signals",
-            "weread::default_data_dir",
-            "weread::startup_mark",
-            "weread::StartupLibraryFrame",
-            "weread::font_budget",
-            "weread::glyph_budget",
-            "weread::glyph_cff",
-            "weread::input",
-            "weread::domain",
-            "weread::session",
-            "weread::ui::",
-            "clap",
-            "anstyle",
-            "weread::platform",
-            "weread::preferences",
-            "weread::diagnostics",
-            "slint_backend_kindle",
-            "linux_raw_sys",
-            "rustix::",
-            "nix::",
-            "libc::",
-            "memmap2::",
-            "bytemuck::",
-            "bitflags::",
-            "log::",
+    is_top_level_weread = (
+        ndm.startswith("weread::") and "::" not in ndm[8:].split("<", 1)[0]
+    )
+    if (
+        is_top_level_weread
+        or "slint_backend_kindle::" in demangled
+        or ndm.startswith(
+            (
+                "weread::font_budget",
+                "weread::glyph_budget",
+                "weread::glyph_cff",
+                "weread::input",
+                "weread::domain",
+                "weread::session",
+                "weread::ui::",
+                "clap",
+                "anstream::",
+                "anstyle",
+                "weread::platform",
+                "weread::preferences",
+                "weread::diagnostics",
+                "slint_backend_kindle",
+                "linux_raw_sys",
+                "rustix::",
+                "nix::",
+                "libc::",
+                "memmap2::",
+                "bytemuck::",
+                "bitflags::",
+                "log::",
+            )
         )
     ):
         return 20
@@ -456,6 +511,8 @@ def classify_startup_phase(
                 "icu_",
                 "swash::",
                 "zeno::",
+                "lyon_extra::",
+                "lyon_path::",
                 "clru::",
                 "hashbrown::",
                 "unicode_bidi::",
@@ -494,16 +551,24 @@ def classify_startup_phase(
         return 32
     if (
         "weread::app::" in demangled
-        or mangled in ("K256", "K512")
         or ndm.startswith(
             (
                 "weread::glyph_cache",
                 "weread::cache",
                 "weread::app",
                 "weread::reader::layout_budget",
+                "weread::reader::TextMetrics",
+                "weread::source::types::AuthSession",
+                "weread::source::login::LoginFlow>::new",
                 "weread::i18n",
                 "sha2::",
+                "digest::",
+                "generic_array::",
+                "chrono::",
                 "fontique::",
+                "fontconfig_sys::",
+                "libloading::",
+                "parlance::",
                 "owned_ttf_parser::",
                 "ttf_parser::",
             )
@@ -524,16 +589,48 @@ def classify_startup_phase(
                 "serde::",
                 "itoa::",
                 "ryu::",
-                "tokio::runtime::builder",
-                "tokio::runtime::context",
-                "tokio::runtime::handle",
-                "tokio::runtime::scheduler",
+                "tokio::runtime::",
+                "tokio::sync::",
+                "tokio::time::",
                 "mio::",
                 "parking_lot",
             )
         )
+        or (
+            "serde_core::" in demangled
+            and ndm.startswith(
+                (
+                    "core::marker::PhantomData<",
+                    "bool as ",
+                    "u8 as ",
+                    "u16 as ",
+                    "u32 as ",
+                    "u64 as ",
+                    "i32 as ",
+                    "i64 as ",
+                    "usize as ",
+                    "isize as ",
+                )
+            )
+        )
     ):
         return 50
+    if ndm.startswith(
+        (
+            "u8 as ",
+            "u16 as ",
+            "u32 as ",
+            "u64 as ",
+            "i32 as ",
+            "i64 as ",
+            "usize as ",
+            "isize as ",
+            "bool as ",
+            "char as ",
+            "[u8] as ",
+        )
+    ) and any(tok in demangled for tok in ("alloc::", "core::", "std::")):
+        return 10
     return None
 
 
@@ -552,10 +649,12 @@ def main() -> int:
     seen: set[str] = set()
     total_bytes = sum(entry[0] for entry in entries)
 
-    for size, obj, mangled, demangled in entries:
+    for size, obj, mangled, demangled, is_unlikely in entries:
         if mangled in seen:
             continue
-        phase = classify_startup_phase(obj, mangled, demangled, hot_inners)
+        phase = classify_startup_phase(
+            obj, mangled, demangled, hot_inners, is_unlikely=is_unlikely
+        )
         if phase is not None:
             seen.add(mangled)
             buckets[phase].append(mangled)
