@@ -465,6 +465,8 @@ pub struct App {
     #[cfg(all(target_os = "linux", any(feature = "kindle", test)))]
     startup_library_pending: bool,
     deferred_startup_work_pending: bool,
+    deferred_mp_state_pending: bool,
+    deferred_report_recovery_pending: bool,
     deferred_font_loader: Option<Box<dyn FnOnce(&mut Vec<FontRecord>) -> Result<()>>>,
     startup_cover_preloader: Option<StartupCoverPreloader>,
     history: Vec<Route>,
@@ -593,14 +595,75 @@ impl App {
     }
 }
 
+/// Strictly read-only startup state prefetched before `display-ready` is granted.
+/// Never creates files, acquires write locks, or mutates SQLite WAL state.
+#[derive(Default)]
+pub struct StartupReadonlyState {
+    session: Option<Option<source::AuthSession>>,
+    prefs: Option<AppPreferences>,
+    sync_time: Option<String>,
+    shelf_exists: Option<bool>,
+}
+
 impl App {
+    /// Warm SQLite code pages and read-only startup metadata before display
+    /// ownership is granted, overlapping with `launch.sh` display takeover.
+    pub fn prewarm_readonly_startup(data_dir: &std::path::Path) -> StartupReadonlyState {
+        use rusqlite::{Connection, OpenFlags};
+
+        let mut state = StartupReadonlyState::default();
+        if let Ok(loaded) = SessionFile::new(data_dir).load() {
+            state.session = Some(loaded);
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let library_db = data_dir.join("library.sqlite");
+        if library_db.is_file()
+            && let Ok(conn) = Connection::open_with_flags(&library_db, flags)
+        {
+            if let Ok(raw) = conn.query_row::<String, _, _>(
+                "SELECT value FROM settings WHERE key = 'preferences'",
+                [],
+                |row| row.get(0),
+            ) && let Ok(prefs) = serde_json::from_str::<AppPreferences>(&raw)
+            {
+                state.prefs = Some(prefs);
+            }
+            if let Ok(raw) = conn.query_row::<String, _, _>(
+                "SELECT value FROM settings WHERE key = 'sync.time'",
+                [],
+                |row| row.get(0),
+            ) && let Ok(sync_time) = serde_json::from_str::<String>(&raw)
+            {
+                state.sync_time = Some(sync_time);
+            }
+            if let Ok(exists) = conn.query_row::<i64, _, _>(
+                "SELECT EXISTS(SELECT 1 FROM books WHERE on_shelf = 1 LIMIT 1)",
+                [],
+                |row| row.get(0),
+            ) {
+                state.shelf_exists = Some(exists != 0);
+            }
+        }
+        let cache_db = data_dir.join("covers").join("cache-index.sqlite3");
+        if cache_db.is_file()
+            && let Ok(conn) = Connection::open_with_flags(&cache_db, flags)
+        {
+            let _ = conn.query_row::<i64, _, _>(
+                "SELECT COUNT(*) FROM sqlite_master",
+                [],
+                |row| row.get(0),
+            );
+        }
+        state
+    }
+
     pub fn attach(
         ui: &AppWindow,
         options: AppOptions,
         platform: Arc<Platform>,
         runtime: &tokio::runtime::Runtime,
     ) -> Result<Rc<RefCell<Self>>> {
-        Self::attach_with_startup(ui, options, platform, runtime, false, None)
+        Self::attach_with_startup(ui, options, platform, runtime, false, None, None)
     }
 
     pub fn attach_with_startup(
@@ -610,6 +673,7 @@ impl App {
         runtime: &tokio::runtime::Runtime,
         defer_post_frame_work: bool,
         startup_cover_preloader: Option<StartupCoverPreloader>,
+        mut startup_readonly: Option<StartupReadonlyState>,
     ) -> Result<Rc<RefCell<Self>>> {
         let data_dir = if options.demo {
             options.data_dir.join("demo")
@@ -631,6 +695,11 @@ impl App {
         let session_file = SessionFile::new(&data_dir);
         let mut session = if options.demo {
             None
+        } else if let Some(prefetched) = startup_readonly
+            .as_mut()
+            .and_then(|state| state.session.take())
+        {
+            prefetched
         } else {
             session_file.load()?
         };
@@ -655,9 +724,16 @@ impl App {
             sender,
             deferred_session,
         )?;
-        let mut prefs = store
-            .setting::<AppPreferences>("preferences")?
-            .unwrap_or_else(|| AppPreferences::for_device(options.profile.is_scribe()));
+        let mut prefs = if let Some(prefetched) = startup_readonly
+            .as_mut()
+            .and_then(|state| state.prefs.take())
+        {
+            prefetched
+        } else {
+            store
+                .setting::<AppPreferences>("preferences")?
+                .unwrap_or_else(|| AppPreferences::for_device(options.profile.is_scribe()))
+        };
         prefs.normalize_for_device(options.profile.is_scribe());
         crate::preferences::sync_startup_dark_mode_hint(&data_dir, prefs.dark_mode);
         lighting::restore_dark_mode(&platform, &prefs)?;
@@ -671,13 +747,39 @@ impl App {
             Err(error) if Self::inventory_capacity(&error) => (VecDeque::new(), true),
             Err(error) => return Err(error),
         };
-        let mp_accounts = store.setting("mp.accounts")?.unwrap_or_default();
-        let mp_articles = store.setting("mp.articles")?.unwrap_or_default();
-        let sync_time = store.setting("sync.time")?.unwrap_or_default();
-        let start = if configured || options.demo || store.shelf_exists()? {
+        let sync_time = if let Some(prefetched) = startup_readonly
+            .as_mut()
+            .and_then(|state| state.sync_time.take())
+        {
+            prefetched
+        } else {
+            store.setting("sync.time")?.unwrap_or_default()
+        };
+        let shelf_exists = if configured || options.demo {
+            true
+        } else if let Some(prefetched) = startup_readonly
+            .as_mut()
+            .and_then(|state| state.shelf_exists.take())
+        {
+            prefetched
+        } else {
+            store.shelf_exists()?
+        };
+        let start = if shelf_exists {
             Route::Library
         } else {
             Route::Login
+        };
+        let defer_auxiliary_startup = defer_post_frame_work
+            && options.initial_screen.is_empty()
+            && matches!(start, Route::Library | Route::Login);
+        let (mp_accounts, mp_articles) = if defer_auxiliary_startup {
+            (Vec::new(), BTreeMap::new())
+        } else {
+            (
+                store.setting("mp.accounts")?.unwrap_or_default(),
+                store.setting("mp.articles")?.unwrap_or_default(),
+            )
         };
         let app = Rc::new(RefCell::new(Self {
             ui: ui.as_weak(),
@@ -706,6 +808,8 @@ impl App {
             #[cfg(all(target_os = "linux", any(feature = "kindle", test)))]
             startup_library_pending: false,
             deferred_startup_work_pending: defer_post_frame_work,
+            deferred_mp_state_pending: defer_auxiliary_startup,
+            deferred_report_recovery_pending: defer_auxiliary_startup,
             deferred_font_loader: None,
             startup_cover_preloader,
             history: vec![],
@@ -873,7 +977,9 @@ impl App {
             if state.download_inventory_unavailable {
                 state.show_toast("api_error");
             }
-            state.recover_read_reports()?;
+            if !state.deferred_report_recovery_pending {
+                state.recover_read_reports()?;
+            }
             if options.initial_screen == "native-return" {
                 state.restore_system_return_context()?;
             } else if options.initial_screen == "resume" {
@@ -895,7 +1001,9 @@ impl App {
         loader: Box<dyn FnOnce(&mut Vec<FontRecord>) -> Result<()>>,
     ) -> Result<()> {
         self.deferred_font_loader = Some(loader);
-        if !self.deferred_startup_work_pending || self.route != Route::Library {
+        if !self.deferred_startup_work_pending
+            || !matches!(self.route, Route::Library | Route::Login)
+        {
             self.ensure_deferred_fonts_loaded()?;
         }
         Ok(())
@@ -905,6 +1013,16 @@ impl App {
         if let Some(loader) = self.deferred_font_loader.take() {
             loader(&mut self.fonts)?;
         }
+        Ok(())
+    }
+
+    fn ensure_deferred_mp_state_loaded(&mut self) -> Result<()> {
+        if !self.deferred_mp_state_pending {
+            return Ok(());
+        }
+        self.deferred_mp_state_pending = false;
+        self.mp_accounts = self.store.setting("mp.accounts")?.unwrap_or_default();
+        self.mp_articles = self.store.setting("mp.articles")?.unwrap_or_default();
         Ok(())
     }
 
@@ -918,6 +1036,11 @@ impl App {
     }
 
     fn run_post_attach_work(&mut self) -> Result<()> {
+        self.ensure_deferred_mp_state_loaded()?;
+        if self.deferred_report_recovery_pending {
+            self.deferred_report_recovery_pending = false;
+            self.recover_read_reports()?;
+        }
         self.query_reader_light();
         if self.jobs.configured() && !self.force_offline {
             self.sync_shelf();
@@ -1471,8 +1594,11 @@ impl App {
             return Ok(true);
         }
         self.flush_pending_fast_turn_commit()?;
-        if !matches!(route, Route::Library) {
+        if !matches!(route, Route::Library | Route::Login) {
             self.ensure_deferred_fonts_loaded()?;
+        }
+        if matches!(route, Route::Publications | Route::Article(_)) {
+            self.ensure_deferred_mp_state_loaded()?;
         }
         let prepared_article = if let Route::Article(id) = &route {
             match self.prepare_article_load(id) {
@@ -1999,3 +2125,37 @@ fn unique_id(prefix: &str) -> String {
         std::process::id()
     )
 }
+
+#[cfg(test)]
+mod startup_prewarm_tests {
+    use super::*;
+
+    #[test]
+    fn prewarm_readonly_startup_is_side_effect_free_and_reads_existing_state() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let missing = dir.path().join("fresh");
+        let empty = App::prewarm_readonly_startup(&missing);
+        assert!(!missing.exists(), "read-only prewarm must never create directories");
+        assert!(empty.prefs.is_none());
+        assert!(empty.sync_time.is_none());
+        assert!(empty.shelf_exists.is_none());
+
+        std::fs::create_dir_all(&missing)?;
+        let store = Store::open(missing.join("library.sqlite"))?;
+        let mut prefs = AppPreferences::for_device(true);
+        prefs.dark_mode = true;
+        store.set_setting("preferences", &prefs)?;
+        store.set_setting("sync.time", &"2026-12-04 12:00")?;
+        let mut book = Book::new("prewarm-book", "Prewarm Test");
+        book.on_shelf = true;
+        store.upsert_book(&book)?;
+        drop(store);
+
+        let loaded = App::prewarm_readonly_startup(&missing);
+        assert_eq!(loaded.prefs.as_ref().map(|p| p.dark_mode), Some(true));
+        assert_eq!(loaded.sync_time.as_deref(), Some("2026-12-04 12:00"));
+        assert_eq!(loaded.shelf_exists, Some(true));
+        Ok(())
+    }
+}
+

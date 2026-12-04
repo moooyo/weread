@@ -1620,14 +1620,23 @@ impl Store {
         let mut connection = Connection::open(path).context("open metadata database")?;
         connection.busy_timeout(Duration::from_secs(5))?;
         connection.pragma_update(None, "foreign_keys", true)?;
-        connection.pragma_update(None, "journal_mode", "WAL")?;
+        let current_journal: String =
+            connection.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+        if !current_journal.eq_ignore_ascii_case("wal") {
+            connection.pragma_update(None, "journal_mode", "WAL")?;
+        }
         connection.pragma_update(None, "synchronous", "NORMAL")?;
         let text_encoding = TextEncoding::read(&connection)?;
         initialize_schema(&mut connection)?;
         #[cfg(unix)]
         if path != Path::new(":memory:") {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+            let current_mode = fs::metadata(path)
+                .map(|meta| meta.permissions().mode() & 0o777)
+                .unwrap_or(0);
+            if current_mode != 0o600 {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+            }
         }
         let store = Self {
             connection,
@@ -9530,6 +9539,27 @@ fn read_chapter(row: &Row<'_>) -> rusqlite::Result<Chapter> {
 
 /// Development storage has one current layout and no upgrade path.
 fn initialize_schema(connection: &mut Connection) -> Result<()> {
+    let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    ensure!(
+        version == 0,
+        "versioned development databases are unsupported; use a new data directory"
+    );
+    const EXPECTED_SCHEMA_OBJECTS: i64 = 16;
+    let present: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE
+         (type = 'table' AND name IN (
+             'books','chapters','positions','annotations','bookmarks',
+             'download_tasks','settings','reading_sessions','query_history','task_chapter_states'
+         )) OR (type = 'index' AND name IN (
+             'annotations_metadata','annotations_created_at','bookmarks_book',
+             'tasks_status','sessions_date','task_chapter_retry'
+         ))",
+        [],
+        |row| row.get(0),
+    )?;
+    if present == EXPECTED_SCHEMA_OBJECTS {
+        return Ok(());
+    }
     let transaction = connection.transaction()?;
     let version: i64 = transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
     ensure!(

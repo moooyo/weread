@@ -494,7 +494,7 @@ fn run(arguments: Arguments) -> Result<()> {
     };
     let startup_dark_mode =
         weread::preferences::startup_dark_mode_hint(&startup_data_dir).unwrap_or(false);
-    let mut startup = if wait_display_ready {
+    let startup = if wait_display_ready {
         None
     } else {
         let screen = platform::StartupScreen::show(&platform, startup_dark_mode)
@@ -622,6 +622,11 @@ fn run(arguments: Arguments) -> Result<()> {
         .enable_all()
         .build()
         .context("Create background workers")?;
+    let startup_readonly = if wait_display_ready && !arguments.demo && initial_screen.is_empty() {
+        Some(App::prewarm_readonly_startup(&startup_data_dir))
+    } else {
+        None
+    };
     if wait_display_ready {
         startup_mark("display_ready_wait_begin");
         if !platform::wait_for_startup_display_ready(&STOP_REQUESTED) {
@@ -656,10 +661,6 @@ fn run(arguments: Arguments) -> Result<()> {
             }
             frame_request = platform::LibraryFrameRequest::claim();
         }
-        let screen = platform::StartupScreen::show(&platform, startup_dark_mode)
-            .context("Show the native startup screen")?;
-        startup_mark("startup_feedback_ready");
-        startup = Some(screen);
     }
     if let Some(screen) = startup.as_ref() {
         screen.set_stage(platform::StartupStage::Library);
@@ -680,6 +681,7 @@ fn run(arguments: Arguments) -> Result<()> {
         &runtime,
         arguments.kindle,
         cover_preloader,
+        startup_readonly,
     )
     .context("Open application state")?;
     startup_mark("application_attached");
