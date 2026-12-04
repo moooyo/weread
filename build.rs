@@ -10,13 +10,6 @@ use std::{
 #[allow(dead_code)]
 #[path = "src/main_font_budget.rs"]
 mod font_budget;
-#[cfg(feature = "bundled-font-preflight")]
-#[allow(dead_code)]
-#[path = "src/main_glyph_budget.rs"]
-mod glyph_budget;
-#[cfg(feature = "bundled-font-preflight")]
-#[path = "src/main_glyph_cff.rs"]
-mod glyph_cff;
 
 const BUNDLED_FONT_FILES: &[(&str, &str)] = &[
     ("SANS_REGULAR", "NotoSansSC-Regular.otf"),
@@ -299,13 +292,7 @@ fn prepare_bundled_fonts(output: &Path) {
     .unwrap();
     #[cfg(feature = "bundled-font-preflight")]
     let mut preflight_budget = {
-        for path in [
-            "src/main_font_budget.rs",
-            "src/main_glyph_budget.rs",
-            "src/main_glyph_cff.rs",
-        ] {
-            println!("cargo:rerun-if-changed={path}");
-        }
+        println!("cargo:rerun-if-changed=src/main_font_budget.rs");
         font_budget::FontBudget::default()
     };
     for &(symbol, name) in BUNDLED_FONT_FILES {
@@ -363,8 +350,14 @@ fn prepare_bundled_fonts(output: &Path) {
                 !face.is_variable(),
                 "Expected a static bundled font without variation axes: {name}"
             );
-            glyph_budget::admit_font_glyphs(&bytes, 0, &mut preflight_budget)
-                .unwrap_or_else(|e| panic!("Bundled glyph preflight failed for {name}: {e}"));
+            let raw = owned_ttf_parser::RawFace::parse(&bytes, 0)
+                .unwrap_or_else(|e| panic!("Bundled font directory parse failed for {name}: {e}"));
+            assert!(
+                raw.table_records
+                    .into_iter()
+                    .any(|record| record.tag == owned_ttf_parser::Tag::from_bytes(b"CFF ")),
+                "Expected a CFF1 font in the bundled manifest: {name}"
+            );
         }
     }
     let generated = output.join("bundled_fonts.rs");

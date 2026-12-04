@@ -25,10 +25,6 @@ use weread::{
 
 #[path = "main_font_budget.rs"]
 mod font_budget;
-#[path = "main_glyph_budget.rs"]
-mod glyph_budget;
-#[path = "main_glyph_cff.rs"]
-mod glyph_cff;
 use font_budget::{
     FontBudget, FontLimitError, MAX_FAMILY_BYTES, MAX_VARIATION_AXES, font_inventory,
     read_font_payload,
@@ -1053,9 +1049,7 @@ fn prepare_font_payload(
     for index in 0..raw_faces {
         owned_ttf_parser::Face::parse(data, index as u32)
             .map_err(|error| anyhow!("The font face is invalid: {error}"))?;
-        admit_font_axes(data, index as u32)?;
-        admit_font_names(data, index as u32, budget)?;
-        glyph_budget::admit_font_glyphs(data, index as u32, budget)?;
+        admit_font_tables(data, index as u32)?;
     }
     let mut temporary = fontique::Collection::new(fontique::CollectionOptions {
         shared: false,
@@ -1132,12 +1126,13 @@ fn prepare_font_payload(
     })
 }
 
-fn admit_font_axes(bytes: &[u8], index: u32) -> Result<()> {
+fn admit_font_tables(bytes: &[u8], index: u32) -> Result<()> {
     let raw = owned_ttf_parser::RawFace::parse(bytes, index)
         .map_err(|error| anyhow!("The font directory is invalid: {error}"))?;
-    // Inspect every raw fvar record, including duplicate tags. An optional
-    // parser rejecting a malformed table must not hide another parser's count.
     for record in raw.table_records {
+        if record.tag == owned_ttf_parser::Tag::from_bytes(b"VARC") {
+            bail!("The font uses an unsupported VARC outline table");
+        }
         if record.tag != owned_ttf_parser::Tag::from_bytes(b"fvar") {
             continue;
         }
@@ -1158,126 +1153,6 @@ fn admit_font_axes(bytes: &[u8], index: u32) -> Result<()> {
     Ok(())
 }
 
-fn admit_font_names(bytes: &[u8], index: u32, budget: &mut FontBudget) -> Result<()> {
-    // These are logical preflight units, not a bound on parser/raster CPU time.
-    // Admit the fixed root and complete directory before touching its records.
-    budget.reserve_name_work(32)?;
-    #[cfg(test)]
-    {
-        budget.name_root_headers += 1;
-    }
-    let raw = owned_ttf_parser::RawFace::parse(bytes, index)
-        .map_err(|error| anyhow!("The font directory is invalid: {error}"))?;
-    // Every raw row pays for its four words and tag/offset checks.
-    let directory_work = usize::from(raw.table_records.len())
-        .checked_mul(8)
-        .ok_or(FontLimitError::NameWork)?;
-    budget.reserve_name_work(directory_work)?;
-    for record in raw.table_records {
-        #[cfg(test)]
-        {
-            budget.name_directory_records += 1;
-        }
-        if record.tag != owned_ttf_parser::Tag::from_bytes(b"name") {
-            continue;
-        }
-        // Include fixed header and span checks before data-dependent searches.
-        budget.reserve_name_work(32)?;
-        #[cfg(test)]
-        {
-            budget.name_table_headers += 1;
-        }
-        let start = record.offset as usize;
-        let end = start
-            .checked_add(record.length as usize)
-            .ok_or(FontLimitError::Metadata)?;
-        let table = bytes
-            .get(start..end)
-            .context("The font name table is out of bounds")?;
-        let count = name_word(table, 2)? as usize;
-        let string_base = name_word(table, 4)? as usize;
-        let records_end = count
-            .checked_mul(12)
-            .and_then(|bytes| bytes.checked_add(6))
-            .ok_or(FontLimitError::Metadata)?;
-        let records = table
-            .get(6..records_end)
-            .context("The font name records are incomplete")?;
-        // Each twelve-byte record can be searched for both fallback IDs. Price
-        // twelve units per search for field reads/comparisons, even if English
-        // ends one search early. Duplicate/overlapping tables and TTC aliases
-        // use the same cumulative initialization allowance before any search.
-        budget.reserve_name_work(
-            records
-                .len()
-                .checked_mul(2)
-                .ok_or(FontLimitError::NameWork)?,
-        )?;
-        // Match the locked memory scanner's physical-index/language ranking.
-        // Actual decoding and the final choice remain Fontique's. Prepay both
-        // possible fallback spans since unsupported encodings can fall back.
-        let mut spans = Vec::with_capacity(2);
-        for name_id in [16, 1] {
-            let mut selected = None;
-            let mut best_rank = -1;
-            for (physical_index, record) in records.chunks_exact(12).enumerate() {
-                #[cfg(test)]
-                {
-                    budget.name_record_visits += 1;
-                }
-                if name_word(record, 6)? != name_id {
-                    continue;
-                }
-                let language = name_word(record, 4)?;
-                let rank = if language == 0x0409 {
-                    3
-                } else if language == 0 {
-                    2
-                } else if physical_index == 0 {
-                    1
-                } else {
-                    continue;
-                };
-                if rank > best_rank {
-                    best_rank = rank;
-                    selected = Some((
-                        name_word(record, 10)? as usize,
-                        name_word(record, 8)? as usize,
-                    ));
-                }
-                if language == 0x0409 {
-                    break;
-                }
-            }
-            if let Some((offset, length)) = selected {
-                let start = string_base
-                    .checked_add(offset)
-                    .ok_or(FontLimitError::Metadata)?;
-                let end = start.checked_add(length).ok_or(FontLimitError::Metadata)?;
-                table
-                    .get(start..end)
-                    .context("The selected font name is out of bounds")?;
-                if !spans.contains(&(start, length)) {
-                    spans.push((start, length));
-                }
-            }
-        }
-        for (_, length) in spans {
-            // Conservative UTF-16/Mac/UTF-8 decoding, scratch, normalized name
-            // keys and temporary family ownership, before any large String.
-            budget.reserve_metadata(length.checked_mul(64).ok_or(FontLimitError::Metadata)?)?;
-        }
-    }
-    Ok(())
-}
-
-fn name_word(bytes: &[u8], offset: usize) -> Result<u16> {
-    let word = bytes
-        .get(offset..offset + 2)
-        .context("The font name field is incomplete")?;
-    Ok(u16::from_be_bytes(word.try_into().unwrap()))
-}
-
 fn publish_font(font: &PreparedFont, budget: &mut FontBudget) {
     #[cfg(test)]
     {
@@ -1294,16 +1169,6 @@ fn publish_font(font: &PreparedFont, budget: &mut FontBudget) {
 #[cfg(test)]
 fn register_font_data(bytes: Arc<Vec<u8>>, budget: &mut FontBudget) -> Result<PreparedFont> {
     let font = prepare_font(bytes, budget)?;
-    publish_font(&font, budget);
-    Ok(font)
-}
-
-#[cfg(test)]
-fn register_bundled_font_data(
-    bytes: &'static [u8],
-    budget: &mut FontBudget,
-) -> Result<PreparedFont> {
-    let font = prepare_bundled_font(bytes, budget)?;
     publish_font(&font, budget);
     Ok(font)
 }
@@ -1579,7 +1444,6 @@ fn load_custom_font(
     let digest = custom_font_id_prefix(font.bytes.as_ref().as_ref());
     // Stage the complete file before mutating old selections or the shared
     // registry. TextMetrics clones below only clone their prepared Arc owners.
-    budget.reserve_metadata(font_record_copy_bytes(records, chosen_weights)?)?;
     let mut staged_records = records.iter().map(copy_font_record).collect();
     let mut staged_weights = chosen_weights.clone();
     apply_custom_font(&font, &digest, &mut staged_records, &mut staged_weights)?;
@@ -1612,35 +1476,6 @@ fn custom_font_id_prefix(bytes: &[u8]) -> String {
     hash = hash.wrapping_mul(0x94d0_49bb_1331_11eb);
     hash ^= hash >> 31;
     format!("{hash:016x}")
-}
-
-fn font_record_copy_bytes(
-    records: &[FontRecord],
-    chosen_weights: &BTreeMap<String, f32>,
-) -> Result<usize> {
-    let mut bytes = 0usize;
-    for record in records {
-        for part in [
-            record.id.len(),
-            record.label.len(),
-            record.family.len(),
-            std::mem::size_of::<FontRecord>(),
-            record
-                .weights
-                .len()
-                .checked_mul(64)
-                .context("Font weight metadata is too large")?,
-        ] {
-            bytes = bytes.checked_add(part).ok_or(FontLimitError::Metadata)?;
-        }
-    }
-    for family in chosen_weights.keys() {
-        bytes = bytes
-            .checked_add(family.len())
-            .and_then(|bytes| bytes.checked_add(64))
-            .ok_or(FontLimitError::Metadata)?;
-    }
-    Ok(bytes)
 }
 
 fn copy_font_record(record: &FontRecord) -> FontRecord {

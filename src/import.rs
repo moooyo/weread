@@ -13,15 +13,6 @@ use zip::ZipArchive;
 
 use crate::domain::{Book, Chapter};
 
-#[path = "import_ncx_entities.rs"]
-mod ncx_entities;
-
-#[path = "import_xml_work.rs"]
-mod xml_work;
-
-#[path = "import_nav_work.rs"]
-mod nav_work;
-
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_BOOK_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_ENTRY_BYTES: u64 = 8 * 1024 * 1024;
@@ -32,8 +23,15 @@ const TEXT_CHAPTER_BYTES: usize = 128 * 1024;
 const MAX_RETAINED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TITLE_BYTES: usize = 16 * 1024;
 const MAX_PATH_BYTES: usize = 4096;
-const MAX_NCX_NODES: u32 = 250_000;
+const MAX_XML_NODES: u32 = 250_000;
+const MAX_XML_ATTRIBUTES: usize = 65_536;
+const MAX_NCX_NODES: u32 = MAX_XML_NODES;
 const NCX_NODE_VISITS_PER_NODE: usize = 6;
+const MAX_NCX_INTERNAL_SUBSET_BYTES: usize = 64 * 1024;
+const MAX_NCX_ENTITY_DECLS: usize = 256;
+const MAX_NCX_ENTITY_REFS: usize = 4096;
+const MAX_NCX_ENTITY_EXPANSION_BOUND: usize = 8 * 1024 * 1024;
+const MAX_HTML_VISITS: usize = 500_000;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -385,8 +383,6 @@ struct EpubReader<'a> {
     compressed_work_bytes: u64,
     decoded_work_bytes: u64,
     budget: RetainedBudget,
-    xml_work: xml_work::Budget,
-    html_work: nav_work::Budget,
 }
 
 impl<'a> EpubReader<'a> {
@@ -436,8 +432,6 @@ impl<'a> EpubReader<'a> {
             compressed_work_bytes: 0,
             decoded_work_bytes: 0,
             budget,
-            xml_work: xml_work::Budget::new(),
-            html_work: nav_work::Budget::new(),
         })
     }
 
@@ -618,10 +612,7 @@ fn import_epub(bytes: &[u8], id: &str, fallback_title: &str) -> Result<ImportedB
         );
     }
     let container = reader.read_text("META-INF/container.xml")?;
-    let container = reader
-        .xml_work
-        .parse(&container, xml_work::Kind::Container)
-        .context("parse EPUB container XML")?;
+    let container = parse_bounded_xml(&container, false).context("parse EPUB container XML")?;
     let rootfile = container
         .descendants()
         .find(|node| {
@@ -638,10 +629,7 @@ fn import_epub(bytes: &[u8], id: &str, fallback_title: &str) -> Result<ImportedB
         .context("EPUB container has no package document")?;
     let package_path = resolve_href("", rootfile)?;
     let package = reader.read_text(&package_path)?;
-    let package = reader
-        .xml_work
-        .parse(&package, xml_work::Kind::Package)
-        .context("parse EPUB package XML")?;
+    let package = parse_bounded_xml(&package, false).context("parse EPUB package XML")?;
     let metadata = package
         .descendants()
         .find(|node| node.is_element() && node.tag_name().name() == "metadata");
@@ -737,12 +725,7 @@ fn import_epub(bytes: &[u8], id: &str, fallback_title: &str) -> Result<ImportedB
         let path = resolve_href(&package_path, &item.href)?;
         if !encrypted.contains(&path) {
             let nav = reader.read_text(&path)?;
-            titles.extend(nav_titles_with_work(
-                &nav,
-                &path,
-                &mut reader.budget,
-                &mut reader.html_work,
-            )?);
+            titles.extend(nav_titles(&nav, &path, &mut reader.budget)?);
         }
     }
     let spine = package
@@ -755,12 +738,7 @@ fn import_epub(bytes: &[u8], id: &str, fallback_title: &str) -> Result<ImportedB
             if !encrypted.contains(&path) {
                 let ncx = reader.read_text(&path)?;
                 let before_navigation = reader.budget;
-                match ncx_titles_with_xml_budget(
-                    &ncx,
-                    &path,
-                    &mut reader.budget,
-                    &mut reader.xml_work,
-                ) {
+                match ncx_titles(&ncx, &path, &mut reader.budget) {
                     Ok(navigation) => titles.extend(navigation),
                     Err(error) if error.downcast_ref::<ImportLimitExceeded>().is_some() => {
                         return Err(error);
@@ -814,12 +792,7 @@ fn import_epub(bytes: &[u8], id: &str, fallback_title: &str) -> Result<ImportedB
                 None,
             )
         } else {
-            extract_html_with_work(
-                &content,
-                !titles.contains_key(&path),
-                &mut reader.budget,
-                &mut reader.html_work,
-            )?
+            extract_html(&content, !titles.contains_key(&path))?
         };
         if body.is_empty() {
             continue;
@@ -858,10 +831,8 @@ fn encrypted_resources(reader: &mut EpubReader<'_>) -> Result<HashSet<String>> {
         return Ok(HashSet::new());
     }
     let encryption = reader.read_text("META-INF/encryption.xml")?;
-    let encryption = reader
-        .xml_work
-        .parse(&encryption, xml_work::Kind::Encryption)
-        .context("parse EPUB encryption metadata")?;
+    let encryption =
+        parse_bounded_xml(&encryption, false).context("parse EPUB encryption metadata")?;
     let mut resources = HashSet::new();
     for node in encryption
         .descendants()
@@ -882,69 +853,135 @@ fn encrypted_resources(reader: &mut EpubReader<'_>) -> Result<HashSet<String>> {
     Ok(resources)
 }
 
-#[cfg(test)]
+/// Parse EPUB XML with direct input, tag/attribute pre-allocation, and DOM node caps.
+fn parse_bounded_xml(xml: &str, allow_dtd: bool) -> Result<roxmltree::Document<'_>> {
+    if xml.len() as u64 > MAX_ENTRY_BYTES {
+        return Err(ImportLimitExceeded("EPUB XML input exceeds the 8 MiB limit").into());
+    }
+    let mut lt = 0usize;
+    let mut eq = 0usize;
+    for &byte in xml.as_bytes() {
+        if byte == b'<' {
+            lt += 1;
+            if lt > MAX_XML_NODES as usize {
+                return Err(ImportLimitExceeded("EPUB XML exceeds the node limit").into());
+            }
+        } else if byte == b'=' {
+            eq += 1;
+            if eq > MAX_XML_ATTRIBUTES {
+                return Err(ImportLimitExceeded("EPUB XML exceeds the attribute limit").into());
+            }
+        }
+    }
+    if allow_dtd {
+        admit_ncx_dtd(xml)?;
+    }
+    roxmltree::Document::parse_with_options(
+        xml,
+        roxmltree::ParsingOptions {
+            allow_dtd,
+            nodes_limit: MAX_XML_NODES,
+            entity_resolver: None,
+        },
+    )
+    .map_err(|error| match error {
+        roxmltree::Error::NodesLimitReached => {
+            ImportLimitExceeded("EPUB XML exceeds the node limit").into()
+        }
+        other => anyhow::Error::new(other),
+    })
+}
+
+/// Guard NCX internal DTD subsets against entity expansion bombs while keeping
+/// normal EPUB 2 external PUBLIC DOCTYPEs and small internal entities working.
+fn admit_ncx_dtd(xml: &str) -> Result<()> {
+    if !xml.contains("<!ENTITY") {
+        return Ok(());
+    }
+    let Some(doctype_start) = xml.find("<!DOCTYPE") else {
+        return Ok(());
+    };
+    let rest = &xml[doctype_start..];
+    let Some(subset_open) = rest.find('[') else {
+        return Ok(());
+    };
+    let subset_rest = &rest[subset_open + 1..];
+    let Some(subset_close) = subset_rest.find("]>") else {
+        return Err(ImportLimitExceeded("EPUB NCX DTD internal subset is unbounded").into());
+    };
+    if subset_close > MAX_NCX_INTERNAL_SUBSET_BYTES {
+        return Err(
+            ImportLimitExceeded("EPUB NCX DTD internal subset exceeds the 64 KiB limit").into(),
+        );
+    }
+    let subset = &subset_rest[..subset_close];
+    let entity_decls = subset.matches("<!ENTITY").count();
+    if entity_decls > MAX_NCX_ENTITY_DECLS {
+        return Err(ImportLimitExceeded("EPUB NCX declares too many entities").into());
+    }
+    let body = &subset_rest[subset_close + 2..];
+    let amp_count = body.bytes().filter(|&b| b == b'&').count();
+    if amp_count > MAX_NCX_ENTITY_REFS
+        || subset_close
+            .checked_mul(amp_count)
+            .is_none_or(|bound| bound > MAX_NCX_ENTITY_EXPANSION_BOUND)
+    {
+        return Err(ImportLimitExceeded("EPUB NCX entity expansion exceeds its allowance").into());
+    }
+    Ok(())
+}
+
 fn nav_titles(
     html: &str,
     nav_path: &str,
     budget: &mut RetainedBudget,
 ) -> Result<HashMap<String, String>> {
-    nav_titles_with_work(html, nav_path, budget, &mut nav_work::Budget::new())
-}
-
-fn nav_titles_with_work(
-    html: &str,
-    nav_path: &str,
-    budget: &mut RetainedBudget,
-    work: &mut nav_work::Budget,
-) -> Result<HashMap<String, String>> {
     let document = Html::parse_document(html);
-    // The locked selector walks ancestors for every candidate. A forest
-    // projection carries nav ancestry once, preserves tree.nodes() order,
-    // and prepays every label before any repeated subtree traversal or copy.
-    let projection = nav_work::Projection::new_with_work(&document, nav_path, budget, work)?;
-    let temporary_bytes = projection.metadata_bytes();
-    let result = (|| -> Result<HashMap<String, String>> {
-        let mut titles = HashMap::new();
-        for anchor in projection.candidates() {
-            let Some(href) = anchor.value().attr("href") else {
-                continue;
-            };
-            let path = match resolve_href(nav_path, href) {
-                Ok(path) => path,
-                Err(error) if error.downcast_ref::<ImportLimitExceeded>().is_some() => {
-                    return Err(error);
+    let mut titles = HashMap::new();
+    let mut stack = vec![(document.root_element(), false)];
+    let mut visits = 0usize;
+    while let Some((element, nav_ancestor)) = stack.pop() {
+        visits += 1;
+        if visits > MAX_HTML_VISITS {
+            return Err(
+                ImportLimitExceeded("HTML navigation traversal exceeds its visit limit").into(),
+            );
+        }
+        let name = element.value().name();
+        if nav_ancestor && name == "a" {
+            if let Some(href) = element.value().attr("href") {
+                let path = match resolve_href(nav_path, href) {
+                    Ok(path) => path,
+                    Err(error) if error.downcast_ref::<ImportLimitExceeded>().is_some() => {
+                        return Err(error);
+                    }
+                    Err(_) => String::new(),
+                };
+                if !path.is_empty() && !titles.contains_key(&path) {
+                    if titles.len() >= MAX_ENTRIES {
+                        return Err(
+                            ImportLimitExceeded("EPUB navigation exceeds the entry limit").into(),
+                        );
+                    }
+                    let mut title = String::new();
+                    append_element(element, &mut title, MAX_TITLE_BYTES)?;
+                    let title = compact_whitespace(&title);
+                    if !title.is_empty() {
+                        budget.strings(
+                            &[&path, &title],
+                            2 * std::mem::size_of::<(String, String)>(),
+                        )?;
+                        titles.entry(path).or_insert(title);
+                    }
                 }
-                Err(_) => continue,
-            };
-            if titles.contains_key(&path) {
-                continue;
-            }
-            let mut title = String::new();
-            append_element_with_observer(
-                anchor,
-                &mut title,
-                MAX_TITLE_BYTES,
-                || nav_work::observe_label_visit(),
-                || nav_work::observe_label_child_inspection(),
-            )?;
-            nav_work::observe_label_copy(title.len());
-            let title = compact_whitespace(&title);
-            if !title.is_empty() {
-                budget.strings(
-                    &[&path, &title],
-                    2 * std::mem::size_of::<(String, String)>(),
-                )?;
-                titles.entry(path).or_insert(title);
-                nav_work::observe_title();
             }
         }
-        Ok(titles)
-    })();
-    // Only the projection and fixed temporary scratch were reserved here.
-    // Retained title charges and admitted work never receive this refund.
-    drop(projection);
-    budget.used -= temporary_bytes;
-    result
+        let child_nav = nav_ancestor || name == "nav";
+        for child in element.children().rev().filter_map(ElementRef::wrap) {
+            stack.push((child, child_nav));
+        }
+    }
+    Ok(titles)
 }
 
 #[derive(Clone, Copy)]
@@ -1025,7 +1062,6 @@ fn ncx_node_index(id: roxmltree::NodeId) -> Result<usize> {
     usize::try_from(id.get()).context("NCX node identity exceeds the platform range")
 }
 
-#[cfg(test)]
 fn ncx_titles(
     xml: &str,
     ncx_path: &str,
@@ -1038,58 +1074,14 @@ fn ncx_titles(
     ncx_titles_with_limits(xml, ncx_path, budget, limits)
 }
 
-#[cfg(test)]
 fn ncx_titles_with_limits(
     xml: &str,
     ncx_path: &str,
     budget: &mut RetainedBudget,
     limits: NcxWorkLimits,
 ) -> Result<HashMap<String, String>> {
-    ncx_titles_with_limits_and_xml_budget(
-        xml,
-        ncx_path,
-        budget,
-        limits,
-        &mut xml_work::Budget::new(),
-    )
-}
-
-fn ncx_titles_with_xml_budget(
-    xml: &str,
-    ncx_path: &str,
-    budget: &mut RetainedBudget,
-    xml_budget: &mut xml_work::Budget,
-) -> Result<HashMap<String, String>> {
-    #[cfg(test)]
-    let limits = ncx_work_tests::configured_limits().unwrap_or_default();
-    #[cfg(not(test))]
-    let limits = NcxWorkLimits::default();
-    ncx_titles_with_limits_and_xml_budget(xml, ncx_path, budget, limits, xml_budget)
-}
-
-fn ncx_titles_with_limits_and_xml_budget(
-    xml: &str,
-    ncx_path: &str,
-    budget: &mut RetainedBudget,
-    limits: NcxWorkLimits,
-    xml_budget: &mut xml_work::Budget,
-) -> Result<HashMap<String, String>> {
-    let input = xml_budget.input(xml, xml_work::Kind::Ncx)?;
-    let admitted = ncx_entities::preflight(xml, budget)?;
-    xml_budget.fields(input, admitted.fields)?;
-    xml_work::observe_dom(xml_work::Kind::Ncx);
-    #[cfg(test)]
-    ncx_entity_budget_tests::observe_dom_parse();
     // EPUB 2 NCX commonly declares an external DTD. No external entity resolver is installed.
-    let document = roxmltree::Document::parse_with_options(
-        xml,
-        roxmltree::ParsingOptions {
-            allow_dtd: true,
-            nodes_limit: MAX_NCX_NODES,
-            entity_resolver: None,
-        },
-    )
-    .context("parse EPUB NCX navigation")?;
+    let document = parse_bounded_xml(xml, true).context("parse EPUB NCX navigation")?;
     let nodes = document.descendants().len();
     let projection_bytes = nodes
         .checked_mul(std::mem::size_of::<NcxFirstText<'_>>())
@@ -1187,8 +1179,6 @@ fn ncx_titles_with_limits_and_xml_budget(
                 )?;
                 #[cfg(test)]
                 ncx_work_tests::observe_label_copy(bounded_label.len());
-                #[cfg(test)]
-                ncx_entity_budget_tests::observe_navigation_copy(bounded_label.len());
                 let label = compact_whitespace(&bounded_label);
                 if !label.is_empty() {
                     budget.strings(
@@ -1209,22 +1199,7 @@ fn ncx_titles_with_limits_and_xml_budget(
     result
 }
 
-#[cfg(test)]
 fn extract_html(html: &str, need_heading: bool) -> Result<(String, Option<String>)> {
-    extract_html_with_work(
-        html,
-        need_heading,
-        &mut RetainedBudget::new(),
-        &mut nav_work::Budget::new(),
-    )
-}
-
-fn extract_html_with_work(
-    html: &str,
-    need_heading: bool,
-    retained: &mut RetainedBudget,
-    work: &mut nav_work::Budget,
-) -> Result<(String, Option<String>)> {
     let document = Html::parse_document(html);
     let selector = Selector::parse("body").expect("constant selector");
     let body = document
@@ -1256,12 +1231,33 @@ fn extract_html_with_work(
     if !need_heading {
         return Ok((normalized, None));
     }
-    let found_heading = nav_work::heading_title(body, retained, work)?;
+    let found_heading = first_heading_title(body)?;
     Ok((normalized, found_heading))
 }
 
-fn append_element(element: ElementRef<'_>, output: &mut String, maximum: usize) -> Result<()> {
-    append_element_with_observer(element, output, maximum, || {}, || {})
+fn first_heading_title(body: ElementRef<'_>) -> Result<Option<String>> {
+    let mut stack = vec![body];
+    let mut visits = 0usize;
+    while let Some(element) = stack.pop() {
+        visits += 1;
+        if visits > MAX_HTML_VISITS {
+            return Err(
+                ImportLimitExceeded("HTML heading traversal exceeds its visit limit").into(),
+            );
+        }
+        if matches!(element.value().name(), "h1" | "h2" | "h3") {
+            let mut title = String::new();
+            append_element(element, &mut title, MAX_TITLE_BYTES)?;
+            let title = compact_whitespace(&title);
+            if !title.is_empty() {
+                return Ok(Some(title));
+            }
+        }
+        for child in element.children().rev().filter_map(ElementRef::wrap) {
+            stack.push(child);
+        }
+    }
+    Ok(None)
 }
 
 fn append_element_suppressed(element: ElementRef<'_>) -> bool {
@@ -1315,13 +1311,7 @@ enum AppendElementWork<'a> {
     Space(char),
 }
 
-fn append_element_with_observer(
-    element: ElementRef<'_>,
-    output: &mut String,
-    maximum: usize,
-    mut visit: impl FnMut(),
-    mut inspect_child: impl FnMut(),
-) -> Result<()> {
+fn append_element(element: ElementRef<'_>, output: &mut String, maximum: usize) -> Result<()> {
     let limit_message = if maximum == MAX_TITLE_BYTES {
         "import title exceeds the 16 KiB limit"
     } else {
@@ -1329,7 +1319,6 @@ fn append_element_with_observer(
     };
     let mut pending = vec![AppendElementWork::Element(element)];
     while let Some(work) = pending.pop() {
-        visit();
         let element = match work {
             AppendElementWork::Text(text) => {
                 append_limited(output, text, maximum, limit_message)?;
@@ -1363,7 +1352,6 @@ fn append_element_with_observer(
             pending.push(AppendElementWork::Space(space));
         }
         for child in element.children().rev() {
-            inspect_child();
             if let Some(text) = child.value().as_text() {
                 pending.push(AppendElementWork::Text(text));
             } else if let Some(child) = ElementRef::wrap(child) {
@@ -1559,24 +1547,8 @@ mod deep_tests;
 mod zip_work_tests;
 
 #[cfg(test)]
-#[path = "import_ncx_entity_budget_tests.rs"]
-mod ncx_entity_budget_tests;
-
-#[cfg(test)]
-#[path = "import_xml_work_tests.rs"]
-mod xml_work_tests;
-
-#[cfg(test)]
 #[path = "import_ncx_work_tests.rs"]
 mod ncx_work_tests;
-
-#[cfg(test)]
-#[path = "import_nav_work_tests.rs"]
-mod nav_work_tests;
-
-#[cfg(test)]
-#[path = "import_heading_work_tests.rs"]
-mod heading_work_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2341,6 +2313,35 @@ mod tests {
         )?;
         assert_eq!(import_file(&path)?.chapters.len(), 2);
         fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_xml_rejects_excessive_attributes_and_ncx_entity_bombs_without_fallback() -> Result<()>
+    {
+        let many_attrs = format!(
+            "<root {}/>",
+            (0..=MAX_XML_ATTRIBUTES)
+                .map(|i| format!("a{i}=\"1\""))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        let err = parse_bounded_xml(&many_attrs, false).unwrap_err();
+        assert!(err.downcast_ref::<ImportLimitExceeded>().is_some());
+
+        // Normal EPUB 2 external PUBLIC DOCTYPE and tiny internal entities remain accepted.
+        let benign_ncx = r#"<!DOCTYPE ncx PUBLIC "-//NISO//DTD ncx 2005-1//EN" "http://www.daisy.org/z3986/2005/ncx-2005-1.dtd" [<!ENTITY ch "Chapter">]><ncx><navMap><navPoint><navLabel><text>&ch; One</text></navLabel><content src="c1.xhtml"/></navPoint></navMap></ncx>"#;
+        let titles = ncx_titles(benign_ncx, "OEBPS/toc.ncx", &mut RetainedBudget::new())?;
+        assert_eq!(titles.get("OEBPS/c1.xhtml").map(String::as_str), Some("Chapter One"));
+
+        // Repeated entity expansion bomb is rejected as ImportLimitExceeded (aborts import).
+        let payload = "x".repeat(4096);
+        let refs = "&big;".repeat(2500);
+        let bomb_ncx = format!(
+            r#"<!DOCTYPE ncx [<!ENTITY big "{payload}">]><ncx><navMap><navPoint><navLabel><text>{refs}</text></navLabel><content src="c1.xhtml"/></navPoint></navMap></ncx>"#
+        );
+        let err = ncx_titles(&bomb_ncx, "OEBPS/toc.ncx", &mut RetainedBudget::new()).unwrap_err();
+        assert!(err.downcast_ref::<ImportLimitExceeded>().is_some());
         Ok(())
     }
 }

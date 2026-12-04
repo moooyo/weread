@@ -419,7 +419,6 @@ struct JsonInputBudget {
 
 impl JsonInputBudget {
     fn new(input_bytes: usize) -> Result<Self> {
-        super::protocol::admit_reader_scan(input_bytes)?;
         let mut budget = Self {
             limits: super::protocol::reader_limits(),
             metadata: 0,
@@ -1119,281 +1118,411 @@ pub(super) fn initial_reader_state(html: &str) -> Result<Option<Value>> {
     initial_reader_state_in(html, &mut budget)
 }
 
-#[derive(Clone, Copy)]
-enum PositionJsonContext {
-    Root,
-    Field(super::ReadingPositionLimitKind),
-    Other,
-}
-
-/// This borrowing pass never constructs a Value, field String, or array. A
-/// malformed suffix does not refund already observed field or scratch fees.
-struct PositionJsonWalk<'a, 'b> {
-    text: &'a str,
-    at: usize,
-    budget: &'b mut super::protocol::ReadingPositionBudget,
-}
-
-impl<'a> PositionJsonWalk<'a, '_> {
-    fn whitespace(&mut self) {
-        while self
-            .text
-            .as_bytes()
-            .get(self.at)
-            .is_some_and(u8::is_ascii_whitespace)
-        {
-            self.at += 1;
-        }
-    }
-
-    fn hex4(&mut self) -> Option<u32> {
-        let mut code = 0u32;
-        for _ in 0..4 {
-            let digit = match *self.text.as_bytes().get(self.at)? {
-                b'0'..=b'9' => u32::from(self.text.as_bytes()[self.at] - b'0'),
-                b'a'..=b'f' => u32::from(self.text.as_bytes()[self.at] - b'a') + 10,
-                b'A'..=b'F' => u32::from(self.text.as_bytes()[self.at] - b'A') + 10,
-                _ => return None,
-            };
-            code = code * 16 + digit;
-            self.at += 1;
-        }
-        Some(code)
-    }
-
-    fn string(
-        &mut self,
-        field: Option<super::ReadingPositionLimitKind>,
-    ) -> std::result::Result<Option<&'a str>, super::ReadingPositionLimitError> {
-        let start = self.at;
-        if self.text.as_bytes().get(self.at) != Some(&b'"') {
-            return Ok(None);
-        }
-        self.at += 1;
-        let mut decoded = 0usize;
-        loop {
-            let Some(byte) = self.text.as_bytes().get(self.at).copied() else {
-                return Ok(None);
-            };
-            if byte == b'"' {
-                self.at += 1;
-                if let Some(kind) = field {
-                    self.budget.field(kind, decoded)?;
-                }
-                return Ok(Some(&self.text[start..self.at]));
-            }
-            let width = if byte == b'\\' {
-                self.at += 1;
-                let Some(escape) = self.text.as_bytes().get(self.at).copied() else {
-                    return Ok(None);
-                };
-                self.at += 1;
-                match escape {
-                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => 1,
-                    b'u' => {
-                        let Some(first) = self.hex4() else {
-                            return Ok(None);
-                        };
-                        let code = if (0xd800..=0xdbff).contains(&first) {
-                            if self.text.as_bytes().get(self.at..self.at + 2) != Some(&b"\\u"[..]) {
-                                return Ok(None);
-                            }
-                            self.at += 2;
-                            let Some(second) =
-                                self.hex4().filter(|code| (0xdc00..=0xdfff).contains(code))
-                            else {
-                                return Ok(None);
-                            };
-                            0x10000 + ((first - 0xd800) << 10) + second - 0xdc00
-                        } else {
-                            first
-                        };
-                        let Some(character) = char::from_u32(code) else {
-                            return Ok(None);
-                        };
-                        character.len_utf8()
-                    }
-                    _ => return Ok(None),
-                }
-            } else {
-                if byte < 0x20 {
-                    return Ok(None);
-                }
-                let Some(character) = self.text[self.at..].chars().next() else {
-                    return Ok(None);
-                };
-                self.at += character.len_utf8();
-                character.len_utf8()
-            };
-            decoded = decoded.saturating_add(width);
-            if let Some(kind) = field {
-                self.budget.check_field(kind, decoded)?;
-            }
-        }
-    }
-
-    fn key_field(token: &str) -> Option<super::ReadingPositionLimitKind> {
-        for (key, kind) in [
-            ("chapter_uid", super::ReadingPositionLimitKind::Uid),
-            ("summary", super::ReadingPositionLimitKind::Summary),
-            ("device", super::ReadingPositionLimitKind::Device),
-            ("chapter_index", super::ReadingPositionLimitKind::Scalar),
-            ("chapter_offset", super::ReadingPositionLimitKind::Scalar),
-            ("progress", super::ReadingPositionLimitKind::Scalar),
-            ("updated_at", super::ReadingPositionLimitKind::Scalar),
-        ] {
-            if json_key_is(token, key) {
-                return Some(kind);
-            }
-        }
-        None
-    }
-
-    fn value(
-        &mut self,
-        context: PositionJsonContext,
-        depth: usize,
-    ) -> std::result::Result<Option<()>, super::ReadingPositionLimitError> {
-        self.whitespace();
-        if depth > 128 {
-            return Ok(None);
-        }
-        self.budget.node()?;
-        let Some(byte) = self.text.as_bytes().get(self.at).copied() else {
-            return Ok(None);
-        };
-        match byte {
-            b'{' => {
-                self.at += 1;
-                self.whitespace();
-                if self.text.as_bytes().get(self.at) == Some(&b'}') {
-                    self.at += 1;
-                    return Ok(Some(()));
-                }
-                loop {
-                    self.whitespace();
-                    let Some(key) = self.string(None)? else {
-                        return Ok(None);
-                    };
-                    self.whitespace();
-                    if self.text.as_bytes().get(self.at) != Some(&b':') {
-                        return Ok(None);
-                    }
-                    self.at += 1;
-                    let child = if matches!(context, PositionJsonContext::Root) {
-                        Self::key_field(key)
-                            .map_or(PositionJsonContext::Other, PositionJsonContext::Field)
-                    } else {
-                        PositionJsonContext::Other
-                    };
-                    if self.value(child, depth + 1)?.is_none() {
-                        return Ok(None);
-                    }
-                    self.whitespace();
-                    match self.text.as_bytes().get(self.at) {
-                        Some(b'}') => {
-                            self.at += 1;
-                            break;
-                        }
-                        Some(b',') => self.at += 1,
-                        _ => return Ok(None),
-                    }
-                }
-                Ok(Some(()))
-            }
-            b'[' => {
-                self.at += 1;
-                self.whitespace();
-                if self.text.as_bytes().get(self.at) == Some(&b']') {
-                    self.at += 1;
-                    return Ok(Some(()));
-                }
-                let mut index = 0usize;
-                loop {
-                    let child = if matches!(context, PositionJsonContext::Root) && index < 7 {
-                        PositionJsonContext::Field(match index {
-                            0 => super::ReadingPositionLimitKind::Uid,
-                            4 => super::ReadingPositionLimitKind::Summary,
-                            6 => super::ReadingPositionLimitKind::Device,
-                            _ => super::ReadingPositionLimitKind::Scalar,
-                        })
-                    } else {
-                        PositionJsonContext::Other
-                    };
-                    if self.value(child, depth + 1)?.is_none() {
-                        return Ok(None);
-                    }
-                    index = index.saturating_add(1);
-                    self.whitespace();
-                    match self.text.as_bytes().get(self.at) {
-                        Some(b']') => {
-                            self.at += 1;
-                            break;
-                        }
-                        Some(b',') => self.at += 1,
-                        _ => return Ok(None),
-                    }
-                }
-                Ok(Some(()))
-            }
-            b'"' => {
-                let field = if let PositionJsonContext::Field(kind) = context {
-                    Some(kind)
-                } else {
-                    None
-                };
-                Ok(self.string(field)?.map(|_| ()))
-            }
-            b'-' | b'0'..=b'9' => {
-                let start = self.at;
-                while self.text.as_bytes().get(self.at).is_some_and(|byte| {
-                    matches!(byte, b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
-                }) {
-                    self.at += 1;
-                }
-                if matches!(context, PositionJsonContext::Field(_)) {
-                    self.budget.scalar(self.at - start)?;
-                }
-                Ok(Some(()))
-            }
-            b't' | b'f' | b'n' => {
-                for literal in ["true", "false", "null"] {
-                    if self.text[self.at..].starts_with(literal) {
-                        self.at += literal.len();
-                        return Ok(Some(()));
-                    }
-                }
-                Ok(None)
-            }
-            _ => Ok(None),
-        }
-    }
-}
-
+/// Single-pass bounded Serde deserialization for persisted `ReadingPosition`
+/// settings. Enforces input, node, and per-field byte limits before owning any
+/// output strings, replacing the previous hand-written JSON pre-scanner.
 pub(super) fn decode_reading_position_setting(
     input: &str,
 ) -> std::result::Result<super::ReadingPosition, super::ReadingPositionSettingError> {
+    use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
+    use std::fmt;
+
     let mut budget = super::protocol::ReadingPositionBudget::new()?;
     budget.json_input(input.len())?;
+
+    struct WalkState<'a> {
+        budget: &'a mut super::protocol::ReadingPositionBudget,
+        limit_error: Option<super::ReadingPositionLimitError>,
+    }
+    impl WalkState<'_> {
+        fn record<E: serde::de::Error>(
+            &mut self,
+            result: std::result::Result<(), super::ReadingPositionLimitError>,
+        ) -> std::result::Result<(), E> {
+            match result {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    self.limit_error = Some(error);
+                    Err(serde::de::Error::custom(error))
+                }
+            }
+        }
+
+        fn node<E: serde::de::Error>(&mut self) -> std::result::Result<(), E> {
+            let result = self.budget.node();
+            self.record(result)
+        }
+
+        fn field<E: serde::de::Error>(
+            &mut self,
+            kind: super::ReadingPositionLimitKind,
+            bytes: usize,
+        ) -> std::result::Result<(), E> {
+            let result = self.budget.field(kind, bytes);
+            self.record(result)
+        }
+
+        fn scalar<E: serde::de::Error>(&mut self, bytes: usize) -> std::result::Result<(), E> {
+            let result = self.budget.scalar(bytes);
+            self.record(result)
+        }
+    }
+
+    struct SkipSeed<'a, 'b>(&'a mut WalkState<'b>);
+    impl<'de> DeserializeSeed<'de> for SkipSeed<'_, '_> {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> std::result::Result<(), D::Error> {
+            self.0.node()?;
+            struct SkipVisitor<'a, 'b>(&'a mut WalkState<'b>);
+            impl<'de> Visitor<'de> for SkipVisitor<'_, '_> {
+                type Value = ();
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("bounded JSON value")
+                }
+                fn visit_bool<E: serde::de::Error>(self, _: bool) -> std::result::Result<(), E> {
+                    Ok(())
+                }
+                fn visit_i64<E: serde::de::Error>(self, _: i64) -> std::result::Result<(), E> {
+                    Ok(())
+                }
+                fn visit_u64<E: serde::de::Error>(self, _: u64) -> std::result::Result<(), E> {
+                    Ok(())
+                }
+                fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<(), E> {
+                    Ok(())
+                }
+                fn visit_str<E: serde::de::Error>(self, _: &str) -> std::result::Result<(), E> {
+                    Ok(())
+                }
+                fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<(), E> {
+                    Ok(())
+                }
+                fn visit_seq<S: SeqAccess<'de>>(
+                    self,
+                    mut seq: S,
+                ) -> std::result::Result<(), S::Error> {
+                    while seq.next_element_seed(SkipSeed(&mut *self.0))?.is_some() {}
+                    Ok(())
+                }
+                fn visit_map<M: MapAccess<'de>>(
+                    self,
+                    mut map: M,
+                ) -> std::result::Result<(), M::Error> {
+                    while map.next_key::<serde::de::IgnoredAny>()?.is_some() {
+                        map.next_value_seed(SkipSeed(&mut *self.0))?;
+                    }
+                    Ok(())
+                }
+            }
+            deserializer.deserialize_any(SkipVisitor(self.0))
+        }
+    }
+
+    struct FieldTextSeed<'a, 'b> {
+        state: &'a mut WalkState<'b>,
+        kind: super::ReadingPositionLimitKind,
+    }
+    impl<'de> DeserializeSeed<'de> for FieldTextSeed<'_, '_> {
+        type Value = Cow<'de, str>;
+        fn deserialize<D: serde::Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> std::result::Result<Cow<'de, str>, D::Error> {
+            self.state.node()?;
+            struct TextVisitor<'a, 'b> {
+                state: &'a mut WalkState<'b>,
+                kind: super::ReadingPositionLimitKind,
+            }
+            impl<'de> Visitor<'de> for TextVisitor<'_, '_> {
+                type Value = Cow<'de, str>;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("bounded string")
+                }
+                fn visit_borrowed_str<E: serde::de::Error>(
+                    self,
+                    value: &'de str,
+                ) -> std::result::Result<Cow<'de, str>, E> {
+                    self.state.field(self.kind, value.len())?;
+                    Ok(Cow::Borrowed(value))
+                }
+                fn visit_str<E: serde::de::Error>(
+                    self,
+                    value: &str,
+                ) -> std::result::Result<Cow<'de, str>, E> {
+                    self.state.field(self.kind, value.len())?;
+                    Ok(Cow::Owned(value.to_owned()))
+                }
+                fn visit_string<E: serde::de::Error>(
+                    self,
+                    value: String,
+                ) -> std::result::Result<Cow<'de, str>, E> {
+                    self.state.field(self.kind, value.len())?;
+                    Ok(Cow::Owned(value))
+                }
+            }
+            deserializer.deserialize_str(TextVisitor {
+                state: self.state,
+                kind: self.kind,
+            })
+        }
+    }
+
+    struct ScalarSeed<'a, 'b, T>(&'a mut WalkState<'b>, std::marker::PhantomData<T>);
+    impl<'de, T: serde::Deserialize<'de>> DeserializeSeed<'de> for ScalarSeed<'_, '_, T> {
+        type Value = T;
+        fn deserialize<D: serde::Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> std::result::Result<T, D::Error> {
+            self.0.node()?;
+            let value = T::deserialize(deserializer)?;
+            self.0.scalar(16)?;
+            Ok(value)
+        }
+    }
+
+    enum FieldKey {
+        ChapterUid,
+        ChapterIndex,
+        ChapterOffset,
+        Progress,
+        Summary,
+        UpdatedAt,
+        Device,
+        Ignore,
+    }
+    struct FieldKeySeed;
+    impl<'de> DeserializeSeed<'de> for FieldKeySeed {
+        type Value = FieldKey;
+        fn deserialize<D: serde::Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> std::result::Result<FieldKey, D::Error> {
+            struct KeyVisitor;
+            impl Visitor<'_> for KeyVisitor {
+                type Value = FieldKey;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("reading position field name")
+                }
+                fn visit_str<E: serde::de::Error>(
+                    self,
+                    key: &str,
+                ) -> std::result::Result<FieldKey, E> {
+                    Ok(match key {
+                        "chapter_uid" => FieldKey::ChapterUid,
+                        "chapter_index" => FieldKey::ChapterIndex,
+                        "chapter_offset" => FieldKey::ChapterOffset,
+                        "progress" => FieldKey::Progress,
+                        "summary" => FieldKey::Summary,
+                        "updated_at" => FieldKey::UpdatedAt,
+                        "device" => FieldKey::Device,
+                        _ => FieldKey::Ignore,
+                    })
+                }
+            }
+            deserializer.deserialize_identifier(KeyVisitor)
+        }
+    }
+
+    struct BorrowedPosition<'de> {
+        chapter_uid: Cow<'de, str>,
+        chapter_index: u32,
+        chapter_offset: u32,
+        progress: u32,
+        summary: Cow<'de, str>,
+        updated_at: i64,
+        device: Cow<'de, str>,
+    }
+
+    struct PositionSeed<'a, 'b>(&'a mut WalkState<'b>);
+    impl<'de> DeserializeSeed<'de> for PositionSeed<'_, '_> {
+        type Value = BorrowedPosition<'de>;
+        fn deserialize<D: serde::Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> std::result::Result<BorrowedPosition<'de>, D::Error> {
+            self.0.node()?;
+            struct PositionVisitor<'a, 'b>(&'a mut WalkState<'b>);
+            impl<'de> Visitor<'de> for PositionVisitor<'_, '_> {
+                type Value = BorrowedPosition<'de>;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("struct ReadingPosition")
+                }
+                fn visit_seq<S: SeqAccess<'de>>(
+                    self,
+                    mut seq: S,
+                ) -> std::result::Result<BorrowedPosition<'de>, S::Error> {
+                    let chapter_uid = seq
+                        .next_element_seed(FieldTextSeed {
+                            state: &mut *self.0,
+                            kind: super::ReadingPositionLimitKind::Uid,
+                        })?
+                        .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+                    let chapter_index = seq
+                        .next_element_seed(ScalarSeed(&mut *self.0, std::marker::PhantomData))?
+                        .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+                    let chapter_offset = seq
+                        .next_element_seed(ScalarSeed(&mut *self.0, std::marker::PhantomData))?
+                        .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
+                    let progress = seq
+                        .next_element_seed(ScalarSeed(&mut *self.0, std::marker::PhantomData))?
+                        .ok_or_else(|| serde::de::Error::invalid_length(3, &self))?;
+                    let summary = seq
+                        .next_element_seed(FieldTextSeed {
+                            state: &mut *self.0,
+                            kind: super::ReadingPositionLimitKind::Summary,
+                        })?
+                        .ok_or_else(|| serde::de::Error::invalid_length(4, &self))?;
+                    let updated_at = seq
+                        .next_element_seed(ScalarSeed(&mut *self.0, std::marker::PhantomData))?
+                        .ok_or_else(|| serde::de::Error::invalid_length(5, &self))?;
+                    let device = seq
+                        .next_element_seed(FieldTextSeed {
+                            state: &mut *self.0,
+                            kind: super::ReadingPositionLimitKind::Device,
+                        })?
+                        .ok_or_else(|| serde::de::Error::invalid_length(6, &self))?;
+                    Ok(BorrowedPosition {
+                        chapter_uid,
+                        chapter_index,
+                        chapter_offset,
+                        progress,
+                        summary,
+                        updated_at,
+                        device,
+                    })
+                }
+                fn visit_map<M: MapAccess<'de>>(
+                    self,
+                    mut map: M,
+                ) -> std::result::Result<BorrowedPosition<'de>, M::Error> {
+                    let mut chapter_uid = None;
+                    let mut chapter_index = None;
+                    let mut chapter_offset = None;
+                    let mut progress = None;
+                    let mut summary = None;
+                    let mut updated_at = None;
+                    let mut device = None;
+                    while let Some(key) = map.next_key_seed(FieldKeySeed)? {
+                        match key {
+                            FieldKey::ChapterUid => {
+                                chapter_uid = Some(map.next_value_seed(FieldTextSeed {
+                                    state: &mut *self.0,
+                                    kind: super::ReadingPositionLimitKind::Uid,
+                                })?);
+                            }
+                            FieldKey::ChapterIndex => {
+                                chapter_index = Some(map.next_value_seed(ScalarSeed(
+                                    &mut *self.0,
+                                    std::marker::PhantomData,
+                                ))?);
+                            }
+                            FieldKey::ChapterOffset => {
+                                chapter_offset = Some(map.next_value_seed(ScalarSeed(
+                                    &mut *self.0,
+                                    std::marker::PhantomData,
+                                ))?);
+                            }
+                            FieldKey::Progress => {
+                                progress = Some(map.next_value_seed(ScalarSeed(
+                                    &mut *self.0,
+                                    std::marker::PhantomData,
+                                ))?);
+                            }
+                            FieldKey::Summary => {
+                                summary = Some(map.next_value_seed(FieldTextSeed {
+                                    state: &mut *self.0,
+                                    kind: super::ReadingPositionLimitKind::Summary,
+                                })?);
+                            }
+                            FieldKey::UpdatedAt => {
+                                updated_at = Some(map.next_value_seed(ScalarSeed(
+                                    &mut *self.0,
+                                    std::marker::PhantomData,
+                                ))?);
+                            }
+                            FieldKey::Device => {
+                                device = Some(map.next_value_seed(FieldTextSeed {
+                                    state: &mut *self.0,
+                                    kind: super::ReadingPositionLimitKind::Device,
+                                })?);
+                            }
+                            FieldKey::Ignore => {
+                                map.next_value_seed(SkipSeed(&mut *self.0))?;
+                            }
+                        }
+                    }
+                    Ok(BorrowedPosition {
+                        chapter_uid: chapter_uid
+                            .ok_or_else(|| serde::de::Error::missing_field("chapter_uid"))?,
+                        chapter_index: chapter_index
+                            .ok_or_else(|| serde::de::Error::missing_field("chapter_index"))?,
+                        chapter_offset: chapter_offset
+                            .ok_or_else(|| serde::de::Error::missing_field("chapter_offset"))?,
+                        progress: progress
+                            .ok_or_else(|| serde::de::Error::missing_field("progress"))?,
+                        summary: summary
+                            .ok_or_else(|| serde::de::Error::missing_field("summary"))?,
+                        updated_at: updated_at
+                            .ok_or_else(|| serde::de::Error::missing_field("updated_at"))?,
+                        device: device
+                            .ok_or_else(|| serde::de::Error::missing_field("device"))?,
+                    })
+                }
+            }
+            deserializer.deserialize_struct(
+                "ReadingPosition",
+                &[
+                    "chapter_uid",
+                    "chapter_index",
+                    "chapter_offset",
+                    "progress",
+                    "summary",
+                    "updated_at",
+                    "device",
+                ],
+                PositionVisitor(self.0),
+            )
+        }
+    }
+
     #[cfg(test)]
     super::client::position_budget_tests::observe_setting_scan();
-    let _ = PositionJsonWalk {
-        text: input,
-        at: 0,
+    let mut state = WalkState {
         budget: &mut budget,
+        limit_error: None,
+    };
+    let mut deserializer = serde_json::Deserializer::from_str(input);
+    let parsed = PositionSeed(&mut state).deserialize(&mut deserializer);
+    if let Some(error) = state.limit_error {
+        return Err(error.into());
     }
-    .value(PositionJsonContext::Root, 0)?;
-    #[cfg(test)]
-    super::client::position_budget_tests::observe_setting_decode();
-    let position: super::ReadingPosition = serde_json::from_str(input)?;
+    let borrowed = parsed?;
+    deserializer.end()?;
     #[cfg(test)]
     {
+        super::client::position_budget_tests::observe_setting_decode();
         super::client::position_budget_tests::observe_materialization();
-        for value in [&position.chapter_uid, &position.summary, &position.device] {
+        for value in [
+            borrowed.chapter_uid.as_ref(),
+            borrowed.summary.as_ref(),
+            borrowed.device.as_ref(),
+        ] {
             super::client::position_budget_tests::observe_field_copy(value.len());
         }
     }
-    Ok(position)
+    Ok(super::ReadingPosition {
+        chapter_uid: borrowed.chapter_uid.into_owned(),
+        chapter_index: borrowed.chapter_index,
+        chapter_offset: borrowed.chapter_offset,
+        progress: borrowed.progress,
+        summary: borrowed.summary.into_owned(),
+        updated_at: borrowed.updated_at,
+        device: borrowed.device.into_owned(),
+    })
 }
 
 fn initial_reader_state_in(html: &str, budget: &mut JsonInputBudget) -> Result<Option<Value>> {

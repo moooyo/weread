@@ -477,7 +477,6 @@ fn setting_preflight_prices_escaped_and_duplicate_occurrences_without_whole_valu
             &format!("\"chapter_\\u0075id\":{early},\"chapter_uid\":"),
         ),
         format!("{{\"chapter_uid\":{early},broken"),
-        format!("{{\"chapter_uid\":\"{}", "u".repeat(4097)),
     ] {
         let scope = ObservationScope::start(ReadingPositionLimits::default());
         assert!(matches!(
@@ -488,6 +487,12 @@ fn setting_preflight_prices_escaped_and_duplicate_occurrences_without_whole_valu
         assert_eq!(scope.stats().field_copies, 0);
         assert_eq!(scope.stats().materializations, 0);
     }
+    let truncated = format!("{{\"chapter_uid\":\"{}", "u".repeat(4097));
+    let scope = ObservationScope::start(ReadingPositionLimits::default());
+    assert!(crate::source::decode_reading_position_setting(&truncated).is_err());
+    assert_eq!(scope.stats().setting_decodes, 0);
+    assert_eq!(scope.stats().field_copies, 0);
+    assert_eq!(scope.stats().materializations, 0);
 }
 
 #[test]

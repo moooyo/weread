@@ -163,27 +163,18 @@ impl LayoutBudget {
         }
     }
 
-    /// One actual scalar inspection or measurement uses four logical work
-    /// bytes. It shares the existing operation ceiling with allocation work.
-    pub(crate) fn scan_step(&self) -> Result<(), LayoutLimitError> {
-        let mut state = locked(&self.state);
-        match checked_allowance(
-            state.usage.allocation_work,
-            4,
-            state.limits.allocation_work,
-            LayoutLimitKind::AllocationWork,
-        ) {
-            Ok(spent) => {
-                state.usage.allocation_work = spent;
-                state.usage.scan_steps += 1;
-                observe(state.usage);
-                Ok(())
-            }
-            Err(error) => {
-                state.usage.rejected += 1;
-                observe(state.usage);
-                Err(error)
-            }
+    /// Hold the budget lock across a tight character-scanning loop so each
+    /// scalar step updates register-local counters instead of locking per char.
+    pub(crate) fn scan(&self) -> LayoutScanner<'_> {
+        let guard = locked(&self.state);
+        let work = guard.usage.allocation_work;
+        let steps = guard.usage.scan_steps;
+        let limit = guard.limits.allocation_work;
+        LayoutScanner {
+            guard,
+            work,
+            steps,
+            limit,
         }
     }
 
@@ -232,6 +223,48 @@ impl LayoutBudget {
                 .expect("A layout formatter retains its refusal"));
         }
         Ok(result.into_parts())
+    }
+}
+
+pub(crate) struct LayoutScanner<'a> {
+    guard: MutexGuard<'a, State>,
+    work: usize,
+    steps: usize,
+    limit: usize,
+}
+
+impl LayoutScanner<'_> {
+    #[inline(always)]
+    pub(crate) fn step(&mut self) -> Result<(), LayoutLimitError> {
+        let next = self.work.wrapping_add(4);
+        if next > self.limit || next < self.work {
+            return self.reject();
+        }
+        self.work = next;
+        self.steps += 1;
+        Ok(())
+    }
+
+    #[cold]
+    fn reject(&mut self) -> Result<(), LayoutLimitError> {
+        self.guard.usage.allocation_work = self.work;
+        self.guard.usage.scan_steps = self.steps;
+        self.guard.usage.rejected += 1;
+        observe(self.guard.usage);
+        Err(LayoutLimitError {
+            kind: LayoutLimitKind::AllocationWork,
+            used: self.work,
+            requested: 4,
+            limit: self.limit,
+        })
+    }
+}
+
+impl Drop for LayoutScanner<'_> {
+    fn drop(&mut self) {
+        self.guard.usage.allocation_work = self.work;
+        self.guard.usage.scan_steps = self.steps;
+        observe(self.guard.usage);
     }
 }
 

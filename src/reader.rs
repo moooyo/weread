@@ -373,10 +373,11 @@ impl TextMetrics {
         font_size: f32,
         budget: &LayoutBudget,
     ) -> Result<f32, LayoutLimitError> {
+        let mut scan = budget.scan();
         let mut previous = None;
         let mut width = 0.0;
         for character in text.chars() {
-            budget.scan_step()?;
+            scan.step()?;
             let kern = previous
                 .map(|left| self.kerning(left, character, font_size))
                 .unwrap_or(0.0);
@@ -1316,12 +1317,15 @@ fn layout_lines_with_indent(
     let mut paragraph_start = 0;
     while paragraph_start < characters.len() {
         let mut paragraph_end = paragraph_start;
-        while paragraph_end < characters.len() {
-            budget.scan_step()?;
-            if matches!(characters[paragraph_end], '\n' | '\r') {
-                break;
+        {
+            let mut scan = budget.scan();
+            while paragraph_end < characters.len() {
+                scan.step()?;
+                if matches!(characters[paragraph_end], '\n' | '\r') {
+                    break;
+                }
+                paragraph_end += 1;
             }
-            paragraph_end += 1;
         }
         let delimiter_end = if paragraph_end < characters.len() {
             if characters[paragraph_end] == '\r' && characters.get(paragraph_end + 1) == Some(&'\n')
@@ -1355,31 +1359,34 @@ fn layout_lines_with_indent(
                 };
                 let available = (layout.width - indent_width).max(layout.font_size);
                 let mut end = start;
-                let mut width = 0.0;
-                let mut previous = None;
-                while end < paragraph_end {
-                    budget.scan_step()?;
-                    let character = characters[end];
-                    let kern = previous
-                        .map(|left| metrics.kerning(left, character, layout.font_size))
-                        .unwrap_or(0.0);
-                    let advance = metrics.advance(character, layout.font_size) + kern;
-                    if end > start && width + advance > available + 0.01 {
-                        break;
+                {
+                    let mut scan = budget.scan();
+                    let mut width = 0.0;
+                    let mut previous = None;
+                    while end < paragraph_end {
+                        scan.step()?;
+                        let character = characters[end];
+                        let kern = previous
+                            .map(|left| metrics.kerning(left, character, layout.font_size))
+                            .unwrap_or(0.0);
+                        let advance = metrics.advance(character, layout.font_size) + kern;
+                        if end > start && width + advance > available + 0.01 {
+                            break;
+                        }
+                        width += advance;
+                        previous = Some(character);
+                        end += 1;
                     }
-                    width += advance;
-                    previous = Some(character);
-                    end += 1;
-                }
-                if end < paragraph_end {
-                    end = legal_break(characters, start, end, paragraph_end, budget)?;
-                }
-                while end < paragraph_end {
-                    budget.scan_step()?;
-                    if !is_zero_width(characters[end]) {
-                        break;
+                    if end < paragraph_end {
+                        end = legal_break(characters, start, end, paragraph_end, &mut scan)?;
                     }
-                    end += 1;
+                    while end < paragraph_end {
+                        scan.step()?;
+                        if !is_zero_width(characters[end]) {
+                            break;
+                        }
+                        end += 1;
+                    }
                 }
                 if end <= start {
                     end = start + 1;
@@ -1627,17 +1634,17 @@ fn legal_break(
     start: usize,
     tentative: usize,
     paragraph_end: usize,
-    budget: &LayoutBudget,
+    scan: &mut layout_budget::LayoutScanner<'_>,
 ) -> Result<usize, LayoutLimitError> {
     let mut end = tentative;
     // Keep a Latin word together when an earlier whitespace break is available.
     if end < paragraph_end {
-        budget.scan_step()?;
+        scan.step()?;
         if characters[end - 1].is_ascii_alphanumeric() {
-            budget.scan_step()?;
+            scan.step()?;
             if characters[end].is_ascii_alphanumeric() {
                 for index in (start + 1..end).rev() {
-                    budget.scan_step()?;
+                    scan.step()?;
                     if characters[index - 1].is_whitespace() {
                         end = index;
                         break;
@@ -1648,10 +1655,10 @@ fn legal_break(
     }
     // Moving the preceding character prevents a prohibited character at line start.
     while end > start + 1 {
-        budget.scan_step()?;
+        scan.step()?;
         let closing = is_closing(characters[end]);
         if !closing {
-            budget.scan_step()?;
+            scan.step()?;
             if !is_opening(characters[end - 1]) {
                 break;
             }
@@ -1659,11 +1666,11 @@ fn legal_break(
         end -= 1;
     }
     if end == start + 1 && end < paragraph_end {
-        budget.scan_step()?;
+        scan.step()?;
         if is_closing(characters[end]) {
             // A pathologically narrow layout must still make progress without stranding punctuation.
             while end < paragraph_end {
-                budget.scan_step()?;
+                scan.step()?;
                 if !is_closing(characters[end]) {
                     break;
                 }

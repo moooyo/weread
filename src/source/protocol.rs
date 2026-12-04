@@ -291,12 +291,6 @@ impl OpaquePrice {
     }
 }
 
-pub(super) fn admit_reader_scan(bytes: usize) -> Result<()> {
-    // Price the assignment, borrowed JSON walk and three possible loose-field
-    // searches. This is logical scanning work, not a total DOM/RSS policy.
-    admit(add(multiply(bytes, 8)?, 512)?, reader_limits().work_bytes)
-}
-
 pub(super) fn admit_reader_script_copy(bytes: usize) -> Result<()> {
     let limits = reader_limits();
     admit(add(multiply(bytes, 4)?, 4096)?, limits.metadata_bytes)?;
