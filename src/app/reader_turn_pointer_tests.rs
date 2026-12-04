@@ -953,6 +953,10 @@ fn inline_illustration_pages_predecode_and_use_route_b_with_hardware_y4_regions(
                 .set_page(img_page_index - 1);
             app.reader.clear_prerendered_frames();
             app.render()?;
+            assert!(
+                app.reader.chapter_cache.as_ref().unwrap().has_images,
+                "chapter_cache.has_images must reflect images on later pages, not only the current page"
+            );
 
             // Stage 1: first prerender poll kicks off background image pre-decode.
             assert!(!app.poll_reader_prerender_next_page());
@@ -1014,6 +1018,28 @@ fn inline_illustration_pages_predecode_and_use_route_b_with_hardware_y4_regions(
                 "Route B return to text page must clear hardware Y4 regions"
             );
             app.on_fast_frame_presented(true)?;
+
+            // Turning into and out of the illustration page without a Route B cached
+            // frame must still publish and clear ReaderModel.images via the fast turn path.
+            app.reader.clear_prerendered_frames();
+            app.render()?;
+            assert!(app.reader.chapter_cache.as_ref().unwrap().has_images);
+            assert_eq!(slint::Model::row_count(&ui.global::<ReaderModel>().get_images()), 0);
+            app.dispatch("reader", "turn", "1")?;
+            assert_eq!(
+                app.reader.paginator.as_ref().unwrap().current_index(),
+                img_page_index
+            );
+            assert!(
+                slint::Model::row_count(&ui.global::<ReaderModel>().get_images()) > 0,
+                "intra-chapter turn onto an illustration page must publish ReaderModel.images"
+            );
+            app.dispatch("reader", "turn", "-1")?;
+            assert_eq!(
+                slint::Model::row_count(&ui.global::<ReaderModel>().get_images()),
+                0,
+                "intra-chapter turn back to a text-only page must clear ReaderModel.images"
+            );
         }
         application.borrow_mut().terminal_shutdown()?;
         ui.hide()?;

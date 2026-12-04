@@ -135,7 +135,7 @@ pub(super) struct ReaderChapterCache {
     next_chapter_index: Option<u32>,
     pub(super) has_annotations: bool,
     pub(super) has_bookmarks: bool,
-    has_images: bool,
+    pub(super) has_images: bool,
 }
 
 pub(super) struct PreloadedChapter {
@@ -2192,7 +2192,11 @@ impl App {
         let view_budget = LayoutBudget::default();
         let _old_view = view_budget.hold(self.retained_layout_metadata()?)?;
         let image_rows = self.prepare_reader_image_rows(&view_budget)?;
-        let chapter_has_images = slint::Model::row_count(&image_rows.rows) > 0;
+        let chapter_has_images = self
+            .reader
+            .paginator
+            .as_ref()
+            .is_some_and(|p| p.pages.iter().any(|page| !page.images.is_empty()));
         let rows = self.build_reader_page_rows(
             chapter.index,
             page,
