@@ -1,4 +1,4 @@
-//! Bounded, SHA-256-verified persistent cache of first-screen vector glyph alpha maps.
+//! Bounded, CRC32-checked persistent cache of first-screen vector glyph alpha maps.
 //!
 //! Pre-populating Slint's thread-local software glyph cache from a single sequential
 //! file avoids cold CFF charstring page faults and outline rasterization on startup.
@@ -10,13 +10,13 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use sha2::{Digest, Sha256};
 
 const MAGIC: &[u8; 4] = b"WRGC";
-const FORMAT_VERSION: u32 = 1;
-const HEADER_LEN: usize = 44; // 4 magic + 4 version + 32 fingerprint + 4 count
+const FORMAT_VERSION: u32 = 2;
+const FINGERPRINT_LEN: usize = 16;
+const HEADER_LEN: usize = 4 + 4 + FINGERPRINT_LEN + 4; // magic + version + fingerprint + count
 const ENTRY_HEADER_LEN: usize = 20; // u8 slot + u8 pad + u16 index + i16 px + u16 gid + i16 left + i16 top + u16 w + u16 h + u32 len
-const FOOTER_LEN: usize = 32; // SHA-256 over header + entries
+const FOOTER_LEN: usize = 4; // IEEE CRC32 over header + entries
 
 pub const MAX_CACHED_ENTRIES: usize = 640;
 pub const MAX_CACHED_ALPHA_BYTES: usize = 512 * 1024;
@@ -26,19 +26,35 @@ const MAX_GLYPH_EDGE: u16 = 512;
 /// Tuple format matching `SoftwareRenderer::load_cached_glyphs` / `snapshot_cached_glyphs`.
 pub type OwnedGlyphRecord = (u8, u16, i16, u16, i16, i16, u16, u16, Vec<u8>);
 
-pub fn compute_fingerprint(font_digests: &str, profile: &str, scale_factor: f32) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(MAGIC);
-    hasher.update(FORMAT_VERSION.to_le_bytes());
-    hasher.update((font_digests.len() as u64).to_le_bytes());
-    hasher.update(font_digests.as_bytes());
-    hasher.update((profile.len() as u64).to_le_bytes());
-    hasher.update(profile.as_bytes());
-    hasher.update(scale_factor.to_bits().to_le_bytes());
-    hasher.finalize().into()
+fn fnv1a_128_update(mut hash: u128, bytes: &[u8]) -> u128 {
+    const PRIME: u128 = 0x00000000_01000000_00000000_0000013b;
+    for &byte in bytes {
+        hash ^= u128::from(byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
 }
 
-pub fn encode_glyph_cache(fingerprint: &[u8; 32], entries: &[OwnedGlyphRecord]) -> Result<Vec<u8>> {
+fn crc32_checksum(bytes: &[u8]) -> [u8; 4] {
+    let mut crc = flate2::Crc::new();
+    crc.update(bytes);
+    crc.sum().to_le_bytes()
+}
+
+pub fn compute_fingerprint(font_digests: &str, profile: &str, scale_factor: f32) -> [u8; 16] {
+    const OFFSET_BASIS: u128 = 0x6c62272e_07bb0142_62b82175_6295c58d;
+    let mut hash = OFFSET_BASIS;
+    hash = fnv1a_128_update(hash, MAGIC);
+    hash = fnv1a_128_update(hash, &FORMAT_VERSION.to_le_bytes());
+    hash = fnv1a_128_update(hash, &(font_digests.len() as u64).to_le_bytes());
+    hash = fnv1a_128_update(hash, font_digests.as_bytes());
+    hash = fnv1a_128_update(hash, &(profile.len() as u64).to_le_bytes());
+    hash = fnv1a_128_update(hash, profile.as_bytes());
+    hash = fnv1a_128_update(hash, &scale_factor.to_bits().to_le_bytes());
+    hash.to_le_bytes()
+}
+
+pub fn encode_glyph_cache(fingerprint: &[u8; 16], entries: &[OwnedGlyphRecord]) -> Result<Vec<u8>> {
     ensure!(
         entries.len() <= MAX_CACHED_ENTRIES,
         "glyph cache entry count exceeds limit"
@@ -89,14 +105,14 @@ pub fn encode_glyph_cache(fingerprint: &[u8; 32], entries: &[OwnedGlyphRecord]) 
         out.extend_from_slice(&(alpha.len() as u32).to_le_bytes());
         out.extend_from_slice(alpha);
     }
-    let digest: [u8; 32] = Sha256::digest(&out).into();
-    out.extend_from_slice(&digest);
+    let checksum = crc32_checksum(&out);
+    out.extend_from_slice(&checksum);
     Ok(out)
 }
 
 pub fn decode_glyph_cache<'a>(
     bytes: &'a [u8],
-    expected_fingerprint: &[u8; 32],
+    expected_fingerprint: &[u8; 16],
     slot_count: usize,
 ) -> Option<Vec<(u8, u16, i16, u16, i16, i16, u16, u16, &'a [u8])>> {
     if bytes.len() < HEADER_LEN + FOOTER_LEN || bytes.len() > MAX_CACHE_FILE_BYTES {
@@ -107,14 +123,14 @@ pub fn decode_glyph_cache<'a>(
         return None;
     }
     let version = u32::from_le_bytes(body[4..8].try_into().ok()?);
-    if version != FORMAT_VERSION || &body[8..40] != expected_fingerprint {
+    if version != FORMAT_VERSION || &body[8..8 + FINGERPRINT_LEN] != expected_fingerprint {
         return None;
     }
-    let expected_digest: [u8; 32] = Sha256::digest(body).into();
-    if footer != expected_digest.as_slice() {
+    if footer != crc32_checksum(body).as_slice() {
         return None;
     }
-    let count = u32::from_le_bytes(body[40..44].try_into().ok()?) as usize;
+    let count =
+        u32::from_le_bytes(body[8 + FINGERPRINT_LEN..HEADER_LEN].try_into().ok()?) as usize;
     if count > MAX_CACHED_ENTRIES {
         return None;
     }
@@ -195,7 +211,7 @@ fn read_regular_bounded(path: &Path) -> Option<Vec<u8>> {
 /// Returns `Some(loaded_count)` if a valid cache file was loaded, or `None` on miss/invalid file.
 pub fn load_into_renderer(
     path: &Path,
-    expected_fingerprint: &[u8; 32],
+    expected_fingerprint: &[u8; 16],
     font_blob_ids: &[u64],
 ) -> Option<usize> {
     let bytes = read_regular_bounded(path)?;
@@ -212,7 +228,7 @@ pub fn load_into_renderer(
 /// the cache (or the file does not exist yet).
 pub fn save_from_renderer_if_needed(
     path: &Path,
-    fingerprint: &[u8; 32],
+    fingerprint: &[u8; 16],
     font_blob_ids: &[u64],
     loaded_from_disk: bool,
 ) -> Result<bool> {
@@ -283,7 +299,7 @@ mod tests {
         let other_fp = compute_fingerprint("abc:def:ghi", "pw6", 1.5);
         assert!(decode_glyph_cache(&encoded, &other_fp, 3).is_none());
 
-        // Single-bit corruption is caught by SHA-256 footer.
+        // Single-bit corruption is caught by CRC32 footer.
         let mut corrupted = encoded.clone();
         corrupted[HEADER_LEN + 5] ^= 0x01;
         assert!(decode_glyph_cache(&corrupted, &fp, 3).is_none());

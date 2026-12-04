@@ -651,7 +651,6 @@ impl App {
                         || chapter.content_status != ContentStatus::Full
                         || publication.is_some();
                     self.downloaded_chapter(
-                        &task_id,
                         chapter,
                         next_index,
                         publication,
@@ -704,17 +703,20 @@ impl App {
                 next_index,
                 checkpoint,
             } => {
-                if request != self.download_request
-                    || !self.valid_cached_download_checkpoint(&task_id, chapter_index, next_index)
-                {
+                let Some(owner) = (request == self.download_request)
+                    .then(|| {
+                        self.valid_cached_download_checkpoint(&task_id, chapter_index, next_index)
+                    })
+                    .flatten()
+                else {
                     let _ = checkpoint.send(Err(source::SourceError::CheckpointFailed));
                     return Ok(false);
-                }
+                };
                 match self.cached_downloaded_chapter(
-                    &task_id,
                     &chapter_id,
                     chapter_index,
                     next_index,
+                    &owner,
                 ) {
                     Ok(visible) => {
                         render = visible;
@@ -751,11 +753,13 @@ impl App {
             } => {
                 render = false;
                 if request != self.download_request
-                    || !self.valid_cached_download_checkpoint(
-                        &task_id,
-                        chapter_index,
-                        ordinal.saturating_add(1),
-                    )
+                    || self
+                        .valid_cached_download_checkpoint(
+                            &task_id,
+                            chapter_index,
+                            ordinal.saturating_add(1),
+                        )
+                        .is_none()
                 {
                     let _ = checkpoint.send(Err(source::SourceError::CheckpointFailed));
                     return Ok(false);
@@ -809,11 +813,13 @@ impl App {
             } => {
                 render = false;
                 if request != self.download_request
-                    || !self.valid_cached_download_checkpoint(
-                        &task_id,
-                        chapter_index,
-                        ordinal.saturating_add(1),
-                    )
+                    || self
+                        .valid_cached_download_checkpoint(
+                            &task_id,
+                            chapter_index,
+                            ordinal.saturating_add(1),
+                        )
+                        .is_none()
                 {
                     let _ = checkpoint.send(Err(source::SourceError::CheckpointFailed));
                     return Ok(false);
@@ -2045,41 +2051,33 @@ impl App {
         task_id: &str,
         chapter_index: u32,
         next_index: usize,
-    ) -> bool {
+    ) -> Option<String> {
+        let task = self.current_download.as_ref()?;
+        if task.id != task_id
+            || task.status != DownloadStatus::Running
+            || task.account_key.is_empty()
+            || next_index
+                .checked_sub(1)
+                .and_then(|ordinal| task.chapters.get(ordinal))
+                != Some(&chapter_index)
+        {
+            return None;
+        }
         let owner = self
             .jobs
             .session()
             .as_ref()
-            .and_then(library::download_account_key);
-        self.current_download.as_ref().is_some_and(|task| {
-            task.id == task_id
-                && task.status == DownloadStatus::Running
-                && next_index
-                    .checked_sub(1)
-                    .and_then(|ordinal| task.chapters.get(ordinal))
-                    == Some(&chapter_index)
-                && owner.as_deref() == Some(task.account_key.as_str())
-                && !task.account_key.is_empty()
-        })
+            .and_then(library::download_account_key)?;
+        (owner == task.account_key).then_some(owner)
     }
 
     fn cached_downloaded_chapter(
         &mut self,
-        task_id: &str,
         chapter_id: &str,
         chapter_index: u32,
         next_index: usize,
+        owner: &str,
     ) -> Result<bool> {
-        anyhow::ensure!(
-            self.valid_cached_download_checkpoint(task_id, chapter_index, next_index),
-            "A cached chapter packet does not match its running download",
-        );
-        let owner = self
-            .jobs
-            .session()
-            .as_ref()
-            .and_then(library::download_account_key)
-            .ok_or_else(|| anyhow::anyhow!("A cached checkpoint has no current account"))?;
         let updated_at = Utc::now().timestamp();
         let task = self.current_download.as_ref().unwrap();
         let progress = if task.include_images {
@@ -2092,7 +2090,7 @@ impl App {
                 proof,
                 chapter_index,
                 next_index - 1,
-                &owner,
+                owner,
                 updated_at,
             )?
         } else {
@@ -2101,7 +2099,7 @@ impl App {
                 chapter_id,
                 chapter_index,
                 next_index - 1,
-                &owner,
+                owner,
                 updated_at,
             )?
         };
@@ -2159,16 +2157,11 @@ impl App {
 
     fn downloaded_chapter(
         &mut self,
-        task_id: &str,
         chapter: Chapter,
         next_index: usize,
         publication: Option<crate::book_assets::VerifiedChapterPublication>,
         committed: &mut bool,
     ) -> Result<bool> {
-        anyhow::ensure!(
-            self.valid_download_checkpoint(task_id, &chapter, next_index),
-            "A chapter packet does not match its running download",
-        );
         let updated_at = Utc::now().timestamp();
         let task = self.current_download.as_ref().unwrap();
         let committed_chapter =

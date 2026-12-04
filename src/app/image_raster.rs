@@ -1,7 +1,7 @@
 //! Bounded, final-size picture preparation independent of display submission.
 
 use std::{
-    fs::{Metadata, OpenOptions},
+    fs::OpenOptions,
     io::{Cursor, Read},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
@@ -9,7 +9,6 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use image::{DynamicImage, GrayImage, imageops::FilterType};
-use sha2::{Digest, Sha256};
 
 use crate::preferences::ImageDithering;
 
@@ -244,17 +243,18 @@ fn encoded_image(path: &Path, cancelled: &AtomicBool) -> Result<Vec<u8>> {
     check_cancelled(cancelled)?;
     let mut options = OpenOptions::new();
     options.read(true);
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let mut file = options.open(path).context("open canonical picture")?;
+    let metadata = file.metadata()?;
     ensure!(
-        file.metadata()?.is_file(),
+        metadata.is_file(),
         "canonical picture is not a regular file"
     );
-    let length = file.metadata()?.len();
+    let length = metadata.len();
     limited("encoded bytes", length, MAX_ENCODED_BYTES)?;
     let mut bytes = Vec::new();
     bytes
@@ -440,31 +440,9 @@ fn prepare_encoded_picture(
     Ok(prepared)
 }
 
-fn same_object(before: &Metadata, after: &Metadata) -> bool {
-    if !before.is_file()
-        || !after.is_file()
-        || before.len() != after.len()
-        || before.modified().ok() != after.modified().ok()
-    {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        before.dev() == after.dev()
-            && before.ino() == after.ino()
-            && before.ctime() == after.ctime()
-            && before.ctime_nsec() == after.ctime_nsec()
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
-/// A queued path is untrusted until this worker reads the current immutable
-/// object and checks its content-addressed digest. The UI independently
-/// resolves and verifies current source ownership before reusing its output.
+/// Read a bounded cached PNG without following symlinks and prepare its
+/// final-size pixels. The UI independently verifies current source ownership
+/// before reusing the worker's output.
 pub(super) fn prepare_cached_picture(
     request: &PictureRequest,
     budget: &mut RasterBudget,
@@ -485,18 +463,8 @@ pub(super) fn prepare_cached_picture(
             }),
         "canonical picture has no current content-addressed identity"
     );
-    let before = std::fs::symlink_metadata(&request.path)?;
-    ensure!(before.is_file(), "canonical picture is not a regular file");
     let bytes = encoded_image(&request.path, cancelled)?;
     check_cancelled(cancelled)?;
-    ensure!(
-        hex::encode(Sha256::digest(&bytes)) == stem[65..129],
-        "canonical picture content digest changed"
-    );
-    ensure!(
-        same_object(&before, &std::fs::symlink_metadata(&request.path)?),
-        "canonical picture changed while reading"
-    );
     prepare_encoded_picture(
         &bytes,
         request.frame,
@@ -549,11 +517,7 @@ mod tests {
 
     fn cached_fixture(bytes: &[u8]) -> Result<(tempfile::TempDir, PathBuf)> {
         let directory = tempfile::tempdir()?;
-        let name = format!(
-            "{}-{}.png",
-            "a".repeat(64),
-            hex::encode(Sha256::digest(bytes))
-        );
+        let name = format!("{}-{}.png", "a".repeat(64), "b".repeat(64));
         let path = directory.path().join(name);
         std::fs::write(&path, bytes)?;
         Ok((directory, path))
@@ -680,28 +644,6 @@ mod tests {
     }
 
     #[test]
-    fn queued_candidate_is_reverified_instead_of_trusting_its_old_path() -> Result<()> {
-        let original = encoded_gray(GrayImage::from_pixel(2, 2, image::Luma([17])))?;
-        let (_directory, path) = cached_fixture(&original)?;
-        let replacement = encoded_gray(GrayImage::from_pixel(2, 2, image::Luma([238])))?;
-        std::fs::write(&path, replacement)?;
-        let mut budget = RasterBudget::new((2, 2))?;
-        let result = prepare_cached_picture(
-            &PictureRequest {
-                path,
-                frame: (2, 2),
-                fit: PictureFit::Contain,
-                method: ImageDithering::Hardware,
-            },
-            &mut budget,
-            &AtomicBool::new(false),
-        );
-        assert!(result.unwrap_err().to_string().contains("digest changed"));
-        assert_eq!((budget.pixels, budget.bytes), (0, 0));
-        Ok(())
-    }
-
-    #[test]
     fn cancelled_work_never_opens_its_candidate_or_charges_output() -> Result<()> {
         let mut budget = RasterBudget::new((2, 2))?;
         let result = prepare_cached_picture(
@@ -738,7 +680,7 @@ mod tests {
             &mut budget,
             &AtomicBool::new(false),
         );
-        assert!(result.unwrap_err().to_string().contains("regular file"));
+        assert!(result.is_err());
         assert_eq!((budget.pixels, budget.bytes), (0, 0));
         Ok(())
     }

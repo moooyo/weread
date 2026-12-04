@@ -209,8 +209,7 @@ impl App {
         let _raster = super::image_raster::RasterBudget::new(viewport)?;
         let mut regions = Vec::new();
         let mut clean = true;
-        let mut identity = sha2::Sha256::new();
-        use sha2::Digest;
+        let mut identity = super::image_processing::SceneIdentityHasher::new();
         identity.update((self.reader.book_id.len() as u64).to_be_bytes());
         identity.update(self.reader.book_id.as_bytes());
         identity.update(self.reader.chapter_index.to_be_bytes());
@@ -304,7 +303,7 @@ impl App {
                 }
             }
         }
-        let identity = hex::encode(identity.finalize());
+        let identity = identity.finish();
         let request_count = requests.len();
         let prepared =
             self.request_image_scene_pixels(identity.clone(), viewport, requests, budget)?;
@@ -442,8 +441,7 @@ impl App {
         let _raster = super::image_raster::RasterBudget::new(viewport)?;
         let show_heading = page_index == 0;
 
-        let mut identity = sha2::Sha256::new();
-        use sha2::Digest;
+        let mut identity = super::image_processing::SceneIdentityHasher::new();
         identity.update((book_id.len() as u64).to_be_bytes());
         identity.update(book_id.as_bytes());
         identity.update(chapter_index.to_be_bytes());
@@ -515,7 +513,7 @@ impl App {
             });
         }
 
-        let identity = hex::encode(identity.finalize());
+        let identity = identity.finish();
         let Some(prepared) = self.prepared_image_scene_for_key(&identity) else {
             // Stage 1: kick off background pre-decode without redrawing current page.
             let _ = self.prefetch_image_scene_pixels(identity, viewport, requests, budget)?;

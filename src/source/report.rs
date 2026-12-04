@@ -192,19 +192,19 @@ pub fn checked_report_position(
     if catalog.is_empty() {
         return Err(progress_check_required());
     }
-    let mut ids = std::collections::BTreeSet::new();
     let mut indices = std::collections::BTreeSet::new();
     let mut before = 0u64;
     let mut coordinates = std::collections::BTreeMap::new();
     for chapter in catalog {
         if chapter.uid.is_empty()
             || chapter.word_count == 0
-            || !ids.insert(chapter.uid.as_str())
             || !indices.insert(chapter.index)
+            || coordinates
+                .insert(chapter.uid.as_str(), (before, chapter))
+                .is_some()
         {
             return Err(progress_check_required());
         }
-        coordinates.insert(chapter.uid.as_str(), (before, chapter));
         before = before
             .checked_add(u64::from(chapter.word_count))
             .ok_or_else(progress_check_required)?;

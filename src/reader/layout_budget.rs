@@ -143,17 +143,48 @@ impl LayoutBudget {
     }
 
     pub(crate) fn work(&self, bytes: usize) -> Result<(), LayoutLimitError> {
-        self.lease().admit(0, bytes)
+        let mut state = locked(&self.state);
+        match checked_allowance(
+            state.usage.allocation_work,
+            bytes,
+            state.limits.allocation_work,
+            LayoutLimitKind::AllocationWork,
+        ) {
+            Ok(spent) => {
+                state.usage.allocation_work = spent;
+                observe(state.usage);
+                Ok(())
+            }
+            Err(error) => {
+                state.usage.rejected += 1;
+                observe(state.usage);
+                Err(error)
+            }
+        }
     }
 
     /// One actual scalar inspection or measurement uses four logical work
     /// bytes. It shares the existing operation ceiling with allocation work.
     pub(crate) fn scan_step(&self) -> Result<(), LayoutLimitError> {
-        self.work(4)?;
         let mut state = locked(&self.state);
-        state.usage.scan_steps += 1;
-        observe(state.usage);
-        Ok(())
+        match checked_allowance(
+            state.usage.allocation_work,
+            4,
+            state.limits.allocation_work,
+            LayoutLimitKind::AllocationWork,
+        ) {
+            Ok(spent) => {
+                state.usage.allocation_work = spent;
+                state.usage.scan_steps += 1;
+                observe(state.usage);
+                Ok(())
+            }
+            Err(error) => {
+                state.usage.rejected += 1;
+                observe(state.usage);
+                Err(error)
+            }
+        }
     }
 
     pub(crate) fn preflight(&self, bytes: usize, work: usize) -> Result<(), LayoutLimitError> {
@@ -482,9 +513,12 @@ impl<T> LayoutVec<T> {
     pub(crate) fn push(&mut self, value: T) -> Result<(), LayoutLimitError> {
         self.reserve_one()?;
         self.values.push(value);
-        let mut state = locked(&self.lease.state);
-        state.usage.vector_pushes += 1;
-        observe(state.usage);
+        #[cfg(test)]
+        {
+            let mut state = locked(&self.lease.state);
+            state.usage.vector_pushes += 1;
+            observe(state.usage);
+        }
         Ok(())
     }
 
@@ -502,6 +536,7 @@ impl<T> LayoutVec<T> {
         &mut self,
         values: impl IntoIterator<Item = T>,
     ) -> Result<(), LayoutLimitError> {
+        #[cfg(test)]
         let start = self.values.len();
         for value in values {
             if self.values.len() == self.requested_capacity {
@@ -514,9 +549,12 @@ impl<T> LayoutVec<T> {
             }
             self.values.push(value);
         }
-        let mut state = locked(&self.lease.state);
-        state.usage.vector_pushes += self.values.len() - start;
-        observe(state.usage);
+        #[cfg(test)]
+        {
+            let mut state = locked(&self.lease.state);
+            state.usage.vector_pushes += self.values.len() - start;
+            observe(state.usage);
+        }
         Ok(())
     }
 

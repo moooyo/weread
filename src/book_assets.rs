@@ -139,15 +139,26 @@ impl VerifiedBookImages {
 pub(crate) struct VerifiedChapterPublication {
     book_id: String,
     chapter_uid: String,
-    text_sha256: String,
+    text_fingerprint: u128,
 }
 
 impl VerifiedChapterPublication {
     pub(crate) fn matches_body(&self, book: &str, chapter_uid: &str, text: &str) -> bool {
         self.book_id == book
             && self.chapter_uid == chapter_uid
-            && digest_matches_text(&Sha256::digest(text.as_bytes()).into(), &self.text_sha256)
+            && fnv1a_128(text.as_bytes()) == self.text_fingerprint
     }
+}
+
+fn fnv1a_128(bytes: &[u8]) -> u128 {
+    const OFFSET_BASIS: u128 = 0x6c62272e_07bb0142_62b82175_6295c58d;
+    const PRIME: u128 = 0x00000000_01000000_00000000_0000013b;
+    let mut hash = OFFSET_BASIS;
+    for &byte in bytes {
+        hash ^= u128::from(byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
 }
 
 impl std::fmt::Debug for ChapterManifest {
@@ -945,7 +956,8 @@ impl PreparedImageCache {
 /// Worker-derived image occurrences bound to the exact HTML and canonical text.
 /// Private fields prevent callers from supplying unverified scalar metadata.
 pub struct PreparedChapterMetadata {
-    html_sha256: String,
+    html_fingerprint: u128,
+    text_fingerprint: u128,
     text_sha256: String,
     scalar_count: u32,
     anchors: Vec<AnchoredImage>,
@@ -982,7 +994,8 @@ pub fn prepare_chapter_metadata(
         "chapter contains too many image occurrences"
     );
     Ok(PreparedChapterMetadata {
-        html_sha256: digest(html.as_bytes()),
+        html_fingerprint: fnv1a_128(html.as_bytes()),
+        text_fingerprint: fnv1a_128(canonical_text.as_bytes()),
         text_sha256: digest(canonical_text.as_bytes()),
         scalar_count,
         anchors,
@@ -1712,7 +1725,7 @@ impl BookAssetStore {
         Ok(manifest.complete.then(|| VerifiedChapterPublication {
             book_id: manifest.book_id,
             chapter_uid: manifest.chapter_uid,
-            text_sha256: manifest.text_sha256,
+            text_fingerprint: metadata.text_fingerprint,
         }))
     }
 
@@ -1763,8 +1776,8 @@ impl BookAssetStore {
             "chapter HTML exceeds the image-manifest limit"
         );
         ensure!(
-            metadata.html_sha256 == digest(html.as_bytes())
-                && metadata.text_sha256 == digest(canonical_text.as_bytes()),
+            metadata.html_fingerprint == fnv1a_128(html.as_bytes())
+                && metadata.text_fingerprint == fnv1a_128(canonical_text.as_bytes()),
             "prepared chapter metadata does not match its HTML and canonical text"
         );
         let scalar_count = metadata.scalar_count;
@@ -5106,7 +5119,7 @@ mod tests {
         }
         let html = format!("<p>Before</p><img src='{SOURCE}'><p>After</p>");
         let metadata = prepare_chapter_metadata(&html, TEXT)?;
-        assert_eq!(metadata.html_sha256, digest(html.as_bytes()));
+        assert_eq!(metadata.html_fingerprint, fnv1a_128(html.as_bytes()));
         assert_eq!(metadata.text_sha256, digest(TEXT.as_bytes()));
         assert_eq!(metadata.anchors.len(), 1);
         assert_eq!(metadata.anchors[0].source, SOURCE);

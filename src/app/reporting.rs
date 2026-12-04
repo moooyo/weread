@@ -1538,11 +1538,10 @@ impl App {
         let Some(id) = queue.next_pending(&account, now) else {
             return Ok(());
         };
-        let current_auth = auth_revision(&session)?;
-        if self
+        if let Some(previous) = self
             .store
             .setting::<String>(&format!("report.await_auth:{id}"))?
-            .is_some_and(|previous| previous == current_auth)
+            && previous == auth_revision(&session)?
         {
             return Ok(());
         }

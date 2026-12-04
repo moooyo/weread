@@ -1118,7 +1118,7 @@ impl WeReadClient {
     pub async fn catalog(&self, book_id: &str) -> Result<Vec<RemoteChapter>> {
         let url = reader_url(book_id, None)?;
         let request = self
-            .web_request(Method::POST, "/web/book/chapterInfos")?
+            .web_request_template(Method::POST, "/web/book/chapterInfos")?
             .header("Referer", url)
             .json(&json!({"bookIds": [book_id]}));
         let value = self.web_json_read(request).await?;
@@ -1177,7 +1177,9 @@ impl WeReadClient {
             let path = url
                 .strip_prefix(WEB_ORIGIN)
                 .ok_or(SourceError::InvalidResponse("reader_url"))?;
-            let request = self.web_request(Method::GET, path)?.header("Referer", &url);
+            let request = self
+                .web_request_template(Method::GET, path)?
+                .header("Referer", &url);
             let response_limit = tier.map(ReaderTier::bytes).or(auth.response_limit);
             let (html, response_budget_exceeded) = self
                 .web_text_read_with_limit(request, auth, false, response_limit)
@@ -1313,7 +1315,7 @@ impl WeReadClient {
             now_seconds(),
         )?;
         let request = self
-            .web_request(Method::POST, endpoint)?
+            .web_request_template(Method::POST, endpoint)?
             .header("Referer", reader_url(book_id, Some(chapter_uid))?)
             .json(&payload);
         let text = self.web_text_read(request, auth, true).await?;
@@ -1521,7 +1523,7 @@ impl WeReadClient {
                 let request = |endpoint| -> Result<RequestBuilder> {
                     session.validate_opaque()?;
                     Ok(self
-                        .web_request(Method::POST, endpoint)?
+                        .web_request_template(Method::POST, endpoint)?
                         .header("Referer", reader_url(book_id, Some(chapter_uid))?)
                         .json(&content_payload(
                             book_id,
@@ -1824,18 +1826,20 @@ impl WeReadClient {
         // construction. A 4 KiB input needs at most 12 KiB of percent encoding;
         // no upstream identifier regex or oversized-URI behavior is assumed.
         validate_mp_owner(account_id, limits)?;
-        let request = self.web_request(Method::GET, "/web/mp/articles")?.query(&[
-            ("bookId", account_id.to_owned()),
-            ("maxIdx", max_index.to_string()),
-            ("count", count.clamp(1, 100).to_string()),
-        ]);
+        let request = self
+            .web_request_template(Method::GET, "/web/mp/articles")?
+            .query(&[
+                ("bookId", account_id.to_owned()),
+                ("maxIdx", max_index.to_string()),
+                ("count", count.clamp(1, 100).to_string()),
+            ]);
         let result = self.web_json_read(request).await?;
         normalize_mp_articles(&result, account_id, limits)
     }
 
     pub async fn mp_content(&self, article_id: &str) -> Result<String> {
         let request = self
-            .web_request(Method::GET, "/web/mp/content")?
+            .web_request_template(Method::GET, "/web/mp/content")?
             .query(&[("reviewId", article_id)])
             .header("Accept", "text/html,application/xhtml+xml,*/*");
         let mut auth = WebReadAuth::default();
@@ -2041,12 +2045,18 @@ impl WeReadClient {
         }
     }
 
-    pub(super) fn web_request(&self, method: Method, path: &str) -> Result<RequestBuilder> {
-        let session = self.session();
-        if !session.has_web_session() {
+    /// Build a credential-free request template for `execute_web`, which
+    /// attaches the exact current `AuthSession` headers immediately before send.
+    fn web_request_template(&self, method: Method, path: &str) -> Result<RequestBuilder> {
+        if !self
+            .auth
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .has_web_session()
+        {
             return Err(SourceError::WebLoginRequired);
         }
-        let mut request = self
+        Ok(self
             .http
             .request(method, format!("{}{path}", self.web_origin()))
             .header(
@@ -2058,7 +2068,16 @@ impl WeReadClient {
                 },
             )
             .header("Origin", WEB_ORIGIN)
-            .header("Referer", format!("{WEB_ORIGIN}/"))
+            .header("Referer", format!("{WEB_ORIGIN}/")))
+    }
+
+    pub(super) fn web_request(&self, method: Method, path: &str) -> Result<RequestBuilder> {
+        let session = self.session();
+        if !session.has_web_session() {
+            return Err(SourceError::WebLoginRequired);
+        }
+        let mut request = self
+            .web_request_template(method, path)?
             .header("Cookie", cookie_header(&session.cookies)?);
         if !session.wr_ticket.is_empty() {
             request = request.header("x-wr-ticket", session.wr_ticket);

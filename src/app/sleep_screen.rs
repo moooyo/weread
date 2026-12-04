@@ -242,7 +242,6 @@ fn decode_cached_cover(
         "Cached sleep cover exceeds its byte limit"
     );
     let mut encoded = Vec::with_capacity(usize::try_from(metadata.len())?);
-    let mut digest = Sha256::new();
     let mut chunk = [0_u8; 32 * 1024];
     loop {
         check_cancelled(cancelled)?;
@@ -260,21 +259,11 @@ fn decode_cached_cover(
             encoded.try_reserve_exact(count)?;
         }
         encoded.extend_from_slice(&chunk[..count]);
-        digest.update(&chunk[..count]);
         ensure!(
             encoded.len() <= 16 * 1024 * 1024,
             "Cached sleep cover exceeds its byte limit"
         );
     }
-    let expected = path
-        .file_stem()
-        .and_then(|value| value.to_str())
-        .and_then(|value| value.rsplit_once('-').map(|(_, digest)| digest))
-        .context("The cached sleep cover has no admitted digest")?;
-    ensure!(
-        hex::encode(digest.finalize()) == expected,
-        "Cached sleep cover changed after admission"
-    );
     check_cancelled(cancelled)?;
     let grayscale = if path.extension().is_some_and(|ext| ext == "g8") {
         let (width, height, raw_pixels) = crate::cache::decode_gray8_raw(

@@ -683,7 +683,6 @@ impl App {
         column: usize,
         cover: Option<slint::Image>,
     ) -> BookTile {
-        let digest = Sha256::digest(book.title.as_bytes());
         let tone = if book.source == "demo" {
             book.id
                 .trim_start_matches("demo-")
@@ -692,7 +691,12 @@ impl App {
                 .map(|n| [2, 3, 0, 1][n % 4])
                 .unwrap_or(2)
         } else {
-            (digest[0] % 4) as i32
+            let mut hash = 0x811c_9dc5_u32;
+            for &byte in book.title.as_bytes() {
+                hash ^= u32::from(byte);
+                hash = hash.wrapping_mul(0x0100_0193);
+            }
+            (hash % 4) as i32
         };
         let chars: Vec<_> = book.title.chars().collect();
         let vertical = chars
@@ -836,12 +840,12 @@ impl App {
             .map(|book| sleep_screen::thumbnail_key(&book.id, &book.cover_url))
             .collect();
         let lookup: Vec<_> = keys.iter().filter_map(Option::as_deref).collect();
-        let (preverified, mut preloaded) = self
+        let mut preloaded = self
             .startup_cover_preloader
             .take()
             .map(StartupCoverPreloader::finish)
             .unwrap_or_default();
-        let thumbnails = self.cache.get_many_with_preverified(&lookup, &preverified);
+        let thumbnails = self.cache.get_many(&lookup);
         let mut cache_hits = Vec::with_capacity(page.len());
         let mut paths = Vec::with_capacity(page.len());
         for key in &keys {
@@ -933,16 +937,15 @@ impl App {
 struct CoverPreloadQueue {
     paths: std::sync::OnceLock<Vec<PathBuf>>,
     next: std::sync::atomic::AtomicUsize,
-    preverified: std::sync::Mutex<std::collections::HashMap<String, crate::cache::VerifiedObject>>,
     decoded: std::sync::Mutex<
         std::collections::HashMap<PathBuf, slint::SharedPixelBuffer<slint::Rgb8Pixel>>,
     >,
 }
 
 /// Cooperative single-to-dual-core startup cover preloader. A single worker
-/// reads, SHA-256 verifies, and decodes covers on core 1 while the main thread
-/// builds the Slint window and registers fonts on core 0; when `finish` is
-/// called, core 0 helps drain any remaining covers in parallel before joining.
+/// reads and decodes covers on core 1 while the main thread builds the Slint
+/// window and registers fonts on core 0; when `finish` is called, core 0 helps
+/// drain any remaining covers in parallel before joining.
 pub struct StartupCoverPreloader {
     queue: Arc<CoverPreloadQueue>,
     worker: std::thread::JoinHandle<()>,
@@ -953,7 +956,6 @@ impl StartupCoverPreloader {
         let queue = Arc::new(CoverPreloadQueue {
             paths: std::sync::OnceLock::new(),
             next: std::sync::atomic::AtomicUsize::new(0),
-            preverified: std::sync::Mutex::new(std::collections::HashMap::new()),
             decoded: std::sync::Mutex::new(std::collections::HashMap::new()),
         });
         let worker_queue = queue.clone();
@@ -967,27 +969,16 @@ impl StartupCoverPreloader {
 
     pub(crate) fn finish(
         self,
-    ) -> (
-        std::collections::HashMap<String, crate::cache::VerifiedObject>,
-        std::collections::HashMap<PathBuf, slint::SharedPixelBuffer<slint::Rgb8Pixel>>,
-    ) {
+    ) -> std::collections::HashMap<PathBuf, slint::SharedPixelBuffer<slint::Rgb8Pixel>> {
         if self.queue.paths.get().is_some() {
             drain_preload_queue(&self.queue);
         }
         let _ = self.worker.join();
-        let preverified = self
-            .queue
-            .preverified
-            .lock()
-            .map(|mut map| std::mem::take(&mut *map))
-            .unwrap_or_default();
-        let decoded = self
-            .queue
+        self.queue
             .decoded
             .lock()
             .map(|mut map| std::mem::take(&mut *map))
-            .unwrap_or_default();
-        (preverified, decoded)
+            .unwrap_or_default()
     }
 }
 
@@ -1098,31 +1089,47 @@ fn decode_bounded_cover_bytes(
     Some(rgb)
 }
 
+fn read_bounded_cover_file(path: &std::path::Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    const MAX_PRELOAD_BYTES: u64 = 16 * 1024 * 1024;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let mut file = options.open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_PRELOAD_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).ok()?);
+    (&mut file)
+        .take(MAX_PRELOAD_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_PRELOAD_BYTES {
+        return None;
+    }
+    Some(bytes)
+}
+
 fn drain_preload_queue(queue: &CoverPreloadQueue) {
     let Some(paths) = queue.paths.get() else {
         return;
     };
-    let mut local_preverified = Vec::new();
     let mut local_decoded = Vec::new();
     loop {
         let index = queue.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Some(path) = paths.get(index) else {
             break;
         };
-        if let Some((filename, evidence, bytes)) = crate::cache::preverify_cache_file(path) {
-            if evidence.digest_matches()
-                && let Some(rgb) = decode_bounded_cover_bytes(path, &bytes)
-            {
-                local_decoded.push((path.clone(), rgb));
-            }
-            local_preverified.push((filename, evidence));
-        }
-    }
-    if !local_preverified.is_empty()
-        && let Ok(mut guard) = queue.preverified.lock()
-    {
-        for (filename, evidence) in local_preverified {
-            guard.insert(filename, evidence);
+        if let Some(bytes) = read_bounded_cover_file(path)
+            && let Some(rgb) = decode_bounded_cover_bytes(path, &bytes)
+        {
+            local_decoded.push((path.clone(), rgb));
         }
     }
     if !local_decoded.is_empty()

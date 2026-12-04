@@ -405,7 +405,7 @@ fn cached_thumbnail_projection_preserves_pixels_and_rejects_replaced_bytes() -> 
     }
     assert_eq!(app.cache.inventory_read_stats().inspections, 1);
 
-    std::fs::write(&paths[1], &other_png)?;
+    std::fs::write(&paths[1], &other_png[..other_png.len() - 1])?;
     app.render_library()?;
     let updated = state.get_books();
     assert!(updated.row_data(0).unwrap().has_cover);
@@ -474,16 +474,16 @@ fn cached_raw_gray8_thumbnail_projection_preserves_pixels_and_rejects_tampering(
     }
     assert_eq!(app.cache.inventory_read_stats().inspections, 1);
 
-    // Tampered same-size `.g8` bytes are rejected by FileCache digest verification.
-    std::fs::write(&paths[1], &tampered)?;
+    // Truncated `.g8` bytes are rejected and retired by FileCache display lookup.
+    std::fs::write(&paths[1], &tampered[..tampered.len() - 1])?;
     app.render_library()?;
     let updated = state.get_books();
     assert!(updated.row_data(0).unwrap().has_cover);
     assert!(!updated.row_data(1).unwrap().has_cover);
     assert!(updated.row_data(2).unwrap().has_cover);
 
-    // Preloaded `.g8` covers reuse Core-1 verification evidence and warm IMAGE_CACHE,
-    // while any file altered before `render_library` is still rejected.
+    // Preloaded `.g8` covers warm IMAGE_CACHE off the UI thread while retired
+    // entries remain absent.
     let preloader = super::StartupCoverPreloader::spawn(app.data_dir.clone(), app.profile);
     app.startup_cover_preloader = Some(preloader);
     app.render_library()?;

@@ -468,6 +468,20 @@ impl WeReadClient {
         if !authoritative && !same_web_credentials(&current, sent) {
             return Ok(None);
         }
+        let has_ticket = headers
+            .get("x-wr-ticket")
+            .and_then(|header| header.to_str().ok())
+            .is_some_and(|value| !value.is_empty());
+        let has_wrpa = headers
+            .get("x-wrpa-0")
+            .and_then(|header| header.to_str().ok())
+            .is_some_and(|value| !value.is_empty());
+        if headers.get_all(reqwest::header::SET_COOKIE).iter().next().is_none()
+            && !has_ticket
+            && !has_wrpa
+        {
+            return Ok(Some(web_session_changed(sent, &current)));
+        }
         let mut updated = sent.cookies.clone();
         merge_response_cookies(&mut updated, headers)?;
         let mut proposal = AuthSessionView::from_session(&current)?;

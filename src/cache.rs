@@ -679,54 +679,10 @@ impl ObjectStamp {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct VerifiedObject {
+struct VerifiedObject {
     stamp: ObjectStamp,
     expected_size: u64,
     digest_matches: bool,
-}
-
-impl VerifiedObject {
-    pub(crate) fn digest_matches(&self) -> bool {
-        self.digest_matches
-    }
-}
-
-/// Read and SHA-256 verify an admitted cache file in a single pass off the UI
-/// thread, returning reusable `VerifiedObject` evidence and the verified bytes.
-pub(crate) fn preverify_cache_file(path: &Path) -> Option<(String, VerifiedObject, Vec<u8>)> {
-    const MAX_PREVERIFY_BYTES: u64 = 16 * 1024 * 1024;
-
-    let filename = path.file_name()?.to_str()?;
-    if !valid_filename(filename) {
-        return None;
-    }
-    let before = object_stamp(path).ok()??;
-    if !before.regular || before.symlink || !before.permits_reuse() || before.size > MAX_PREVERIFY_BYTES {
-        return None;
-    }
-    let mut file = open_verification_file(path).ok()?;
-    if ObjectStamp::of(&file.metadata().ok()?) != before {
-        return None;
-    }
-    let expected_len = usize::try_from(before.size).ok()?;
-    let mut bytes = Vec::with_capacity(expected_len);
-    let maximum = before.size.checked_add(1)?;
-    (&mut file).take(maximum).read_to_end(&mut bytes).ok()?;
-    let after = ObjectStamp::of(&file.metadata().ok()?);
-    if after != before || object_stamp(path).ok()?.as_ref() != Some(&after) {
-        return None;
-    }
-    let digest_matches =
-        bytes.len() as u64 == before.size && format!("{:x}", Sha256::digest(&bytes)) == filename[65..129];
-    Some((
-        filename.to_owned(),
-        VerifiedObject {
-            stamp: after,
-            expected_size: before.size,
-            digest_matches,
-        },
-        bytes,
-    ))
 }
 
 struct PrepaidObject {
@@ -1818,8 +1774,17 @@ impl FileCache {
         self.inventory_keys_with_budget(&mut self.inventory_budget(), true)
     }
 
+    /// Look up a cached object for display, verifying regular-file shape and
+    /// indexed size without re-hashing the payload on every read.
     pub fn get(&self, key: &str) -> Result<Option<PathBuf>> {
-        let path = self.get_for_commit(key)?;
+        let mut scope = VerificationScope::new(self.verification_work_limit());
+        let plan = self.plan_borrowed_key_inspection(
+            std::iter::once(key),
+            &mut self.inventory_budget(),
+        )?;
+        let inspected = self.inspect_planned_inventory_keys(plan, &mut scope, None, false)?;
+        inspected.finish(self, false)?;
+        let path = inspected.path(key).cloned();
         if path.is_some() {
             self.touch(key)?;
         }
@@ -1834,27 +1799,16 @@ impl FileCache {
         Ok(())
     }
 
-    /// Check a page of objects with the same admission and integrity checks as
-    /// `get`, then commit the hits' LRU updates together in display order.
+    /// Check a page of display objects by regular-file shape and indexed size,
+    /// retire missing/truncated entries, and commit LRU updates in display order.
     pub(crate) fn get_many(&self, keys: &[&str]) -> Result<BTreeMap<String, PathBuf>> {
-        self.get_many_with_preverified(keys, &HashMap::new())
-    }
-
-    pub(crate) fn get_many_with_preverified(
-        &self,
-        keys: &[&str],
-        preverified: &HashMap<String, VerifiedObject>,
-    ) -> Result<BTreeMap<String, PathBuf>> {
         if keys.is_empty() {
             return Ok(BTreeMap::new());
         }
         let mut scope = VerificationScope::new(self.verification_work_limit());
-        for (filename, evidence) in preverified {
-            scope.evidence.insert(filename.clone(), evidence.clone());
-        }
         let plan =
             self.plan_borrowed_key_inspection(keys.iter().copied(), &mut self.inventory_budget())?;
-        let inspected = self.inspect_planned_keys(plan, &mut scope)?;
+        let inspected = self.inspect_planned_inventory_keys(plan, &mut scope, None, false)?;
         inspected.finish(self, false)?;
         let hits: BTreeMap<_, _> = keys
             .iter()
@@ -2024,7 +1978,7 @@ impl FileCache {
         plan: KeyInspectionPlan<'_>,
         scope: &mut VerificationScope,
     ) -> Result<CacheInspection> {
-        self.inspect_planned_inventory_keys(plan, scope, None)
+        self.inspect_planned_inventory_keys(plan, scope, None, true)
     }
 
     pub(crate) fn inspect_planned_removal_keys(
@@ -2033,7 +1987,7 @@ impl FileCache {
         scope: &mut VerificationScope,
         inventory: &RemovalPlan,
     ) -> Result<CacheInspection> {
-        self.inspect_planned_inventory_keys(plan, scope, Some(inventory))
+        self.inspect_planned_inventory_keys(plan, scope, Some(inventory), true)
     }
 
     fn inspect_planned_inventory_keys(
@@ -2041,6 +1995,7 @@ impl FileCache {
         plan: KeyInspectionPlan<'_>,
         scope: &mut VerificationScope,
         inventory: Option<&RemovalPlan>,
+        verify_digest: bool,
     ) -> Result<CacheInspection> {
         ensure!(
             plan.cache_identity == self.identity,
@@ -2112,20 +2067,22 @@ impl FileCache {
         }
         // Capture every physical identity before the first streamed hash. Old
         // inventory evidence remains indexed separately from guarded new paths.
-        for object in inspected.values_mut() {
-            if let Some(path) = &object.path {
-                let entry = object
-                    .entry
-                    .as_ref()
-                    .expect("A staged path has an indexed entry");
-                let valid = verify_object(path, &entry.filename, entry.size, scope)?;
-                ensure!(
-                    object_stamp(path)? == object.stamp,
-                    "cached file changed during verification"
-                );
-                object.invalid = !valid;
-                if !valid {
-                    object.path = None;
+        if verify_digest {
+            for object in inspected.values_mut() {
+                if let Some(path) = &object.path {
+                    let entry = object
+                        .entry
+                        .as_ref()
+                        .expect("A staged path has an indexed entry");
+                    let valid = verify_object(path, &entry.filename, entry.size, scope)?;
+                    ensure!(
+                        object_stamp(path)? == object.stamp,
+                        "cached file changed during verification"
+                    );
+                    object.invalid = !valid;
+                    if !valid {
+                        object.path = None;
+                    }
                 }
             }
         }
@@ -3819,7 +3776,7 @@ mod tests {
         let a = cache.put("a", b"111")?;
         let z = cache.put("z", b"222")?;
         let corrupt = cache.put("corrupt", b"333")?;
-        fs::write(&corrupt, b"444")?;
+        fs::write(&corrupt, b"44")?;
 
         let paths = cache.get_many(&["z", "missing", "corrupt", "a"])?;
         assert_eq!(paths, BTreeMap::from([("a".into(), a), ("z".into(), z)]));
@@ -4288,11 +4245,11 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_same_size_object_is_not_returned() -> Result<()> {
+    fn truncated_or_missing_object_is_not_returned_by_get() -> Result<()> {
         let root = temporary_root();
         let cache = FileCache::open(&root, 100)?;
         let path = cache.put("cover", b"good")?;
-        fs::write(path, b"evil")?;
+        fs::write(&path, b"bad")?;
         assert!(cache.get("cover")?.is_none());
         assert_eq!(cache.usage()?, 0);
         drop(cache);

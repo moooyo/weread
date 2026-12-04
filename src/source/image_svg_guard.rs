@@ -1,7 +1,5 @@
 //! Resource-checked SVG ancestry equivalent to the locked "svg image" selector.
 
-use std::collections::HashMap;
-
 use scraper::{ElementRef, Html};
 
 use super::{Result, SourceError};
@@ -33,11 +31,6 @@ pub(crate) struct Usage {
     pub element_visits: usize,
     pub child_inspections: usize,
     pub svg_images: usize,
-    pub first_match_ordinal: Option<usize>,
-}
-
-struct Entry {
-    matched: bool,
 }
 
 struct Visit<'a> {
@@ -61,8 +54,6 @@ fn count_with_limits(document: &Html, limits: Limits) -> Result<usize> {
     };
     let mut usage = Usage::default();
     let admitted = (|| -> Result<()> {
-        // Counting allocates no summary. Eight logical row units prepay this
-        // pass, initialization, fixed-width hashing, and the one forest walk.
         for node in document.tree.nodes() {
             usage.work_bytes = add(usage.work_bytes, 8)?;
             if usage.work_bytes > limits.work_bytes {
@@ -73,20 +64,10 @@ fn count_with_limits(document: &Html, limits: Limits) -> Result<usize> {
                 usage.elements = add(usage.elements, 1)?;
             }
         }
-        let id = document.tree.root().id();
-        let map_slot = add(std::mem::size_of_val(&(id, 0usize)), 2)?;
-        let per_element = sum(&[
-            std::mem::size_of::<Entry>(),
-            mul(2, std::mem::size_of::<Visit<'_>>())?,
-            mul(2, map_slot)?,
-        ])?;
-        let fixed = sum(&[
-            2 * std::mem::size_of::<Vec<Entry>>(),
-            std::mem::size_of::<HashMap<usize, usize>>(),
-            mul(4, map_slot)?,
-            mul(4, std::mem::size_of::<Visit<'_>>())?,
-        ])?;
-        usage.metadata_bytes = add(fixed, mul(usage.elements, per_element)?)?;
+        usage.metadata_bytes = add(
+            std::mem::size_of::<Vec<Visit<'_>>>(),
+            mul(add(usage.elements, 4)?, std::mem::size_of::<Visit<'_>>())?,
+        )?;
         if usage.metadata_bytes > limits.metadata_bytes {
             return Err(SourceError::ResponseTooLarge);
         }
@@ -95,17 +76,11 @@ fn count_with_limits(document: &Html, limits: Limits) -> Result<usize> {
     observe_preflight(usage, admitted.is_ok());
     admitted?;
 
-    // The immutable DOM stays borrowed. Hash keys are its fixed-width node
-    // identities; no attribute, URL, or parent-path strings are retained.
-    let mut entries = Vec::with_capacity(usage.elements);
-    let mut by_id = HashMap::with_capacity(usage.elements);
-    let mut pending = Vec::with_capacity(add(mul(usage.elements, 2)?, 4)?);
+    let mut pending = Vec::with_capacity(usage.elements);
     for node in document.tree.nodes() {
         let Some(element) = ElementRef::wrap(node) else {
             continue;
         };
-        by_id.insert(element.id(), entries.len());
-        entries.push(Entry { matched: false });
         if element.parent().and_then(ElementRef::wrap).is_none() {
             pending.push(Visit {
                 element,
@@ -113,18 +88,17 @@ fn count_with_limits(document: &Html, limits: Limits) -> Result<usize> {
             });
         }
     }
-    observe_build(entries.len(), entries.capacity());
+    observe_build(usage.elements, pending.capacity());
     while let Some(visit) = pending.pop() {
         usage.element_visits = add(usage.element_visits, 1)?;
-        let index = *by_id
-            .get(&visit.element.id())
-            .expect("An immutable SVG guard element has an index");
-        // The original selector's local names have any namespace. Its parent
-        // relation stops at non-element document/fragment nodes, exactly like
-        // the forest roots above. Namespace transitions do not reset ancestry.
-        entries[index].matched = visit.svg_ancestor
+        // Match `svg image` across namespaces without crossing non-element
+        // document/fragment roots.
+        if visit.svg_ancestor
             && visit.element.value().name() == "image"
-            && visit.element.parent().is_some();
+            && visit.element.parent().is_some()
+        {
+            usage.svg_images = add(usage.svg_images, 1)?;
+        }
         let svg_ancestor = visit.svg_ancestor || visit.element.value().name() == "svg";
         for child in visit.element.children().rev() {
             usage.child_inspections = add(usage.child_inspections, 1)?;
@@ -136,17 +110,7 @@ fn count_with_limits(document: &Html, limits: Limits) -> Result<usize> {
             }
         }
     }
-    // Html.select returns storage order. Keep its first-match identity and
-    // complete count even when the parser reparented an element in the forest.
-    for (ordinal, entry) in entries.iter().enumerate() {
-        if entry.matched {
-            usage.svg_images = add(usage.svg_images, 1)?;
-            usage.first_match_ordinal.get_or_insert(ordinal);
-        }
-    }
     observe_complete(usage);
-    // All vectors/hash tables and DOM references end with this call. This is
-    // a logical work/metadata policy, not a total parser RSS or time guarantee.
     Ok(usage.svg_images)
 }
 
@@ -156,10 +120,6 @@ fn add(left: usize, right: usize) -> Result<usize> {
 
 fn mul(left: usize, right: usize) -> Result<usize> {
     left.checked_mul(right).ok_or(SourceError::ResponseTooLarge)
-}
-
-fn sum(parts: &[usize]) -> Result<usize> {
-    parts.iter().try_fold(0, |used, part| add(used, *part))
 }
 
 fn observe_preflight(usage: Usage, admitted: bool) {

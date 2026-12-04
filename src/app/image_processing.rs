@@ -43,6 +43,27 @@ pub(super) struct ImageProcessingState {
     pub(super) preparation: RefCell<super::image_preparation::ImagePreparationState>,
 }
 
+/// Fast deterministic non-cryptographic hasher for transient in-memory scene keys.
+pub(super) struct SceneIdentityHasher(u128);
+
+impl SceneIdentityHasher {
+    pub(super) fn new() -> Self {
+        Self(0x6c62272e_07bb0142_62b82175_6295c58d)
+    }
+
+    pub(super) fn update(&mut self, bytes: impl AsRef<[u8]>) {
+        const PRIME: u128 = 0x00000000_01000000_00000000_0000013b;
+        for &byte in bytes.as_ref() {
+            self.0 ^= u128::from(byte);
+            self.0 = self.0.wrapping_mul(PRIME);
+        }
+    }
+
+    pub(super) fn finish(self) -> String {
+        format!("{:032x}", self.0)
+    }
+}
+
 pub(super) fn article_cache_key(article: &str, id: &str, url: &str) -> String {
     let mut hash = Sha256::new();
     for field in [article, id, url] {
@@ -530,7 +551,7 @@ impl App {
         let mut clean = true;
         let mut any = false;
         let mut offset = 0.0;
-        let mut digest = Sha256::new();
+        let mut digest = SceneIdentityHasher::new();
         digest.update(self.article.id.as_bytes());
         digest.update(self.article.account_id.as_bytes());
         digest.update(self.jobs.account_epoch().to_be_bytes());
@@ -596,7 +617,7 @@ impl App {
                 });
             }
         }
-        let identity = hex::encode(digest.finalize());
+        let identity = digest.finish();
         let request_count = requests.len();
         let prepared =
             self.request_image_scene_pixels(identity.clone(), viewport, requests, &budget)?;

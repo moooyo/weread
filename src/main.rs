@@ -59,14 +59,23 @@ struct FailureLog {
 
 struct FailureRecord {
     message: Box<str>,
-    fingerprint: [u8; 32],
+    fingerprint: (usize, u64),
     occurrences: u64,
+}
+
+fn failure_fingerprint(bytes: &[u8]) -> (usize, u64) {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (bytes.len(), hash)
 }
 
 impl FailureLog {
     fn push(&mut self, mut message: String) {
         const TRUNCATED: &str = " [truncated]";
-        let fingerprint: [u8; 32] = Sha256::digest(message.as_bytes()).into();
+        let fingerprint = failure_fingerprint(message.as_bytes());
         if message.len() > MAX_FAILURE_MESSAGE_BYTES {
             let mut end = MAX_FAILURE_MESSAGE_BYTES - TRUNCATED.len();
             while !message.is_char_boundary(end) {

@@ -2,8 +2,6 @@
 
 use std::cell::Cell;
 
-use scraper::ElementRef;
-
 use super::*;
 use image_svg_guard::{Limits, Usage};
 
@@ -125,7 +123,6 @@ fn svg_guard_mathml_without_svg_uses_one_linear_parent_summary() {
         assert!(stats.usage.child_inspections <= stats.usage.nodes);
         assert_eq!(stats.usage.work_bytes, 8 * stats.usage.nodes);
         assert_eq!(stats.usage.svg_images, 0);
-        assert_eq!(stats.usage.first_match_ordinal, None);
     }
 }
 
@@ -154,25 +151,6 @@ fn svg_guard_matches_locked_namespace_and_fragment_relationships() {
             scope.stats().usage.elements
         );
     }
-}
-
-#[test]
-fn svg_guard_preserves_first_storage_match_after_complete_admission() {
-    let document = Html::parse_document(
-        "<svg><foreignObject><math><image/></math></foreignObject><image/></svg>",
-    );
-    let selector = Selector::parse("svg image").unwrap();
-    let first = document.select(&selector).next().unwrap();
-    let ordinal = document
-        .tree
-        .nodes()
-        .filter_map(ElementRef::wrap)
-        .position(|element| element == first)
-        .unwrap();
-    let scope = ObservationScope::start(SvgGuardLimits::default());
-    let matches = count_svg_images(&document).unwrap();
-    assert_eq!(matches, 2);
-    assert_eq!(scope.stats().usage.first_match_ordinal, Some(ordinal));
 }
 
 #[test]
