@@ -616,12 +616,7 @@ fn run(arguments: Arguments) -> Result<()> {
     if STOP_REQUESTED.load(Ordering::Relaxed) {
         return Ok(());
     }
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .thread_name("weread-network")
-        .enable_all()
-        .build()
-        .context("Create background workers")?;
+    let runtime = Arc::new(weread::jobs::LazyTokioRuntime::new());
     let startup_readonly = if wait_display_ready && !arguments.demo && initial_screen.is_empty() {
         Some(App::prewarm_readonly_startup(&startup_data_dir))
     } else {
@@ -678,7 +673,7 @@ fn run(arguments: Arguments) -> Result<()> {
             fonts: font_records,
         },
         platform.clone(),
-        &runtime,
+        runtime.clone().into(),
         arguments.kindle,
         cover_preloader,
         startup_readonly,

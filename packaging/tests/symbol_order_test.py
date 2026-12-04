@@ -193,6 +193,9 @@ class SymbolOrderTests(unittest.TestCase):
         self.assertIsNone(
             classify("lib.o", "_ZN12", "png::decoder::Decoder::read_info", hot)
         )
+        self.assertIsNone(
+            classify("lib.o", "_ZN13", "tokio::runtime::builder::Builder::build", hot)
+        )
 
     def test_ring_exclusion_does_not_drop_string_reordering_or_sqlite_symbols(self):
         hot = {"InnerAppWindow"}

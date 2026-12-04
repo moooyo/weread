@@ -589,10 +589,6 @@ def classify_startup_phase(
                 "serde::",
                 "itoa::",
                 "ryu::",
-                "tokio::runtime::",
-                "tokio::sync::",
-                "tokio::time::",
-                "mio::",
                 "parking_lot",
             )
         )

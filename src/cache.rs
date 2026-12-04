@@ -135,6 +135,7 @@ pub struct FileCache {
     connection: Connection,
     text_encoding: CacheTextEncoding,
     identity: u64,
+    maintenance_pending: std::cell::Cell<bool>,
     #[cfg(test)]
     inventory_reads: Rc<std::cell::Cell<InventoryReadStats>>,
 }
@@ -1017,6 +1018,23 @@ impl Drop for PendingObject<'_> {
 
 impl FileCache {
     pub fn open(root: impl AsRef<Path>, maximum_bytes: u64) -> Result<Self> {
+        Self::open_inner(root, maximum_bytes, false)
+    }
+
+    /// Open the cache index for startup reads without blocking the initial
+    /// screen on directory-wide recovery or budget eviction. Call
+    /// [`complete_deferred_maintenance`](Self::complete_deferred_maintenance)
+    /// once the first frame is presented (or let the first mutating write run
+    /// it automatically).
+    pub fn open_deferred_maintenance(root: impl AsRef<Path>, maximum_bytes: u64) -> Result<Self> {
+        Self::open_inner(root, maximum_bytes, true)
+    }
+
+    fn open_inner(
+        root: impl AsRef<Path>,
+        maximum_bytes: u64,
+        defer_maintenance: bool,
+    ) -> Result<Self> {
         ensure!(
             maximum_bytes > 0 && maximum_bytes <= i64::MAX as u64,
             "invalid cache budget"
@@ -1068,8 +1086,12 @@ impl FileCache {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
-            fs::set_permissions(index, fs::Permissions::from_mode(0o600))?;
+            if fs::metadata(&root)?.permissions().mode() & 0o777 != 0o700 {
+                fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+            }
+            if fs::metadata(&index)?.permissions().mode() & 0o777 != 0o600 {
+                fs::set_permissions(index, fs::Permissions::from_mode(0o600))?;
+            }
         }
         let cache = Self {
             root,
@@ -1077,12 +1099,25 @@ impl FileCache {
             text_encoding: CacheTextEncoding::read(&connection)?,
             connection,
             identity: NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed),
+            maintenance_pending: std::cell::Cell::new(defer_maintenance),
             #[cfg(test)]
             inventory_reads: Rc::new(std::cell::Cell::new(InventoryReadStats::default())),
         };
-        cache.recover()?;
-        cache.evict_to_budget()?;
+        if !defer_maintenance {
+            cache.recover()?;
+            cache.evict_to_budget()?;
+        }
         Ok(cache)
+    }
+
+    pub fn complete_deferred_maintenance(&self) -> Result<()> {
+        if !self.maintenance_pending.get() {
+            return Ok(());
+        }
+        self.recover()?;
+        self.evict_to_budget()?;
+        self.maintenance_pending.set(false);
+        Ok(())
     }
 
     pub fn root(&self) -> &Path {
@@ -2626,6 +2661,7 @@ impl FileCache {
     }
 
     pub fn set_pinned(&self, key: &str, pinned: bool) -> Result<bool> {
+        self.complete_deferred_maintenance()?;
         let Some(current) = self.pinned_state(key)? else {
             return Ok(false);
         };
@@ -2665,6 +2701,7 @@ impl FileCache {
         key: &str,
         protection: Option<&Rc<RefCell<DestinationProtection>>>,
     ) -> Result<bool> {
+        self.complete_deferred_maintenance()?;
         let mut budget = self.inventory_budget();
         let revision = self.inventory_revision()?;
         let entry = self.entry_with_budget(key, &mut budget)?;
@@ -2701,6 +2738,7 @@ impl FileCache {
     }
 
     pub fn clear_unpinned(&self) -> Result<u64> {
+        self.complete_deferred_maintenance()?;
         let mut budget = self.inventory_budget();
         let revision = self.inventory_revision()?;
         let (entries, names) = self.paired_inventory(&mut budget, InventoryUse::Entries, true)?;
@@ -2758,6 +2796,7 @@ impl FileCache {
         extension: &str,
         mut verification: Option<&mut VerificationScope>,
     ) -> Result<PathBuf> {
+        self.complete_deferred_maintenance()?;
         ensure!(!key.is_empty() && !key.contains('\0'), "invalid cache key");
         let size = bytes.len() as u64;
         ensure!(
@@ -4418,6 +4457,37 @@ mod tests {
         drop(cache);
         fs::remove_dir_all(root)?;
         fs::remove_file(external)?;
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_maintenance_skips_startup_recovery_and_runs_before_writes_or_on_demand() -> Result<()> {
+        let root = temporary_root();
+        let initial = FileCache::open(&root, 1024)?;
+        let saved = initial.put("cover-1", b"cover-bytes")?;
+        drop(initial);
+
+        let orphan = root.join(".tmp-1234-1");
+        fs::write(&orphan, b"stale-temp")?;
+
+        let cache = FileCache::open_deferred_maintenance(&root, 1024)?;
+        assert!(orphan.exists(), "open_deferred_maintenance must not scan/recover before first frame");
+        assert_eq!(cache.get("cover-1")?, Some(saved));
+        assert!(orphan.exists(), "read-only lookup must not trigger deferred maintenance");
+
+        cache.complete_deferred_maintenance()?;
+        assert!(!orphan.exists(), "complete_deferred_maintenance must clean up orphan temp objects");
+
+        // Re-verify first mutating write also runs deferred maintenance automatically.
+        drop(cache);
+        let orphan2 = root.join(".tmp-1234-2");
+        fs::write(&orphan2, b"stale-temp-2")?;
+        let cache2 = FileCache::open_deferred_maintenance(&root, 1024)?;
+        assert!(orphan2.exists());
+        let _ = cache2.put("cover-2", b"second-cover")?;
+        assert!(!orphan2.exists(), "mutating write must run deferred maintenance first");
+        drop(cache2);
+        fs::remove_dir_all(root)?;
         Ok(())
     }
 }

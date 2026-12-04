@@ -663,14 +663,22 @@ impl App {
         platform: Arc<Platform>,
         runtime: &tokio::runtime::Runtime,
     ) -> Result<Rc<RefCell<Self>>> {
-        Self::attach_with_startup(ui, options, platform, runtime, false, None, None)
+        Self::attach_with_startup(
+            ui,
+            options,
+            platform,
+            crate::jobs::JobsRuntime::Ready(runtime.handle().clone()),
+            false,
+            None,
+            None,
+        )
     }
 
     pub fn attach_with_startup(
         ui: &AppWindow,
         options: AppOptions,
         platform: Arc<Platform>,
-        runtime: &tokio::runtime::Runtime,
+        runtime: crate::jobs::JobsRuntime,
         defer_post_frame_work: bool,
         startup_cover_preloader: Option<StartupCoverPreloader>,
         mut startup_readonly: Option<StartupReadonlyState>,
@@ -687,7 +695,11 @@ impl App {
         if options.demo {
             crate::demo::seed(&store)?;
         }
-        let cache = FileCache::open(data_dir.join("covers"), 96 * 1024 * 1024)?;
+        let cache = if defer_post_frame_work && options.initial_screen.is_empty() && !options.demo {
+            FileCache::open_deferred_maintenance(data_dir.join("covers"), 96 * 1024 * 1024)?
+        } else {
+            FileCache::open(data_dir.join("covers"), 96 * 1024 * 1024)?
+        };
         let book_assets = LazyBookAssets::new(data_dir.join("images"), 512 * 1024 * 1024);
         if options.demo {
             crate::demo::seed_images(&store, book_assets.get(&store)?)?;
@@ -719,11 +731,7 @@ impl App {
         store.invalidate_content_ownership(content_owner.as_deref())?;
         let deferred_session = session.filter(|s| s.is_configured());
         let (sender, events) = mpsc::channel();
-        let jobs = Jobs::new_with_deferred_session(
-            runtime.handle().clone(),
-            sender,
-            deferred_session,
-        )?;
+        let jobs = Jobs::new_with_deferred_session(runtime, sender, deferred_session)?;
         let mut prefs = if let Some(prefetched) = startup_readonly
             .as_mut()
             .and_then(|state| state.prefs.take())
@@ -1036,6 +1044,7 @@ impl App {
     }
 
     fn run_post_attach_work(&mut self) -> Result<()> {
+        self.cache.complete_deferred_maintenance()?;
         self.ensure_deferred_mp_state_loaded()?;
         if self.deferred_report_recovery_pending {
             self.deferred_report_recovery_pending = false;

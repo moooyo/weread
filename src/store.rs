@@ -5642,6 +5642,27 @@ impl Store {
     /// Downgrade another Web account's access proof without deleting its local text or notes.
     pub fn invalidate_content_ownership(&self, account_key: Option<&str>) -> Result<()> {
         let owner = account_key.filter(|owner| !owner.is_empty());
+        let has_stale: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chapters
+              WHERE book_id IN (SELECT id FROM books WHERE source='weread')
+                AND content_status<>'unknown'
+                AND (?1 IS NULL OR content_account_key<>?1)
+              LIMIT 1)",
+            [owner],
+            |row| row.get(0),
+        )?;
+        let has_complete: bool = if has_stale {
+            true
+        } else {
+            self.connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM download_tasks WHERE status='complete' LIMIT 1)",
+                [],
+                |row| row.get(0),
+            )?
+        };
+        if !has_stale && !has_complete {
+            return Ok(());
+        }
         let transaction = self.connection.unchecked_transaction()?;
         let changed = transaction.execute(
             "UPDATE chapters SET content_status='unknown'

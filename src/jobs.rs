@@ -524,8 +524,90 @@ enum ClientSlot {
 }
 
 /// Owns one bounded chapter task and any independent metadata requests.
+/// Lazily initializes the multi-threaded Tokio worker pool on first async job,
+/// avoiding worker thread creation, epoll setup, and Tokio/mio `.text` page
+/// faults before the first Kindle screen is presented.
+pub struct LazyTokioRuntime {
+    runtime: Mutex<Option<tokio::runtime::Runtime>>,
+}
+
+impl LazyTokioRuntime {
+    pub fn new() -> Self {
+        Self {
+            runtime: Mutex::new(None),
+        }
+    }
+
+    pub fn handle(&self) -> std::io::Result<Handle> {
+        let mut guard = self
+            .runtime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_none() {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("weread-network")
+                .enable_all()
+                .build()?;
+            *guard = Some(runtime);
+        }
+        Ok(guard.as_ref().expect("runtime initialized").handle().clone())
+    }
+
+    pub fn is_initialized(&self) -> bool {
+        self.runtime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    pub fn shutdown_timeout(&self, timeout: Duration) {
+        let runtime = self
+            .runtime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(runtime) = runtime {
+            runtime.shutdown_timeout(timeout);
+        }
+    }
+}
+
+impl Default for LazyTokioRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Clone)]
+pub enum JobsRuntime {
+    Ready(Handle),
+    Lazy(Arc<LazyTokioRuntime>),
+}
+
+impl From<Handle> for JobsRuntime {
+    fn from(handle: Handle) -> Self {
+        Self::Ready(handle)
+    }
+}
+
+impl From<Arc<LazyTokioRuntime>> for JobsRuntime {
+    fn from(lazy: Arc<LazyTokioRuntime>) -> Self {
+        Self::Lazy(lazy)
+    }
+}
+
+impl JobsRuntime {
+    fn resolve(&self) -> source::Result<Handle> {
+        match self {
+            Self::Ready(handle) => Ok(handle.clone()),
+            Self::Lazy(lazy) => lazy.handle().map_err(|_| SourceError::Network),
+        }
+    }
+}
+
 pub struct Jobs {
-    handle: Handle,
+    handle: JobsRuntime,
     sender: Sender<JobEvent>,
     client: Arc<Mutex<ClientSlot>>,
     anonymous: OnceLock<WeReadClient>,
@@ -548,7 +630,7 @@ pub struct Jobs {
 
 impl Jobs {
     pub fn new(
-        handle: Handle,
+        handle: impl Into<JobsRuntime>,
         sender: Sender<JobEvent>,
         client: Option<WeReadClient>,
     ) -> source::Result<Self> {
@@ -556,13 +638,13 @@ impl Jobs {
             Some(client) => ClientSlot::Ready(client),
             None => ClientSlot::None,
         };
-        Ok(Self::from_slot(handle, sender, slot))
+        Ok(Self::from_slot(handle.into(), sender, slot))
     }
 
     /// Defer constructing `reqwest::Client` and TLS root stores until the
     /// first network job runs, while validating persisted session cookies now.
     pub fn new_with_deferred_session(
-        handle: Handle,
+        handle: impl Into<JobsRuntime>,
         sender: Sender<JobEvent>,
         session: Option<AuthSession>,
     ) -> source::Result<Self> {
@@ -573,10 +655,10 @@ impl Jobs {
             }
             None => ClientSlot::None,
         };
-        Ok(Self::from_slot(handle, sender, slot))
+        Ok(Self::from_slot(handle.into(), sender, slot))
     }
 
-    fn from_slot(handle: Handle, sender: Sender<JobEvent>, slot: ClientSlot) -> Self {
+    fn from_slot(handle: JobsRuntime, sender: Sender<JobEvent>, slot: ClientSlot) -> Self {
         Self {
             handle,
             sender,
@@ -1000,12 +1082,16 @@ impl Jobs {
                 ));
             }
         };
+        let runtime_handle = match self.handle.resolve() {
+            Ok(handle) => handle,
+            Err(error) => return Some(JobEvent::new(request, account_epoch, finish(Err(error)))),
+        };
         let live_account_epoch = self.account_epoch.clone();
         let epoch = self.login_epoch.load(Ordering::SeqCst);
         let live_epoch = self.login_epoch.clone();
         let changed = self.login_changed.clone();
         let sender = self.sender.clone();
-        self.handle.spawn(async move {
+        runtime_handle.spawn(async move {
             let cancelled = changed.notified();
             tokio::pin!(cancelled);
             cancelled.as_mut().enable();
@@ -1091,6 +1177,19 @@ impl Jobs {
         let live_epoch = self.account_epoch.clone();
         let client = self.current_client();
         let sender = self.sender.clone();
+        let runtime_handle = match self.handle.resolve() {
+            Ok(handle) => handle,
+            Err(error) => {
+                return Some(JobEvent::new(
+                    request,
+                    epoch,
+                    JobResult::DownloadFailed {
+                        task_id: task.id,
+                        error,
+                    },
+                ));
+            }
+        };
         let active = self.download.clone();
         let preparation = self.download_preparation.clone();
         let fetches = self.download_fetches.clone();
@@ -1110,7 +1209,7 @@ impl Jobs {
             abort: None,
         });
         let active_for_job = active.clone();
-        let handle = self.handle.spawn(async move {
+        let handle = runtime_handle.spawn(async move {
             let mut run = run;
             let operation = download_chapters(
                 &client,
@@ -1340,11 +1439,15 @@ impl Jobs {
                 ));
             }
         };
+        let runtime_handle = match self.handle.resolve() {
+            Ok(handle) => handle,
+            Err(error) => return Some(JobEvent::new(request, epoch, finish(Err(error)))),
+        };
         let live_epoch = self.account_epoch.clone();
         let client = self.current_client();
         let sender = self.sender.clone();
         let account_changed = self.account_changed.clone();
-        self.handle.spawn(async move {
+        runtime_handle.spawn(async move {
             // Transfer admission into the queued result. Parsing, UI processing
             // and discarding its payload all remain covered by the same credit.
             let changed = account_changed.notified();
@@ -2877,5 +2980,22 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn lazy_tokio_runtime_defers_worker_startup_until_first_use() {
+        let lazy = Arc::new(LazyTokioRuntime::new());
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        let jobs = Jobs::new_with_deferred_session(lazy.clone(), sender, None).unwrap();
+        assert!(!lazy.is_initialized());
+        drop(jobs);
+        lazy.shutdown_timeout(Duration::from_secs(1));
+        assert!(!lazy.is_initialized());
+
+        let handle = lazy.handle().unwrap();
+        assert!(lazy.is_initialized());
+        assert_eq!(handle.block_on(async { 42 }), 42);
+        lazy.shutdown_timeout(Duration::from_secs(1));
+        assert!(!lazy.is_initialized());
     }
 }
