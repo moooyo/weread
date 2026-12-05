@@ -5,10 +5,24 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import json
+import importlib.util
 from pathlib import Path
 import stat
 import zipfile
+
+
+BYTE_VERIFIED_ZIP_MODULE = (
+    Path(__file__).resolve().parents[1] / "third_party/kindle-dev-kit/tools/byte_verified_zip.py"
+)
+
+
+def _load_byte_verified_zip():
+    spec = importlib.util.spec_from_file_location("kindle_dev_kit_byte_verified_zip", BYTE_VERIFIED_ZIP_MODULE)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load shared verifier module: {BYTE_VERIFIED_ZIP_MODULE}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 REQUIRED = (
@@ -38,27 +52,21 @@ EXECUTABLE_INPUTS = frozenset((
 ))
 
 
-def verify_archive_bytes(staged: Path, output: Path, expected_names: list[str]) -> list[dict[str, object]]:
-    verified_members: list[dict[str, object]] = []
-    with zipfile.ZipFile(output, "r") as result:
-        actual_names = result.namelist()
-        if actual_names != expected_names:
-            raise ValueError("Archive member list differs from staging inventory")
-        bad = result.testzip()
-        if bad is not None:
-            raise ValueError(f"Archive CRC verification failed on member: {bad}")
-        for name in expected_names:
-            info = result.getinfo(name)
-            archived = result.read(name)
-            staged_bytes = (staged / name).read_bytes()
-            if archived != staged_bytes:
-                raise ValueError(f"Byte-for-byte mismatch between staging and archive for {name}")
-            verified_members.append({
-                "path": name,
-                "bytes": len(archived),
-                "crc32": f"{info.CRC:08x}",
-            })
-    return verified_members
+def verify_archive_bytes(
+    staged: Path,
+    output: Path,
+    expected_names: list[str],
+    *,
+    receipt_path: Path | None = None,
+) -> list[dict[str, object]]:
+    verifier = _load_byte_verified_zip()
+    receipt = verifier.verify_zip_against_staging(
+        output,
+        staged,
+        expected_paths=expected_names,
+        receipt_path=receipt_path,
+    )
+    return list(receipt["members"])
 
 
 def archive(staged: Path, output: Path, *, byte_verified: bool = False) -> dict[str, str]:
@@ -96,19 +104,11 @@ def archive(staged: Path, output: Path, *, byte_verified: bool = False) -> dict[
             info.compress_type = zipfile.ZIP_DEFLATED
             result.writestr(info, path.read_bytes())
     if byte_verified:
-        verified_members = verify_archive_bytes(staged, output, expected_names)
-        receipt_path = output.with_suffix(".byte-verification.json")
-        receipt_path.write_text(
-            json.dumps(
-                {
-                    "artifact": output.name,
-                    "member_count": len(verified_members),
-                    "byte_verified": True,
-                    "members": verified_members,
-                },
-                indent=2,
-            ) + "\n",
-            encoding="utf-8",
+        verify_archive_bytes(
+            staged,
+            output,
+            expected_names,
+            receipt_path=output.with_suffix(".byte-verification.json"),
         )
     checksums = {
         output.name: hashlib.sha256(output.read_bytes()).hexdigest(),

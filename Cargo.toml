@@ -9,7 +9,13 @@ publish = false
 [workspace]
 members = ["vendor/swash"]
 default-members = ["."]
-exclude = ["vendor/i-slint-core", "vendor/slint-backend-kindle", "vendor/zip", "vendor/zeno"]
+exclude = [
+    "vendor/i-slint-core",
+    "vendor/slint-backend-kindle",
+    "vendor/zip",
+    "vendor/zeno",
+    "third_party/kindle-dev-kit",
+]
 resolver = "3"
 
 [features]
@@ -30,6 +36,7 @@ flate2 = "1"
 owned_ttf_parser = "0.25"
 hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+kindle-hot-pages = { path = "third_party/kindle-dev-kit/crates/kindle-hot-pages" }
 libc = "0.2"
 md5 = "0.7"
 qrcode = { version = "0.14", default-features = false }

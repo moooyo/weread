@@ -23,7 +23,7 @@ if [ ! -f "${STUB_DIR}/libdl.a" ]; then
 fi
 : > "${ORDER_FILE}"
 
-RODATA_SCRIPT="${WORK_DIR}/packaging/kindle/kindle-rodata-order.ld"
+RODATA_SCRIPT="${WORK_DIR}/third_party/kindle-dev-kit/linker/kindle-rodata-buckets.ld"
 export RUSTFLAGS="-C linker=rust-lld -C linker-flavor=ld.lld -C link-arg=-L${STUB_DIR} -C link-arg=-T${RODATA_SCRIPT} -C link-arg=--symbol-ordering-file=${ORDER_FILE} -C link-arg=--no-warn-symbol-ordering -C link-arg=--Map=${MAP_FILE}"
 
 cd "${WORK_DIR}"
@@ -52,9 +52,14 @@ zig cc -target arm-linux-gnueabihf.2.17 -std=c11 -Wall -Wextra -Werror -O2 -s \
     -o "${WORK_DIR}/target/${TARGET}/release/weread-frame-guard"
 zig cc -target arm-linux-gnueabihf.2.4 -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-abi=hard \
     -std=c11 -O2 -Wall -Wextra -Werror -fstack-protector-strong -fPIE -pie \
-    -Wl,-z,relro,-z,now -s "${WORK_DIR}/packaging/kindle/native_query.c" -ldl \
+    -Wl,-z,relro,-z,now -s \
+    -I "${WORK_DIR}/third_party/kindle-dev-kit/c/dbus_lipc" \
+    "${WORK_DIR}/packaging/kindle/native_query.c" \
+    "${WORK_DIR}/third_party/kindle-dev-kit/c/dbus_lipc/kindle_dbus.c" -ldl \
     -o "${WORK_DIR}/target/${TARGET}/release/weread-native-query"
 zig cc -target arm-linux-musleabihf -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-abi=hard \
     -static -Os -std=c11 -Wall -Wextra -Werror -pthread -s \
+    -I "${WORK_DIR}/third_party/kindle-dev-kit/c/hot_pages" \
     "${WORK_DIR}/packaging/kindle/weread_launcher.c" \
+    "${WORK_DIR}/third_party/kindle-dev-kit/c/hot_pages/kindle_hot_pages.c" \
     -o "${WORK_DIR}/target/${TARGET}/release/weread-launcher"

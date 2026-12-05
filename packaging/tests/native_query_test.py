@@ -12,6 +12,8 @@ import threading
 import unittest
 
 SOURCE = Path(__file__).resolve().parents[1] / "kindle/native_query.c"
+DBUS_DIR = Path(__file__).resolve().parents[2] / "third_party/kindle-dev-kit/c/dbus_lipc"
+DBUS_SOURCE = DBUS_DIR / "kindle_dbus.c"
 MOCK = r'''
 #include <stdio.h>
 #include <stdlib.h>
@@ -115,7 +117,8 @@ class NativeQueryTests(unittest.TestCase):
                 ["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
                  "-DWEREAD_QUERY_TEST_FIXTURE=1",
                  f'-DWEREAD_QUERY_TEST_LIBRARY="{library}"',
-                 str(SOURCE), "-ldl", "-o", str(output)],
+                 "-I", str(DBUS_DIR),
+                 str(SOURCE), str(DBUS_SOURCE), "-ldl", "-o", str(output)],
                 check=True,
             )
 
@@ -502,15 +505,21 @@ class NativeQueryTests(unittest.TestCase):
         self.fb_seq.write_text("3\n3\n")
 
         def handle(conn, received):
-            # Batch 1: Hello + blanket:load + winmgr:epdcMode + powerd:state pipelined together
-            batch1 = [self._dbus_parse_call(conn) for _ in range(4)]
+            # Connect handshake: BEGIN + Hello
+            s_hello, d_hello, m_hello = self._dbus_parse_call(conn)
+            received.append((d_hello, m_hello))
+            conn.sendall(
+                self._dbus_encode_signal(99)
+                + self._dbus_encode_reply(2, 100, s_hello, struct.pack("<I", 4) + b":1.9\x00", "s")
+            )
+            # Batch 1: blanket:load + winmgr:epdcMode + powerd:state pipelined together
+            batch1 = [self._dbus_parse_call(conn) for _ in range(3)]
             received.append([(d, m) for _s, d, m in batch1])
-            s_hello, s_blanket, s_epdc, s_power = [item[0] for item in batch1]
+            s_blanket, s_epdc, s_power = [item[0] for item in batch1]
             # Interleave a NameAcquired signal and return Batch 1 replies out of order
             out = bytearray()
-            out.extend(self._dbus_encode_signal(100))
-            out.extend(self._dbus_encode_reply(2, 101, s_power, self._dbus_lipc_body(0, "active"), "us"))
-            out.extend(self._dbus_encode_reply(2, 102, s_hello, struct.pack("<I", 4) + b":1.9\x00", "s"))
+            out.extend(self._dbus_encode_signal(101))
+            out.extend(self._dbus_encode_reply(2, 102, s_power, self._dbus_lipc_body(0, "active"), "us"))
             out.extend(self._dbus_encode_reply(2, 103, s_epdc, self._dbus_lipc_body(0, "Y8INV"), "us"))
             out.extend(self._dbus_encode_reply(2, 104, s_blanket, self._dbus_lipc_body(0, "screensaver usb"), "us"))
             conn.sendall(out)
@@ -539,8 +548,8 @@ class NativeQueryTests(unittest.TestCase):
         self.assertEqual(
             received,
             [
+                ("org.freedesktop.DBus", "Hello"),
                 [
-                    ("org.freedesktop.DBus", "Hello"),
                     ("com.lab126.blanket", "getloadStr"),
                     ("com.lab126.winmgr", "getepdcModeStr"),
                     ("com.lab126.powerd", "getstateStr"),
@@ -557,12 +566,13 @@ class NativeQueryTests(unittest.TestCase):
         self.add_proc(proc_dir, 4201, "awesome", "S")
 
         def handle(conn, _received):
-            batch1 = [self._dbus_parse_call(conn) for _ in range(4)]
-            s_hello, s_blanket, s_epdc, s_power = [item[0] for item in batch1]
+            s_hello, _d_hello, _m_hello = self._dbus_parse_call(conn)
+            conn.sendall(self._dbus_encode_reply(2, 100, s_hello, struct.pack("<I", 4) + b":1.9\x00", "s"))
+            batch1 = [self._dbus_parse_call(conn) for _ in range(3)]
+            s_blanket, s_epdc, s_power = [item[0] for item in batch1]
             out = bytearray()
-            out.extend(self._dbus_encode_reply(2, 100, s_hello, struct.pack("<I", 4) + b":1.9\x00", "s"))
-            # Oversized (>8 KiB) reply for blanket:load must be drained and rejected cleanly.
-            out.extend(self._dbus_encode_reply(2, 101, s_blanket, self._dbus_lipc_body(0, "x" * 10000), "us"))
+            # Oversized (>1024 byte max_len) reply for blanket:load must be drained and rejected cleanly.
+            out.extend(self._dbus_encode_reply(2, 101, s_blanket, self._dbus_lipc_body(0, "x" * 2048), "us"))
             # D-Bus ERROR reply for epdcMode
             out.extend(self._dbus_encode_reply(3, 102, s_epdc, struct.pack("<I", 4) + b"fail\x00", "s"))
             # Non-zero LIPC status (2 = no such property) for powerd:state

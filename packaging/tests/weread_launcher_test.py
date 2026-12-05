@@ -15,21 +15,23 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 LAUNCHER_C = ROOT / "packaging/kindle/weread_launcher.c"
+HOT_PAGES_DIR = ROOT / "third_party/kindle-dev-kit/c/hot_pages"
+HOT_PAGES_C = HOT_PAGES_DIR / "kindle_hot_pages.c"
 
 
-def build_hot_pages(exe_path: Path, extents: list[tuple[int, int]]) -> bytes:
+def build_hot_pages(exe_path: Path, extents: list[tuple[int, int]], *, mtime_delta_sec: int = 0) -> bytes:
     st = exe_path.stat()
     header = struct.pack(
-        "<4sIQqqII",
-        b"WRHP",
-        1,
+        "<8sQqqB3sI",
+        b"KHOT0001",
         st.st_size,
-        st.st_mtime_ns // 1_000_000_000,
+        (st.st_mtime_ns // 1_000_000_000) + mtime_delta_sec,
         st.st_mtime_ns % 1_000_000_000,
-        len(extents),
         0,
+        b"\x00\x00\x00",
+        len(extents),
     )
-    body = b"".join(struct.pack("<II", off, length) for off, length in extents)
+    body = b"".join(struct.pack("<QI", off, length) for off, length in extents)
     return header + body
 
 
@@ -47,7 +49,10 @@ class WereadLauncherTests(unittest.TestCase):
                 "-Wextra",
                 "-Werror",
                 "-pthread",
+                "-I",
+                str(HOT_PAGES_DIR),
                 str(LAUNCHER_C),
+                str(HOT_PAGES_C),
                 "-o",
                 str(cls.bin),
             ],
@@ -171,8 +176,9 @@ class WereadLauncherTests(unittest.TestCase):
 
             # Extents: [0, 4096] + [12288, 4096] (8 KiB gap <= 32 KiB -> merged into 16384)
             # plus [81920, 4096] (64 KiB gap > 32 KiB -> separate extent) -> 2 merged extents, 20480 bytes.
+            # Shift mtime by +1s to verify FAT32 2-second quantization tolerance.
             (data_dir / "hot-pages.v1").write_bytes(
-                build_hot_pages(target, [(0, 4096), (12288, 4096), (81920, 4096)])
+                build_hot_pages(target, [(0, 4096), (12288, 4096), (81920, 4096)], mtime_delta_sec=1)
             )
             trace = root / "trace.log"
             env = os.environ | {"WEREAD_LAUNCHER_TRACE": str(trace)}

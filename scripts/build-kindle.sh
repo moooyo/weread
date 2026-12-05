@@ -31,14 +31,19 @@ else
 fi
 zig cc -target arm-linux-gnueabihf.2.4 -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-abi=hard \
     -std=c11 -O2 -Wall -Wextra -Werror -fstack-protector-strong -fPIE -pie \
-    -Wl,-z,relro,-z,now -s "$REPO_ROOT/packaging/kindle/native_query.c" -ldl \
+    -Wl,-z,relro,-z,now -s \
+    -I "$REPO_ROOT/third_party/kindle-dev-kit/c/dbus_lipc" \
+    "$REPO_ROOT/packaging/kindle/native_query.c" \
+    "$REPO_ROOT/third_party/kindle-dev-kit/c/dbus_lipc/kindle_dbus.c" -ldl \
     -o "$CARGO_TARGET_DIR/$TARGET/release/weread-native-query"
 zig cc -target arm-linux-musleabihf -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-abi=hard \
     -static -Os -std=c11 -Wall -Wextra -Werror -pthread -s \
+    -I "$REPO_ROOT/third_party/kindle-dev-kit/c/hot_pages" \
     "$REPO_ROOT/packaging/kindle/weread_launcher.c" \
+    "$REPO_ROOT/third_party/kindle-dev-kit/c/hot_pages/kindle_hot_pages.c" \
     -o "$CARGO_TARGET_DIR/$TARGET/release/weread-launcher"
 
-mkdir -p "$STAGED_APP/config" "$STAGED_APP/licenses/fonts" "$STAGED_APP/licenses/pinyin" "$STAGED_APP/licenses/backend" "$STAGED_APP/licenses/zip" "$STAGED_APP/licenses/core" "$STAGED_APP/licenses/renderer" "$STAGED_APP/licenses/swash" "$STAGED_APP/licenses/zeno" "$STAGING_ROOT/documents"
+mkdir -p "$STAGED_APP/config" "$STAGED_APP/licenses/fonts" "$STAGED_APP/licenses/pinyin" "$STAGED_APP/licenses/backend" "$STAGED_APP/licenses/zip" "$STAGED_APP/licenses/core" "$STAGED_APP/licenses/renderer" "$STAGED_APP/licenses/swash" "$STAGED_APP/licenses/zeno" "$STAGED_APP/licenses/kindle-dev-kit" "$STAGING_ROOT/documents"
 # Remove the retired helper if this build reuses an older staging directory.
 rm -f -- "$STAGED_APP/weread-wifi-helper"
 install -m 755 "$CARGO_TARGET_DIR/$TARGET/release/weread" "$STAGED_APP/weread"
@@ -80,6 +85,9 @@ for notice in LICENSE-MIT LICENSE-APACHE UPSTREAM_REVISION PATCHES.md SOURCE_PRO
 done
 for notice in LICENSE-MIT LICENSE-APACHE UPSTREAM_REVISION PATCHES.md SOURCE_PROVENANCE.json; do
     install -m 644 "$REPO_ROOT/vendor/zeno/$notice" "$STAGED_APP/licenses/zeno/$notice"
+done
+for notice in LICENSE THIRD_PARTY_NOTICES.md; do
+    install -m 644 "$REPO_ROOT/third_party/kindle-dev-kit/$notice" "$STAGED_APP/licenses/kindle-dev-kit/$notice"
 done
 # Fonts, icons, dictionary and interface strings are embedded in the binary.
 # Runtime account files and content directories are never package inputs.
