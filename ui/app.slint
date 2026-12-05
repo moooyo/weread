@@ -1,5 +1,6 @@
 import { KindleTheme } from "@kindle-ui/base/theme.slint";
 import { KindleSleepScreen, KindleSleepModel } from "@kindle-ui/base/sleep-screen.slint";
+import { KindleModalDialog } from "@kindle-ui/shell/index.slint";
 import { Theme } from "theme.slint";
 import { Strings } from "strings.slint";
 import { ActionButton, IconButton, Icon, RadioChoiceRow, ProgressTrack, PressArea, Toast } from "widgets.slint";
@@ -203,44 +204,31 @@ export component AppWindow inherits Window {
             width: min(parent.width - 16px, Theme.scribe ? 344px : 264px);
         }
     }
-    if ShellModel.dialog-kind != "" && ShellModel.dialog-kind != "more": Rectangle {
+    if ShellModel.dialog-kind != "" && ShellModel.dialog-kind != "more": KindleModalDialog {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
         background: transparent;
-        TouchArea { clicked => { ShellModel.event("dialog-outside", ""); } }
-        Rectangle {
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            width: min(parent.width - Theme.page-margin * 2, Theme.scribe ? 580px : parent.width);
-            height: min(parent.height - 80px, dialog-content.preferred-height + 48px);
-            background: Theme.paper; border-width: 2px; border-color: Theme.ink; border-radius: 0px;
-            TouchArea { }
-            dialog-content := VerticalLayout {
-                padding: 24px; spacing: 20px;
-                Text { text: ShellModel.dialog-title; font-family: Theme.serif-font; font-size: 24px; font-weight: 700; wrap: word-wrap; }
-                if ShellModel.dialog-body != "": Text { text: ShellModel.dialog-body; font-family: Theme.ui-font; font-size: 17px; color: Theme.secondary; wrap: word-wrap; }
-                if ShellModel.dialog-kind == "download": VerticalLayout {
-                    spacing: 0px;
-                    if ShellModel.dialog-summary != "": Text { text: ShellModel.dialog-summary; font-family: Theme.ui-font; font-size: 17px; wrap: word-wrap; }
-                    if ShellModel.dialog-size != "": Text { text: ShellModel.dialog-size; color: Theme.secondary; font-family: Theme.ui-font; font-size: 14px; wrap: word-wrap; }
-                    Rectangle { height: 1px; background: Theme.line; }
-                    RadioChoiceRow { text: Strings.text-only; selected: !ShellModel.dialog-images; clicked => { ShellModel.event("dialog-images", "false"); } }
-                    RadioChoiceRow { text: Strings.text-with-images; selected: ShellModel.dialog-images; clicked => { ShellModel.event("dialog-images", "true"); } }
-                }
-                if ShellModel.dialog-kind == "downloading": VerticalLayout {
-                    spacing: 12px;
-                    Text { text: ShellModel.dialog-completed; font-family: Theme.ui-font; font-size: 17px; font-weight: 700; wrap: word-wrap; }
-                    ProgressTrack { value: ShellModel.dialog-progress; height: 12px; }
-                }
-                if ShellModel.dialog-kind == "jump": Rectangle {
-                    height: 48px; border-width: 2px; border-color: Theme.ink; border-radius: 0px;
-                    TextInput { x: 12px; width: parent.width - 24px; text <=> ShellModel.dialog-input; input-type: number; font-family: Theme.ui-font; font-size: 20px; vertical-alignment: center; edited => { ShellModel.event("dialog-input", self.text); } accepted => { ShellModel.event("dialog-primary", ""); } }
-                }
-                HorizontalLayout {
-                    spacing: 12px;
-                    if ShellModel.dialog-secondary != "": ActionButton { text: ShellModel.dialog-secondary; clicked => { ShellModel.event("dialog-secondary", ""); } }
-                    Rectangle { horizontal-stretch: 1; }
-                    if ShellModel.dialog-primary != "": ActionButton { text: ShellModel.dialog-primary; primary: true; clicked => { ShellModel.event("dialog-primary", ""); } }
-                }
-            }
+        title: ShellModel.dialog-title;
+        message: ShellModel.dialog-body;
+        confirm-label: ShellModel.dialog-primary;
+        cancel-label: ShellModel.dialog-secondary;
+        confirmed => { ShellModel.event("dialog-primary", ""); }
+        dismissed => { ShellModel.event("dialog-outside", ""); }
+        if ShellModel.dialog-kind == "download": VerticalLayout {
+            spacing: 0px;
+            if ShellModel.dialog-summary != "": Text { text: ShellModel.dialog-summary; font-family: Theme.ui-font; font-size: 17px; wrap: word-wrap; }
+            if ShellModel.dialog-size != "": Text { text: ShellModel.dialog-size; color: Theme.secondary; font-family: Theme.ui-font; font-size: 14px; wrap: word-wrap; }
+            Rectangle { height: 1px; background: Theme.line; }
+            RadioChoiceRow { text: Strings.text-only; selected: !ShellModel.dialog-images; clicked => { ShellModel.event("dialog-images", "false"); } }
+            RadioChoiceRow { text: Strings.text-with-images; selected: ShellModel.dialog-images; clicked => { ShellModel.event("dialog-images", "true"); } }
+        }
+        if ShellModel.dialog-kind == "downloading": VerticalLayout {
+            spacing: 12px;
+            Text { text: ShellModel.dialog-completed; font-family: Theme.ui-font; font-size: 17px; font-weight: 700; wrap: word-wrap; }
+            ProgressTrack { value: ShellModel.dialog-progress; height: 12px; }
+        }
+        if ShellModel.dialog-kind == "jump": Rectangle {
+            height: 48px; border-width: 2px; border-color: Theme.ink; border-radius: 0px;
+            TextInput { x: 12px; width: parent.width - 24px; text <=> ShellModel.dialog-input; input-type: number; font-family: Theme.ui-font; font-size: 20px; vertical-alignment: center; edited => { ShellModel.event("dialog-input", self.text); } accepted => { ShellModel.event("dialog-primary", ""); } }
         }
     }
     if KindleSleepModel.active: KindleSleepScreen {

@@ -2120,10 +2120,12 @@ impl App {
 
     fn render_clock(&mut self) {
         if let Some(ui) = self.ui.upgrade() {
-            let clock = Utc::now()
-                .with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
-                .format("%H:%M")
-                .to_string();
+            let clock = kindle_hw::system::format_local_hhmm().unwrap_or_else(|| {
+                Utc::now()
+                    .with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
+                    .format("%H:%M")
+                    .to_string()
+            });
             let shell = ui.global::<ShellModel>();
             if shell.get_clock().as_str() == clock {
                 return;

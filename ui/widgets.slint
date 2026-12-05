@@ -1,3 +1,5 @@
+import { KindleIconButton, KindleProgressTrack, KindleToggleRow } from "@kindle-ui/base/widgets.slint";
+import { KindlePageHeader, KindleFilterChip, KindleRadioRow, KindleChoiceTile, KindleSwipeArea } from "@kindle-ui/shell/index.slint";
 import { Theme } from "theme.slint";
 import { Strings } from "strings.slint";
 
@@ -76,33 +78,11 @@ export component PressArea inherits TouchArea {
     }
 }
 
-export component SwipeTouchArea inherits TouchArea {
-    callback tapped();
+export component SwipeTouchArea inherits KindleSwipeArea {
+    threshold: 64px;
     callback swiped(int);
-    property <length> start-x;
-    property <length> start-y;
-    property <bool> suppress-click;
-    pointer-event(event) => {
-        if event.kind == PointerEventKind.down {
-            root.start-x = self.mouse-x;
-            root.start-y = self.mouse-y;
-            root.suppress-click = false;
-            Theme.refresh("press");
-        }
-        if event.kind == PointerEventKind.up {
-            if abs(self.mouse-x - root.start-x) >= 64px && abs(self.mouse-x - root.start-x) > abs(self.mouse-y - root.start-y) {
-                root.suppress-click = true;
-                root.swiped(self.mouse-x < root.start-x ? 1 : -1);
-            } else if abs(self.mouse-y - root.start-y) >= 64px {
-                root.suppress-click = true;
-            }
-            Theme.refresh("release");
-        }
-        if event.kind == PointerEventKind.cancel {
-            Theme.refresh("release");
-        }
-    }
-    clicked => { if !root.suppress-click && abs(self.mouse-x - root.start-x) < 64px && abs(self.mouse-y - root.start-y) < 64px { root.tapped(); } }
+    swiped-left => { root.swiped(1); }
+    swiped-right => { root.swiped(-1); }
 }
 
 export component ActionButton inherits Rectangle {
@@ -218,22 +198,25 @@ export component PageHeader inherits Rectangle {
     callback back();
     callback menu();
     height: 52px;
-    property <length> side-width: max(48px, back-action.preferred-width);
-    HorizontalLayout {
-        padding-left: 8px;
-        padding-right: 8px;
-        Rectangle { width: root.side-width; back-action := IconButton { x: 0px; icon: "back"; text: root.back-text; label: root.back-text == "" ? Strings.back : root.back-text; clicked => { root.back(); } } }
-        Text { text: root.title; font-family: Theme.ui-font; font-size: 18px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; horizontal-stretch: 1; }
-        Rectangle { width: root.side-width; if root.more: IconButton { x: parent.width - 48px; icon: "more"; label: Strings.more; clicked => { root.menu(); } } }
+    KindlePageHeader {
+        width: parent.width;
+        height: parent.height;
+        title: root.title;
+        show-back: true;
+        back-label: root.back-text == "" ? Strings.back : root.back-text;
+        show-rule: root.separator;
+        edge: 8px;
+        back => { root.back(); }
+        if root.more: KindleIconButton {
+            icon: "more";
+            label: Strings.more;
+            clicked => { root.menu(); }
+        }
     }
-    if root.separator: Rectangle { x: 0px; y: parent.height - 1px; width: parent.width; height: 1px; background: Theme.line; }
 }
 
-export component ProgressTrack inherits Rectangle {
-    in property <float> value: 0;
+export component ProgressTrack inherits KindleProgressTrack {
     height: 4px;
-    background: Theme.fill;
-    Rectangle { x: 0px; y: 0px; width: parent.width * clamp(root.value, 0, 1); height: parent.height; background: Theme.ink; }
 }
 
 export component ToggleRow inherits Rectangle {
@@ -243,52 +226,22 @@ export component ToggleRow inherits Rectangle {
     in property <bool> enabled: true;
     callback toggled();
     height: root.subtitle == "" ? 56px : 72px;
-    border-width: 0px;
-    background: touch.pressed && root.enabled ? Theme.ink : Theme.paper;
-    accessible-role: checkbox;
-    accessible-label: root.text;
-    accessible-checkable: true;
-    accessible-checked: root.checked;
-    accessible-enabled: root.enabled;
-    HorizontalLayout {
-        padding-left: 8px; padding-right: 8px; spacing: 16px;
-        VerticalLayout {
-            alignment: center; spacing: 4px;
-            Text { text: root.text; color: !root.enabled ? Theme.muted : touch.pressed ? Theme.paper : Theme.ink; font-family: Theme.ui-font; font-size: 18px; vertical-alignment: center; }
-            if root.subtitle != "": Text { text: root.subtitle; color: touch.pressed ? Theme.paper : Theme.secondary; font-family: Theme.ui-font; font-size: 14px; }
-        }
-        Rectangle { horizontal-stretch: 1; }
-        Rectangle {
-            width: 48px;
-            Rectangle {
-                x: 0px; y: (parent.height - 28px) / 2; width: 48px; height: 28px; border-width: root.enabled ? 2px : 0px; border-radius: 0px; border-color: Theme.ink; background: root.enabled && root.checked ? Theme.ink : Theme.paper;
-                if !root.enabled: DashedOutline { x: 0px; y: 0px; width: parent.width; height: parent.height; radius: 0px; }
-                Rectangle { x: root.checked ? 24px : 4px; y: 4px; width: 20px; height: 20px; border-radius: 0px; border-width: root.enabled ? 0px : 2px; border-color: Theme.line; background: !root.enabled ? Theme.paper : root.checked ? Theme.paper : Theme.ink; }
-            }
-        }
+    KindleToggleRow {
+        width: parent.width;
+        height: parent.height;
+        text: root.text;
+        subtitle: root.subtitle;
+        checked: root.checked;
+        enabled: root.enabled;
+        separator: true;
+        toggled => { root.toggled(); }
     }
-    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
-    touch := PressArea { enabled: root.enabled; clicked => { root.toggled(); } }
 }
 
-export component Choice inherits Rectangle {
+export component Choice inherits KindleChoiceTile {
     in property <string> text;
-    in property <bool> selected;
-    in property <bool> enabled: true;
-    callback clicked();
+    title: root.text;
     height: 48px;
-    min-width: 48px;
-    preferred-width: label.preferred-width + 24px;
-    border-width: root.enabled ? 2px : 0px;
-    border-color: Theme.ink;
-    border-radius: 0px;
-    background: root.enabled && (root.selected || touch.pressed) ? Theme.ink : Theme.paper;
-    if !root.enabled: DashedOutline { x: 0px; y: 0px; width: parent.width; height: parent.height; }
-    accessible-role: button;
-    accessible-label: root.text;
-    accessible-enabled: root.enabled;
-    label := Text { text: root.text; color: !root.enabled ? Theme.muted : root.selected || touch.pressed ? Theme.paper : Theme.ink; font-family: Theme.ui-font; font-size: 16px; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
-    touch := PressArea { enabled: root.enabled; clicked => { root.clicked(); } }
 }
 
 export component FilterChip inherits Rectangle {
@@ -299,20 +252,19 @@ export component FilterChip inherits Rectangle {
     in property <length> horizontal-padding: 16px;
     callback clicked();
     min-width: 48px;
-    preferred-width: max(48px, caption.preferred-width + root.horizontal-padding * 2);
-    max-width: max(48px, caption.preferred-width + root.horizontal-padding * 2);
+    preferred-width: max(48px, chip.preferred-width);
+    max-width: max(48px, chip.preferred-width);
     height: 48px;
-    accessible-role: button;
-    accessible-label: root.text;
-    accessible-enabled: root.enabled;
-    Rectangle {
-        x: 0px; y: 6px; width: parent.width; height: 36px;
-        border-width: root.enabled ? 1px : 0px; border-color: Theme.ink; border-radius: 0px;
-        background: root.enabled && (root.selected || touch.pressed) ? Theme.ink : Theme.paper;
-        if !root.enabled: DashedOutline { x: 0px; y: 0px; width: parent.width; height: parent.height; radius: 0px; }
-        caption := Text { x: 0px; y: 0px; width: parent.width; height: parent.height; text: root.text; font-family: Theme.ui-font; font-size: root.text-size; font-weight: root.selected ? 700 : 400; color: !root.enabled ? Theme.muted : root.selected || touch.pressed ? Theme.paper : Theme.ink; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+    chip := KindleFilterChip {
+        x: 0px;
+        y: (parent.height - self.height) / 2;
+        width: parent.width;
+        height: 36px;
+        text: root.text;
+        selected: root.selected;
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
     }
-    touch := PressArea { enabled: root.enabled; clicked => { root.clicked(); } }
 }
 
 export struct SegmentedOption { id: string, label: string }
@@ -444,21 +396,10 @@ export component ScaleControl inherits Rectangle {
     }
 }
 
-export component RadioChoiceRow inherits Rectangle {
+export component RadioChoiceRow inherits KindleRadioRow {
     in property <string> text;
     in property <string> description;
-    in property <bool> selected;
-    in property <bool> enabled: true;
-    callback clicked();
+    title: root.text;
+    subtitle: root.description;
     height: 56px;
-    background: touch.pressed && root.enabled ? Theme.ink : Theme.paper;
-    accessible-role: checkbox; accessible-label: root.text; accessible-checkable: true; accessible-checked: root.selected; accessible-enabled: root.enabled;
-    HorizontalLayout {
-        spacing: 12px; padding-left: 8px; padding-right: 8px;
-        Rectangle { width: 24px; Rectangle { x: 0px; y: (parent.height - 24px) / 2; width: 24px; height: 24px; border-width: 2px; border-radius: 12px; border-color: root.enabled ? touch.pressed ? Theme.paper : Theme.ink : Theme.line; background: transparent; if root.selected: Rectangle { x: 6px; y: 6px; width: 12px; height: 12px; border-radius: 6px; background: touch.pressed ? Theme.paper : root.enabled ? Theme.ink : Theme.line; } } }
-        Text { text: root.text; font-family: Theme.ui-font; font-size: 18px; color: !root.enabled ? Theme.muted : touch.pressed ? Theme.paper : Theme.ink; vertical-alignment: center; horizontal-stretch: 1; }
-        Text { text: root.description; font-family: Theme.ui-font; font-size: 14px; color: touch.pressed ? Theme.paper : Theme.secondary; vertical-alignment: center; }
-    }
-    Rectangle { x: 0px; y: parent.height - 1px; width: parent.width; height: 1px; background: Theme.line; }
-    touch := PressArea { enabled: root.enabled; clicked => { root.clicked(); } }
 }

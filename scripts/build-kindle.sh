@@ -33,8 +33,10 @@ zig cc -target arm-linux-gnueabihf.2.4 -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-a
     -std=c11 -O2 -Wall -Wextra -Werror -fstack-protector-strong -fPIE -pie \
     -Wl,-z,relro,-z,now -s \
     -I "$REPO_ROOT/third_party/kindle-dev-kit/c/dbus_lipc" \
+    -I "$REPO_ROOT/third_party/kindle-dev-kit/c/native_query" \
     "$REPO_ROOT/packaging/kindle/native_query.c" \
-    "$REPO_ROOT/third_party/kindle-dev-kit/c/dbus_lipc/kindle_dbus.c" -ldl \
+    "$REPO_ROOT/third_party/kindle-dev-kit/c/dbus_lipc/kindle_dbus.c" \
+    "$REPO_ROOT/third_party/kindle-dev-kit/c/native_query/kindle_native_query.c" -ldl \
     -o "$CARGO_TARGET_DIR/$TARGET/release/weread-native-query"
 zig cc -target arm-linux-musleabihf -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-abi=hard \
     -static -Os -std=c11 -Wall -Wextra -Werror -pthread -s \

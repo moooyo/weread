@@ -197,10 +197,12 @@ impl App {
                             .retain(|id| books.iter().any(|book| &book.id == id));
                         self.mp_accounts = snapshot.mp_accounts;
                         self.store.set_setting("mp.accounts", &self.mp_accounts)?;
-                        let time = Utc::now()
-                            .with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
-                            .format("%H:%M")
-                            .to_string();
+                        let time = kindle_hw::system::format_local_hhmm().unwrap_or_else(|| {
+                            Utc::now()
+                                .with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
+                                .format("%H:%M")
+                                .to_string()
+                        });
                         self.sync_time = i18n::format("sync_time", &[("time", time)]);
                         self.store.set_setting("sync.time", &self.sync_time)?;
                         self.library_status.clear();

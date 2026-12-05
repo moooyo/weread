@@ -1,6 +1,7 @@
 /* Single-process, read-only firmware-ABI native startup and portrait helper. */
 #define _GNU_SOURCE
 #include "kindle_dbus.h"
+#include "kindle_native_query.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -29,7 +30,6 @@
 #define EVENT_RELATIVE 2U
 #define EVENT_ABSOLUTE 3U
 #define PRESSURE_AXIS 0x18U
-#define FBIOGET_VSCREENINFO_REQ 0x4600UL
 
 #define EVDEV_READ_REQ(num, bytes) \
     ((2UL << 30) | ((unsigned long)(bytes) << 16) | ((unsigned long)'E' << 8) | (unsigned long)(num))
@@ -45,47 +45,6 @@ struct LipcApi {
     int (*get)(Connection *, const char *, const char *, char **);
     void (*free_value)(char *);
 };
-
-struct FbBitfieldAbi {
-    uint32_t offset;
-    uint32_t length;
-    uint32_t msb_right;
-};
-
-struct FbVarScreeninfoAbi {
-    uint32_t xres;
-    uint32_t yres;
-    uint32_t xres_virtual;
-    uint32_t yres_virtual;
-    uint32_t xoffset;
-    uint32_t yoffset;
-    uint32_t bits_per_pixel;
-    uint32_t grayscale;
-    struct FbBitfieldAbi red;
-    struct FbBitfieldAbi green;
-    struct FbBitfieldAbi blue;
-    struct FbBitfieldAbi transp;
-    uint32_t nonstd;
-    uint32_t activate;
-    uint32_t height;
-    uint32_t width;
-    uint32_t accel_flags;
-    uint32_t pixclock;
-    uint32_t left_margin;
-    uint32_t right_margin;
-    uint32_t upper_margin;
-    uint32_t lower_margin;
-    uint32_t hsync_len;
-    uint32_t vsync_len;
-    uint32_t sync;
-    uint32_t vmode;
-    uint32_t rotate;
-    uint32_t colorspace;
-    uint32_t reserved[4];
-};
-
-_Static_assert(sizeof(struct FbVarScreeninfoAbi) == 160, "fb_var_screeninfo ABI size");
-_Static_assert(offsetof(struct FbVarScreeninfoAbi, rotate) == 136, "fb_var_screeninfo rotate offset");
 
 struct EventEntry {
     int index;
@@ -713,13 +672,8 @@ static int probe_framebuffer_rotation(uint32_t *rotation) {
         return 0;
     }
 #endif
-    int fd = open("/dev/fb0", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) return -1;
-    struct FbVarScreeninfoAbi info;
-    memset(&info, 0, sizeof(info));
-    int rc = ioctl(fd, FBIOGET_VSCREENINFO_REQ, &info);
-    close(fd);
-    if (rc < 0 || info.rotate > 3U) return -1;
+    struct kindle_nq_fb_info info;
+    if (!kindle_nq_probe_framebuffer(NULL, &info) || info.rotate > 3U) return -1;
     *rotation = info.rotate;
     return 0;
 }
