@@ -40,6 +40,16 @@ impl App {
         chapter_index: u32,
         budget: &LayoutBudget,
     ) -> Result<Option<ReaderImageSnapshot>> {
+        self.reader_image_snapshot_for_ids(book_id, chapter_index, None, budget)
+    }
+
+    fn reader_image_snapshot_for_ids(
+        &self,
+        book_id: &str,
+        chapter_index: u32,
+        only_ids: Option<&[&str]>,
+        budget: &LayoutBudget,
+    ) -> Result<Option<ReaderImageSnapshot>> {
         let Some(uid) = self.store.chapter_uid(book_id, chapter_index)? else {
             return Ok(None);
         };
@@ -63,13 +73,43 @@ impl App {
                 limit: crate::reader::layout_budget::DEFAULT_LAYOUT_METADATA_BYTES,
             })?;
         let layout = budget.copy_storage(path_bytes)?;
-        let (paths, verified) = match book_assets.image_paths(&manifest.images) {
-            Ok(paths) if paths.len() == manifest.images.len() => (paths, true),
-            Ok(_) => (vec![None; manifest.images.len()], false),
-            Err(error) if reader_image_capacity(&error) => return Err(error),
-            Err(error) => {
-                crate::diagnostic!("Reader image verification unavailable: {error:#}");
-                (vec![None; manifest.images.len()], false)
+        let (paths, verified) = if let Some(ids) = only_ids {
+            let mut selected_indices = Vec::with_capacity(ids.len());
+            let mut selected_images = Vec::with_capacity(ids.len());
+            for (index, image) in manifest.images.iter().enumerate() {
+                if image.anchor.is_some() && ids.contains(&image.id.as_str()) {
+                    selected_indices.push(index);
+                    selected_images.push(image.clone());
+                }
+            }
+            if selected_images.is_empty() {
+                (vec![None; manifest.images.len()], true)
+            } else {
+                match book_assets.image_paths(&selected_images) {
+                    Ok(found) if found.len() == selected_images.len() => {
+                        let mut full = vec![None; manifest.images.len()];
+                        for (index, path) in selected_indices.into_iter().zip(found) {
+                            full[index] = path;
+                        }
+                        (full, true)
+                    }
+                    Ok(_) => (vec![None; manifest.images.len()], false),
+                    Err(error) if reader_image_capacity(&error) => return Err(error),
+                    Err(error) => {
+                        crate::diagnostic!("Reader image verification unavailable: {error:#}");
+                        (vec![None; manifest.images.len()], false)
+                    }
+                }
+            }
+        } else {
+            match book_assets.image_paths(&manifest.images) {
+                Ok(paths) if paths.len() == manifest.images.len() => (paths, true),
+                Ok(_) => (vec![None; manifest.images.len()], false),
+                Err(error) if reader_image_capacity(&error) => return Err(error),
+                Err(error) => {
+                    crate::diagnostic!("Reader image verification unavailable: {error:#}");
+                    (vec![None; manifest.images.len()], false)
+                }
             }
         };
         Ok(Some(ReaderImageSnapshot {
@@ -165,17 +205,38 @@ impl App {
         &self,
         budget: &LayoutBudget,
     ) -> Result<super::image_processing::PreparedReaderImages> {
-        let snapshot = self.reader_image_snapshot_for(
-            &self.reader.book_id,
-            self.reader.chapter_index,
-            budget,
-        )?;
         let page = self
             .reader
             .paginator
             .as_ref()
             .map(|page| page.current_page());
         let count = page.map_or(0, |page| page.images.len());
+        let (requested, mut effective) = self.image_processing_choices();
+        let (viewport, scale) = self.image_viewport();
+        super::image_raster::validate_viewport(viewport)?;
+        if count == 0 {
+            self.cancel_current_image_preparation();
+            let rows = self.admitted_view_model(LayoutVec::with_capacity(budget, 0)?, budget)?;
+            return self.prepared_reader_scene(
+                rows.clone(),
+                rows,
+                requested,
+                effective,
+                Vec::new(),
+                String::new(),
+                budget,
+            );
+        }
+        let page_ids = page
+            .into_iter()
+            .flat_map(|page| page.images.iter().map(|placed| placed.id.as_str()))
+            .collect::<Vec<_>>();
+        let snapshot = self.reader_image_snapshot_for_ids(
+            &self.reader.book_id,
+            self.reader.chapter_index,
+            Some(&page_ids),
+            budget,
+        )?;
         let fields = page
             .into_iter()
             .flat_map(|page| page.images.iter())
@@ -190,11 +251,8 @@ impl App {
             .flat_map(|image| [image.id.as_str(), image.caption.as_str()]);
         self.preflight_view_fields::<ReaderImage>(budget, count, fields, 0)?;
         let mut images = LayoutVec::with_capacity(budget, count)?;
-        let (requested, mut effective) = self.image_processing_choices();
         let hardware = effective == crate::preferences::ImageDithering::Hardware;
         let mut fallback = LayoutVec::with_capacity(budget, if hardware { count } else { 0 })?;
-        let (viewport, scale) = self.image_viewport();
-        super::image_raster::validate_viewport(viewport)?;
         let mut regions = Vec::new();
         let mut clean = true;
         let mut identity = super::image_processing::SceneIdentityHasher::new();
@@ -420,7 +478,17 @@ impl App {
                 hardware_y4_regions: Vec::new(),
             });
         }
-        let Some(snapshot) = self.reader_image_snapshot_for(book_id, chapter_index, budget)? else {
+        let page_ids = placed_images
+            .iter()
+            .map(|placed| placed.id.as_str())
+            .collect::<Vec<_>>();
+        let Some(snapshot) = self.reader_image_snapshot_for_ids(
+            book_id,
+            chapter_index,
+            Some(&page_ids),
+            budget,
+        )?
+        else {
             return Ok(PrerenderImageScene::Unavailable);
         };
         let (requested, effective) = self.image_processing_choices();
@@ -565,7 +633,13 @@ impl App {
     }
 
     pub(super) fn load_reader_image(&mut self, id: &str) -> Result<()> {
-        let Some(snapshot) = self.reader_image_snapshot()? else {
+        let Some(snapshot) = self.reader_image_snapshot_for_ids(
+            &self.reader.book_id,
+            self.reader.chapter_index,
+            Some(&[id]),
+            &LayoutBudget::default(),
+        )?
+        else {
             return Ok(());
         };
         if !snapshot.verified {

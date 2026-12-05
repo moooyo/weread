@@ -309,7 +309,7 @@ fn session_id_and_digest() -> Result<()> {
         assert_eq!(saved["chapter_id"], CHAPTER);
         state.route = Route::Library;
         state.restore_reader_session()?;
-        assert_eq!(state.store.chapter_body_read_count() - owned, 2);
+        assert_eq!(state.store.chapter_body_read_count() - owned, 1);
         assert_eq!(state.reader.body, body);
         assert_eq!(state.reader.book_id, BOOK);
         assert_eq!(state.reader.chapter_index, 0);

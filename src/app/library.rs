@@ -698,33 +698,25 @@ impl App {
             }
             (hash % 4) as i32
         };
-        let chars: Vec<_> = book.title.chars().collect();
-        let vertical = chars
-            .iter()
-            .take(7)
-            .map(char::to_string)
-            .collect::<Vec<_>>()
-            .join("\n");
-        let extra = chars
-            .iter()
-            .skip(7)
-            .take(7)
-            .map(char::to_string)
-            .collect::<Vec<_>>()
-            .join("\n");
+        let needs_glyphs = cover.is_none() && self.prefs.view_mode != "list";
+        let glyphs = if needs_glyphs {
+            model(
+                book.title
+                    .chars()
+                    .take(16)
+                    .map(|character| character.to_string().into())
+                    .collect(),
+            )
+        } else {
+            ModelRc::default()
+        };
         BookTile {
             id: book.id.into(),
             title: book.title.into(),
             author: book.author.into(),
-            vertical: vertical.into(),
-            vertical_extra: extra.into(),
-            glyphs: model(
-                chars
-                    .iter()
-                    .take(16)
-                    .map(|character| character.to_string().into())
-                    .collect(),
-            ),
+            vertical: slint::SharedString::default(),
+            vertical_extra: slint::SharedString::default(),
+            glyphs,
             initial: book.title.chars().next().unwrap_or(' ').to_string().into(),
             badge: if book.finished {
                 tr("finished")
@@ -809,32 +801,61 @@ impl App {
         let Some(ui) = self.ui.upgrade() else {
             return Ok(());
         };
-        let (books, visible_count) = match (|| -> Result<_> {
-            let visible = self.visible_books()?;
-            let count = visible.len();
-            Ok((self.filtered_book_metadata(visible)?, count))
-        })() {
-            Ok(books) => books,
-            Err(error)
-                if error
-                    .downcast_ref::<crate::store::BookMetadataLimit>()
-                    .is_some()
-                    || error
-                        .downcast_ref::<crate::store::BookMetadataUnavailable>()
-                        .is_some() =>
-            {
-                ui.global::<LibraryModel>()
-                    .set_status(tr("api_error").into());
-                self.show_toast("api_error");
-                return Ok(());
-            }
-            Err(error) => return Err(error),
-        };
         let size = self.library_page_size();
-        let count = page_count(books.len(), size);
-        self.library_page = self.library_page.min(count - 1);
-        let offset = self.library_page * size;
-        let page = &books[offset..books.len().min(offset + size)];
+        let (page_books, total_filtered, visible_count) = if self.library_sort == "default"
+            && self.jobs.configured()
+        {
+            match self.store.shelf_book_metadata_page(self.library_page, size) {
+                Ok((page_books, total_on_shelf, clamped_page)) => {
+                    self.library_page = clamped_page;
+                    (page_books, total_on_shelf, total_on_shelf)
+                }
+                Err(error)
+                    if error
+                        .downcast_ref::<crate::store::BookMetadataLimit>()
+                        .is_some()
+                        || error
+                            .downcast_ref::<crate::store::BookMetadataUnavailable>()
+                            .is_some() =>
+                {
+                    ui.global::<LibraryModel>()
+                        .set_status(tr("api_error").into());
+                    self.show_toast("api_error");
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            let (books, visible_count) = match (|| -> Result<_> {
+                let visible = self.visible_books()?;
+                let count = visible.len();
+                Ok((self.filtered_book_metadata(visible)?, count))
+            })() {
+                Ok(books) => books,
+                Err(error)
+                    if error
+                        .downcast_ref::<crate::store::BookMetadataLimit>()
+                        .is_some()
+                        || error
+                            .downcast_ref::<crate::store::BookMetadataUnavailable>()
+                            .is_some() =>
+                {
+                    ui.global::<LibraryModel>()
+                        .set_status(tr("api_error").into());
+                    self.show_toast("api_error");
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+            let total_filtered = books.len();
+            let count = page_count(total_filtered, size);
+            self.library_page = self.library_page.min(count - 1);
+            let offset = self.library_page * size;
+            let page_books = books[offset..total_filtered.min(offset + size)].to_vec();
+            (page_books, total_filtered, visible_count)
+        };
+        let count = page_count(total_filtered, size);
+        let page = page_books.as_slice();
         let keys: Vec<_> = page
             .iter()
             .map(|book| sleep_screen::thumbnail_key(&book.id, &book.cover_url))
@@ -998,10 +1019,28 @@ fn discover_startup_library_cover_paths(data_dir: &std::path::Path, profile: Dev
     let Ok(lib_conn) = Connection::open_with_flags(&library_db, flags) else {
         return Vec::new();
     };
-    let page_limit = profile.cover_page_size() as i64;
+    let page_limit = lib_conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = 'preferences'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|raw| serde_json::from_str::<crate::preferences::AppPreferences>(&raw).ok())
+        .map_or_else(
+            || profile.cover_page_size(),
+            |prefs| {
+                if prefs.view_mode == "list" {
+                    profile.list_page_size()
+                } else {
+                    profile.cover_page_size()
+                }
+            },
+        ) as i64;
     let mut keys = Vec::with_capacity(page_limit as usize);
+    // Match visible_books(): shelf entries are displayed in ascending rowid order.
     if let Ok(mut stmt) =
-        lib_conn.prepare("SELECT id, cover_url FROM books WHERE on_shelf != 0 ORDER BY rowid DESC LIMIT ?1")
+        lib_conn.prepare("SELECT id, cover_url FROM books WHERE on_shelf != 0 ORDER BY rowid ASC LIMIT ?1")
         && let Ok(rows) = stmt.query_map([page_limit], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })

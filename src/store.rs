@@ -1582,6 +1582,7 @@ pub const ORPHANED_CHAPTER_INDEX: u32 = u32::MAX;
 pub struct Store {
     connection: Connection,
     text_encoding: TextEncoding,
+    marks_generation: std::cell::Cell<u64>,
     #[cfg(test)]
     book_reads: std::rc::Rc<std::cell::Cell<BookReadStats>>,
     #[cfg(test)]
@@ -1608,6 +1609,21 @@ pub struct Store {
 
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let store = Self::open_unrecovered(path)?;
+        store.recover_interrupted_tasks()?;
+        Ok(store)
+    }
+
+    /// Open the database and run interrupted-task recovery plus content
+    /// ownership invalidation in a single pass, avoiding duplicate validation
+    /// of completed download tasks on startup.
+    pub fn open_for_owner(path: impl AsRef<Path>, account_key: Option<&str>) -> Result<Self> {
+        let store = Self::open_unrecovered(path)?;
+        store.recover_startup_tasks_for_owner(account_key)?;
+        Ok(store)
+    }
+
+    fn open_unrecovered(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         if path != Path::new(":memory:") {
             if let Some(parent) = path
@@ -1638,9 +1654,10 @@ impl Store {
                 fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
             }
         }
-        let store = Self {
+        Ok(Self {
             connection,
             text_encoding,
+            marks_generation: std::cell::Cell::new(0),
             #[cfg(test)]
             book_reads: std::rc::Rc::new(std::cell::Cell::new(BookReadStats::default())),
             #[cfg(test)]
@@ -1667,9 +1684,7 @@ impl Store {
             bounded_array_reads: std::cell::Cell::new(0),
             #[cfg(test)]
             body_materializations: std::cell::RefCell::new(HashMap::new()),
-        };
-        store.recover_interrupted_tasks()?;
-        Ok(store)
+        })
     }
 
     pub fn upsert_book(&self, book: &Book) -> Result<()> {
@@ -1917,6 +1932,135 @@ impl Store {
         )?;
         transaction.commit()?;
         Ok(books.into_iter().next())
+    }
+
+    /// Project one page of on-shelf books in ascending `rowid` order along with
+    /// the total on-shelf book count, avoiding full-table materialization on
+    /// default-sorted library screens.
+    pub fn shelf_book_metadata_page(
+        &self,
+        page: usize,
+        page_size: usize,
+    ) -> Result<(Vec<BookMetadata>, usize, usize)> {
+        #[cfg(test)]
+        let _meter = self.book_meter();
+        let limits = book_metadata_limits();
+        let page_size = page_size.max(1);
+        let transaction = self.connection.unchecked_transaction()?;
+        let total_i64: i64 = transaction.query_row(
+            "SELECT COUNT(*) FROM books WHERE on_shelf != 0",
+            [],
+            |row| row.get(0),
+        )?;
+        let total = usize::try_from(total_i64).map_err(|_| BookMetadataUnavailable)?;
+        book_metadata_admit("rows", total, limits.rows)?;
+        if total == 0 {
+            transaction.commit()?;
+            return Ok((Vec::new(), 0, 0));
+        }
+        let page_count = total.div_ceil(page_size);
+        let clamped_page = page.min(page_count - 1);
+        let offset = clamped_page.saturating_mul(page_size);
+        let limit_i64 = i64::try_from(page_size).map_err(|_| BookMetadataUnavailable)?;
+        let offset_i64 = i64::try_from(offset).map_err(|_| BookMetadataUnavailable)?;
+        let (count, bytes, cells, id_bytes, valid): (i64, i64, i64, i64, bool) =
+            transaction.query_row(
+                "SELECT COUNT(*),COALESCE(SUM(COALESCE(octet_length(id),0)+COALESCE(octet_length(title),0)+COALESCE(octet_length(author),0)
+                  +COALESCE(octet_length(category),0)+COALESCE(octet_length(cover_url),0)+COALESCE(octet_length(source),0)),0),
+                 COALESCE(SUM((COALESCE(octet_length(id),0)>0)+(COALESCE(octet_length(title),0)>0)+(COALESCE(octet_length(author),0)>0)
+                  +(COALESCE(octet_length(category),0)>0)+(COALESCE(octet_length(cover_url),0)>0)+(COALESCE(octet_length(source),0)>0)),0),
+                 COALESCE(MAX(COALESCE(octet_length(id),0)),0),COALESCE(MIN(typeof(id)='text' AND typeof(title)='text' AND typeof(author)='text'
+                  AND typeof(category)='text' AND typeof(cover_url)='text' AND typeof(source)='text'
+                  AND typeof(progress) IN ('real','integer') AND progress>=0.0 AND progress<=1.0
+                  AND typeof(total_chapters)='integer' AND total_chapters>=0 AND typeof(cached_chapters)='integer' AND cached_chapters>=0
+                  AND typeof(updated)='integer' AND typeof(finished)='integer' AND typeof(on_shelf)='integer'),1)
+                 FROM (SELECT id,title,author,category,cover_url,source,progress,total_chapters,cached_chapters,updated,finished,on_shelf
+                       FROM books WHERE on_shelf != 0 ORDER BY rowid ASC LIMIT ?1 OFFSET ?2)",
+                params![limit_i64, offset_i64],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )?;
+        if !valid {
+            return Err(BookMetadataUnavailable.into());
+        }
+        let count = usize::try_from(count).map_err(|_| BookMetadataUnavailable)?;
+        book_metadata_admit(
+            "SQL cells",
+            book_metadata_add(5, book_metadata_mul(count, 12)?)?,
+            limits.sql_cells,
+        )?;
+        let id_bytes = self
+            .text_encoding
+            .utf8_upper(usize::try_from(id_bytes).map_err(|_| BookMetadataUnavailable)?)
+            .map_err(|_| BookMetadataUnavailable)?;
+        book_metadata_admit("identifier bytes", id_bytes, limits.identifier_bytes)?;
+        let bytes = self
+            .text_encoding
+            .utf8_upper_total(
+                usize::try_from(bytes).map_err(|_| BookMetadataUnavailable)?,
+                usize::try_from(cells).map_err(|_| BookMetadataUnavailable)?,
+            )
+            .map_err(|_| BookMetadataUnavailable)?;
+        let fixed = book_metadata_mul(
+            count,
+            book_metadata_mul(2, std::mem::size_of::<BookMetadata>())?,
+        )?;
+        book_metadata_admit(
+            "working-set bytes",
+            book_metadata_add(bytes, fixed)?,
+            limits.bytes,
+        )?;
+        let mut books = Vec::with_capacity(count);
+        if count > 0 {
+            let mut statement = transaction.prepare(
+                "SELECT id,title,author,category,cover_url,source,progress,total_chapters,cached_chapters,updated,finished,on_shelf
+                 FROM books WHERE on_shelf != 0 ORDER BY rowid ASC LIMIT ?1 OFFSET ?2",
+            )?;
+            let mut rows = statement.query(params![limit_i64, offset_i64])?;
+            while let Some(row) = rows.next()? {
+                let progress: f32 = row.get(6).map_err(|_| BookMetadataUnavailable)?;
+                if !progress.is_finite() || !(0.0..=1.0).contains(&progress) {
+                    return Err(BookMetadataUnavailable.into());
+                }
+                let id = book_metadata_text(row, 0, limits.identifier_bytes)?;
+                let title = book_metadata_text(row, 1, limits.bytes)?;
+                let author = book_metadata_text(row, 2, limits.bytes)?;
+                let category = book_metadata_text(row, 3, limits.bytes)?;
+                let cover = book_metadata_text(row, 4, limits.bytes)?;
+                let source = book_metadata_text(row, 5, limits.bytes)?;
+                #[cfg(test)]
+                {
+                    let mut copied = 0;
+                    for value in [id, title, author, category, cover, source] {
+                        copied = book_metadata_add(copied, value.len())?;
+                    }
+                    book_metadata_copied(copied);
+                }
+                books.push(BookMetadata {
+                    id: id.to_owned(),
+                    title: title.to_owned(),
+                    author: author.to_owned(),
+                    category: category.to_owned(),
+                    cover_url: cover.to_owned(),
+                    source: source.to_owned(),
+                    progress,
+                    total_chapters: row.get(7).map_err(|_| BookMetadataUnavailable)?,
+                    cached_chapters: row.get(8).map_err(|_| BookMetadataUnavailable)?,
+                    updated: row.get(9).map_err(|_| BookMetadataUnavailable)?,
+                    finished: row.get(10).map_err(|_| BookMetadataUnavailable)?,
+                    on_shelf: row.get(11).map_err(|_| BookMetadataUnavailable)?,
+                });
+            }
+        }
+        transaction.commit()?;
+        Ok((books, total, clamped_page))
     }
 
     pub fn book_statistics_metadata(&self) -> Result<Vec<BookStatisticsMetadata>> {
@@ -2662,6 +2806,7 @@ impl Store {
         transaction.execute("UPDATE positions SET chapter_index=COALESCE((SELECT new_index FROM weread_catalog_map WHERE old_index=positions.chapter_index),0), char_offset=CASE WHEN (SELECT new_index FROM weread_catalog_map WHERE old_index=positions.chapter_index) IS NULL THEN 0 ELSE char_offset END WHERE book_id=?1", [book_id])?;
         transaction.execute("UPDATE annotations SET chapter_index=COALESCE((SELECT new_index FROM weread_catalog_map WHERE old_index=annotations.chapter_index),?2) WHERE book_id=?1", params![book_id,ORPHANED_CHAPTER_INDEX])?;
         transaction.execute("UPDATE bookmarks SET chapter_index=COALESCE((SELECT new_index FROM weread_catalog_map WHERE old_index=bookmarks.chapter_index),?2) WHERE book_id=?1", params![book_id,ORPHANED_CHAPTER_INDEX])?;
+        self.bump_marks_generation();
         // Keep bodies in their existing SQL rows. A disjoint, nonnegative index
         // namespace permits swaps without cloning a corpus into Rust or TEMP.
         transaction.execute("UPDATE chapters SET chapter_index=chapter_index+?2 WHERE book_id=?1
@@ -3487,6 +3632,15 @@ impl Store {
         }
     }
 
+    pub fn marks_generation(&self) -> u64 {
+        self.marks_generation.get()
+    }
+
+    fn bump_marks_generation(&self) {
+        self.marks_generation
+            .set(self.marks_generation.get().wrapping_add(1));
+    }
+
     pub fn save_annotation(&self, annotation: &Annotation) -> Result<()> {
         validate_identifier(&annotation.id)?;
         ensure!(
@@ -3497,9 +3651,12 @@ impl Store {
             let transaction = self.connection.unchecked_transaction()?;
             save_annotation_on(&transaction, self.text_encoding, annotation)?;
             transaction.commit()?;
+            self.bump_marks_generation();
             Ok(())
         } else {
-            save_annotation_on(&self.connection, self.text_encoding, annotation)
+            save_annotation_on(&self.connection, self.text_encoding, annotation)?;
+            self.bump_marks_generation();
+            Ok(())
         }
     }
 
@@ -4306,15 +4463,20 @@ impl Store {
     }
 
     pub fn delete_annotation(&self, id: &str) -> Result<bool> {
-        Ok(self
+        let deleted = self
             .connection
             .execute("DELETE FROM annotations WHERE id = ?1", [id])?
-            > 0)
+            > 0;
+        if deleted {
+            self.bump_marks_generation();
+        }
+        Ok(deleted)
     }
 
     pub fn save_bookmark(&self, bookmark: &Bookmark) -> Result<()> {
         validate_identifier(&bookmark.id)?;
         self.connection.execute("INSERT INTO bookmarks (id, book_id, chapter_index, char_offset, label, created_at) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(id) DO UPDATE SET book_id=excluded.book_id, chapter_index=excluded.chapter_index, char_offset=excluded.char_offset, label=excluded.label, created_at=excluded.created_at", params![bookmark.id, bookmark.book_id, bookmark.chapter_index, bookmark.char_offset, bookmark.label, bookmark.created_at])?;
+        self.bump_marks_generation();
         Ok(())
     }
 
@@ -4577,10 +4739,14 @@ impl Store {
     }
 
     pub fn delete_bookmark(&self, id: &str) -> Result<bool> {
-        Ok(self
+        let deleted = self
             .connection
             .execute("DELETE FROM bookmarks WHERE id = ?1", [id])?
-            > 0)
+            > 0;
+        if deleted {
+            self.bump_marks_generation();
+        }
+        Ok(deleted)
     }
 
     pub fn save_task(&self, task: &DownloadTask) -> Result<()> {
@@ -5465,6 +5631,14 @@ impl Store {
     }
 
     fn recover_interrupted_tasks(&self) -> Result<()> {
+        let has_work: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM download_tasks WHERE status IN ('running','complete') LIMIT 1)",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_work {
+            return Ok(());
+        }
         let transaction = self.connection.unchecked_transaction()?;
         let mut operation = BodyLengthOperation::new(self.text_encoding);
         let completed =
@@ -5478,6 +5652,75 @@ impl Store {
             self.save_task(&task)?;
         }
         apply_completed_task_pauses_on(&transaction, &operation, completed)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    fn recover_startup_tasks_for_owner(&self, account_key: Option<&str>) -> Result<()> {
+        let owner = account_key.filter(|owner| !owner.is_empty());
+        let has_running: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM download_tasks WHERE status = 'running' LIMIT 1)",
+            [],
+            |row| row.get(0),
+        )?;
+        let has_stale: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chapters
+              WHERE book_id IN (SELECT id FROM books WHERE source='weread')
+                AND content_status<>'unknown'
+                AND (?1 IS NULL OR content_account_key<>?1)
+              LIMIT 1)",
+            [owner],
+            |row| row.get(0),
+        )?;
+        let has_complete: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM download_tasks WHERE status = 'complete' LIMIT 1)",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_running && !has_stale && !has_complete {
+            return Ok(());
+        }
+        let transaction = self.connection.unchecked_transaction()?;
+        let changed = if has_stale {
+            transaction.execute(
+                "UPDATE chapters SET content_status='unknown'
+                 WHERE book_id IN (SELECT id FROM books WHERE source='weread')
+                   AND content_status<>'unknown'
+                   AND (?1 IS NULL OR content_account_key<>?1)",
+                [owner],
+            )?
+        } else {
+            0
+        };
+        let mut operation = BodyLengthOperation::new(self.text_encoding);
+        let groups = if changed != 0 {
+            Some(plan_weread_cached_counts_on(&transaction, &mut operation)?)
+        } else {
+            None
+        };
+        let completed = if has_complete {
+            prepare_completed_tasks_on(&transaction, self.text_encoding, &mut operation)?
+        } else {
+            Vec::new()
+        };
+        if groups.is_some() || !completed.is_empty() {
+            operation.evaluate(&transaction)?;
+        }
+        if has_running {
+            for mut task in
+                self.query_tasks("SELECT payload FROM download_tasks WHERE status = 'running'")?
+            {
+                task.status = DownloadStatus::Paused;
+                task.error = None;
+                self.save_task(&task)?;
+            }
+        }
+        if let Some(groups) = groups {
+            apply_weread_cached_counts_on(&transaction, &operation, groups)?;
+        }
+        if !completed.is_empty() {
+            apply_completed_task_pauses_on(&transaction, &operation, completed)?;
+        }
         transaction.commit()?;
         Ok(())
     }
@@ -6748,33 +6991,53 @@ fn book_metadata_preflight(
     output_size: usize,
     limits: BookMetadataLimits,
 ) -> Result<usize> {
-    let sql = if statistics {
-        "SELECT COUNT(*),COALESCE(SUM(COALESCE(octet_length(id),0)+COALESCE(octet_length(title),0)+COALESCE(octet_length(category),0)),0),
-         COALESCE(SUM((COALESCE(octet_length(id),0)>0)+(COALESCE(octet_length(title),0)>0)+(COALESCE(octet_length(category),0)>0)),0),
-         COALESCE(MAX(COALESCE(octet_length(id),0)),0),COALESCE(MIN(typeof(id)='text' AND typeof(title)='text' AND typeof(category)='text' AND typeof(finished)='integer'),1)
-         FROM books NOT INDEXED WHERE (?1 IS NULL OR id=?1)"
-    } else {
-        "SELECT COUNT(*),COALESCE(SUM(COALESCE(octet_length(id),0)+COALESCE(octet_length(title),0)+COALESCE(octet_length(author),0)
-          +COALESCE(octet_length(category),0)+COALESCE(octet_length(cover_url),0)+COALESCE(octet_length(source),0)),0),
-         COALESCE(SUM((COALESCE(octet_length(id),0)>0)+(COALESCE(octet_length(title),0)>0)+(COALESCE(octet_length(author),0)>0)
-          +(COALESCE(octet_length(category),0)>0)+(COALESCE(octet_length(cover_url),0)>0)+(COALESCE(octet_length(source),0)>0)),0),
-         COALESCE(MAX(COALESCE(octet_length(id),0)),0),COALESCE(MIN(typeof(id)='text' AND typeof(title)='text' AND typeof(author)='text'
-          AND typeof(category)='text' AND typeof(cover_url)='text' AND typeof(source)='text'
-          AND typeof(progress) IN ('real','integer') AND progress>=0.0 AND progress<=1.0
-          AND typeof(total_chapters)='integer' AND total_chapters>=0 AND typeof(cached_chapters)='integer' AND cached_chapters>=0
-          AND typeof(updated)='integer' AND typeof(finished)='integer' AND typeof(on_shelf)='integer'),1)
-         FROM books NOT INDEXED WHERE (?1 IS NULL OR id=?1)"
+    let (count, bytes, cells, id_bytes, valid): (i64, i64, i64, i64, bool) = match (statistics, id)
+    {
+        (true, Some(book_id)) => connection.query_row(
+            "SELECT COUNT(*),COALESCE(SUM(COALESCE(octet_length(id),0)+COALESCE(octet_length(title),0)+COALESCE(octet_length(category),0)),0),
+             COALESCE(SUM((COALESCE(octet_length(id),0)>0)+(COALESCE(octet_length(title),0)>0)+(COALESCE(octet_length(category),0)>0)),0),
+             COALESCE(MAX(COALESCE(octet_length(id),0)),0),COALESCE(MIN(typeof(id)='text' AND typeof(title)='text' AND typeof(category)='text' AND typeof(finished)='integer'),1)
+             FROM books WHERE id=?1",
+            [book_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        )?,
+        (true, None) => connection.query_row(
+            "SELECT COUNT(*),COALESCE(SUM(COALESCE(octet_length(id),0)+COALESCE(octet_length(title),0)+COALESCE(octet_length(category),0)),0),
+             COALESCE(SUM((COALESCE(octet_length(id),0)>0)+(COALESCE(octet_length(title),0)>0)+(COALESCE(octet_length(category),0)>0)),0),
+             COALESCE(MAX(COALESCE(octet_length(id),0)),0),COALESCE(MIN(typeof(id)='text' AND typeof(title)='text' AND typeof(category)='text' AND typeof(finished)='integer'),1)
+             FROM books NOT INDEXED",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        )?,
+        (false, Some(book_id)) => connection.query_row(
+            "SELECT COUNT(*),COALESCE(SUM(COALESCE(octet_length(id),0)+COALESCE(octet_length(title),0)+COALESCE(octet_length(author),0)
+              +COALESCE(octet_length(category),0)+COALESCE(octet_length(cover_url),0)+COALESCE(octet_length(source),0)),0),
+             COALESCE(SUM((COALESCE(octet_length(id),0)>0)+(COALESCE(octet_length(title),0)>0)+(COALESCE(octet_length(author),0)>0)
+              +(COALESCE(octet_length(category),0)>0)+(COALESCE(octet_length(cover_url),0)>0)+(COALESCE(octet_length(source),0)>0)),0),
+             COALESCE(MAX(COALESCE(octet_length(id),0)),0),COALESCE(MIN(typeof(id)='text' AND typeof(title)='text' AND typeof(author)='text'
+              AND typeof(category)='text' AND typeof(cover_url)='text' AND typeof(source)='text'
+              AND typeof(progress) IN ('real','integer') AND progress>=0.0 AND progress<=1.0
+              AND typeof(total_chapters)='integer' AND total_chapters>=0 AND typeof(cached_chapters)='integer' AND cached_chapters>=0
+              AND typeof(updated)='integer' AND typeof(finished)='integer' AND typeof(on_shelf)='integer'),1)
+             FROM books WHERE id=?1",
+            [book_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        )?,
+        (false, None) => connection.query_row(
+            "SELECT COUNT(*),COALESCE(SUM(COALESCE(octet_length(id),0)+COALESCE(octet_length(title),0)+COALESCE(octet_length(author),0)
+              +COALESCE(octet_length(category),0)+COALESCE(octet_length(cover_url),0)+COALESCE(octet_length(source),0)),0),
+             COALESCE(SUM((COALESCE(octet_length(id),0)>0)+(COALESCE(octet_length(title),0)>0)+(COALESCE(octet_length(author),0)>0)
+              +(COALESCE(octet_length(category),0)>0)+(COALESCE(octet_length(cover_url),0)>0)+(COALESCE(octet_length(source),0)>0)),0),
+             COALESCE(MAX(COALESCE(octet_length(id),0)),0),COALESCE(MIN(typeof(id)='text' AND typeof(title)='text' AND typeof(author)='text'
+              AND typeof(category)='text' AND typeof(cover_url)='text' AND typeof(source)='text'
+              AND typeof(progress) IN ('real','integer') AND progress>=0.0 AND progress<=1.0
+              AND typeof(total_chapters)='integer' AND total_chapters>=0 AND typeof(cached_chapters)='integer' AND cached_chapters>=0
+              AND typeof(updated)='integer' AND typeof(finished)='integer' AND typeof(on_shelf)='integer'),1)
+             FROM books NOT INDEXED",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        )?,
     };
-    let (count, bytes, cells, id_bytes, valid): (i64, i64, i64, i64, bool) =
-        connection.query_row(sql, [id], |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-            ))
-        })?;
     if !valid {
         return Err(BookMetadataUnavailable.into());
     }
@@ -6825,11 +7088,22 @@ fn book_metadata_on(
     if count == 0 {
         return Ok(books);
     }
-    let mut statement = connection.prepare(
-        "SELECT id,title,author,category,cover_url,source,progress,total_chapters,cached_chapters,updated,finished,on_shelf
-         FROM books WHERE (?1 IS NULL OR id=?1) ORDER BY rowid DESC",
-    )?;
-    let mut rows = statement.query([id])?;
+    let mut statement = if id.is_some() {
+        connection.prepare(
+            "SELECT id,title,author,category,cover_url,source,progress,total_chapters,cached_chapters,updated,finished,on_shelf
+             FROM books WHERE id=?1",
+        )?
+    } else {
+        connection.prepare(
+            "SELECT id,title,author,category,cover_url,source,progress,total_chapters,cached_chapters,updated,finished,on_shelf
+             FROM books ORDER BY rowid DESC",
+        )?
+    };
+    let mut rows = if let Some(book_id) = id {
+        statement.query([book_id])?
+    } else {
+        statement.query([])?
+    };
     while let Some(row) = rows.next()? {
         let progress: f32 = row.get(6).map_err(|_| BookMetadataUnavailable)?;
         if !progress.is_finite() || !(0.0..=1.0).contains(&progress) {

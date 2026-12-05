@@ -286,6 +286,7 @@ pub(crate) struct KindlePlatform {
     dithering: Arc<DitheringControl>,
     frame_spec: Arc<Mutex<Option<FrameRenderSpec>>>,
     prerendered_frame: Arc<Mutex<Option<Arc<PreRenderedGrayFrame>>>>,
+    touch_pending: Arc<AtomicBool>,
     dithering_identity_supported: bool,
     rotation: Arc<AtomicU32>,
     native_orientation: Arc<Mutex<OrientationRequest>>,
@@ -323,6 +324,7 @@ impl KindlePlatform {
             dithering: Arc::new(DitheringControl::new(dithering_identity_supported)),
             frame_spec: Arc::new(Mutex::new(None)),
             prerendered_frame: Arc::new(Mutex::new(None)),
+            touch_pending: Arc::new(AtomicBool::new(false)),
             dithering_identity_supported,
             rotation,
             native_orientation: Arc::new(Mutex::new(OrientationRequest::default())),
@@ -363,6 +365,7 @@ impl KindlePlatform {
             dithering: self.dithering.clone(),
             frame_spec: self.frame_spec.clone(),
             prerendered_frame: self.prerendered_frame.clone(),
+            touch_pending: self.touch_pending.clone(),
             wake: self.wakeup.write.clone(),
             quit: self.quit_flag.clone(),
         }
@@ -942,16 +945,6 @@ impl Platform for KindlePlatform {
             if let Ok(mut spec_slot) = self.frame_spec.lock() {
                 *spec_slot = Some(current_spec);
             }
-            if force_full {
-                self.window.set_size(portrait_window_size(
-                    panel_width,
-                    panel_height,
-                    render_rotation,
-                ));
-            }
-            if mode_changed || force_full {
-                self.window.request_redraw();
-            }
             let pending = self
                 .refresh_pending
                 .lock()
@@ -963,17 +956,24 @@ impl Platform for KindlePlatform {
                 .ok()
                 .and_then(|mut slot| slot.take());
             if let Some(frame) = fast_frame {
-                let eligible = !force_full
+                let exiting_raw_images =
+                    image_snapshot.regions.is_empty() && !rendered_image_scene.regions.is_empty();
+                let eligible = !initial_scene_pending
+                    && !restore_full_frame
+                    && !presentation_barrier
+                    && sleep_presentation_token.is_none()
                     && !mode_changed
                     && !night_mode.changed
-                    && sleep_presentation_token.is_none()
-                    && !initial_scene_pending
-                    && !restore_full_frame
                     && image_snapshot.regions.is_empty()
-                    && rendered_image_scene.regions.is_empty()
+                    && (!image_scene_changed || exiting_raw_images)
                     && frame.spec == current_spec
                     && frame.pixels.len() == (panel_width as usize) * (panel_height as usize);
                 if eligible {
+                    if exiting_raw_images {
+                        frame_buffer
+                            .wait_for_raw_update_complete_checked()
+                            .map_err(y4_platform_error)?;
+                    }
                     let copied = frame_buffer.with_8bpp_rows(
                         0..panel_height as usize,
                         |fb_slice, stride| {
@@ -1000,6 +1000,13 @@ impl Platform for KindlePlatform {
                         ) {
                             frame_buffer.refresh_planned(refresh);
                         }
+                        if image_scene_changed {
+                            rendered_image_scene = RenderedImageScene::capture(
+                                &image_snapshot,
+                                (panel_width, panel_height),
+                                render_rotation,
+                            );
+                        }
                         slint_needs_new_buffer = true;
                         direct_fb_active = false;
                         if !rgb_buffer.is_empty() {
@@ -1007,16 +1014,36 @@ impl Platform for KindlePlatform {
                         }
                         last_interaction = Instant::now();
                         if let Some(callback) = fast_frame_presented.as_mut() {
+                            self.touch_pending.store(
+                                touch_fd_readable(touch_input.as_ref()),
+                                Ordering::Relaxed,
+                            );
                             callback(true);
+                            self.touch_pending.store(false, Ordering::Relaxed);
                         }
                         continue;
                     }
                 }
                 if let Some(callback) = fast_frame_presented.as_mut() {
+                    self.touch_pending.store(
+                        touch_fd_readable(touch_input.as_ref()),
+                        Ordering::Relaxed,
+                    );
                     callback(false);
+                    self.touch_pending.store(false, Ordering::Relaxed);
                 }
                 slint_needs_new_buffer = true;
                 direct_fb_active = false;
+                self.window.request_redraw();
+            }
+            if force_full {
+                self.window.set_size(portrait_window_size(
+                    panel_width,
+                    panel_height,
+                    render_rotation,
+                ));
+            }
+            if mode_changed || force_full {
                 self.window.request_redraw();
             }
             if !pending.is_empty() {
@@ -1336,12 +1363,30 @@ impl Platform for KindlePlatform {
                     frame_buffer.refresh_planned(refresh);
                 }
                 if did_render && let Some(callback) = frame_presented.as_mut() {
+                    self.touch_pending.store(
+                        touch_fd_readable(touch_input.as_ref()),
+                        Ordering::Relaxed,
+                    );
                     callback();
+                    self.touch_pending.store(false, Ordering::Relaxed);
                 }
             }
         }
         Ok(())
     }
+}
+
+fn touch_fd_readable(touch_input: Option<&TouchInput>) -> bool {
+    let Some(touch) = touch_input else {
+        return false;
+    };
+    let mut pfd = libc::pollfd {
+        fd: touch.fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `pfd` points to one valid `pollfd` struct with a live touch fd.
+    unsafe { libc::poll(&mut pfd, 1, 0) > 0 && (pfd.revents & libc::POLLIN) != 0 }
 }
 
 fn prepare_startup_frame(

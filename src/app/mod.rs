@@ -262,6 +262,7 @@ struct ReaderState {
     press: Option<reading::ReaderPress>,
     suppress_tap: bool,
     position_confirmed: bool,
+    has_pending_progress_request: bool,
     cloud: Option<source::ReadingPosition>,
     draft: PinyinInput,
     session_started: Option<i64>,
@@ -410,8 +411,34 @@ struct ArticleState {
 /// releases them, including owners held by Slint repeaters or another view.
 struct AdmittedViewModel<T> {
     rows: VecModel<T>,
-    _storage: crate::reader::layout_budget::LayoutLease,
-    _registration: crate::reader::layout_budget::LayoutModelRegistration,
+    ownership: RefCell<(
+        crate::reader::layout_budget::LayoutLease,
+        crate::reader::layout_budget::LayoutModelRegistration,
+    )>,
+}
+
+impl<T: Clone + 'static> AdmittedViewModel<T> {
+    fn replace_rows(
+        &self,
+        new_rows: Vec<T>,
+        storage: crate::reader::layout_budget::LayoutLease,
+        registration: crate::reader::layout_budget::LayoutModelRegistration,
+    ) {
+        let old_len = slint::Model::row_count(&self.rows);
+        let new_len = new_rows.len();
+        let common = old_len.min(new_len);
+        let mut iter = new_rows.into_iter();
+        for (index, item) in iter.by_ref().take(common).enumerate() {
+            slint::Model::set_row_data(&self.rows, index, item);
+        }
+        for item in iter {
+            self.rows.push(item);
+        }
+        for index in (new_len..old_len).rev() {
+            self.rows.remove(index);
+        }
+        *self.ownership.borrow_mut() = (storage, registration);
+    }
 }
 
 impl<T: Clone + 'static> slint::Model for AdmittedViewModel<T> {
@@ -691,19 +718,6 @@ impl App {
         std::fs::create_dir_all(&data_dir)?;
         std::fs::create_dir_all(data_dir.join("imports"))?;
         std::fs::create_dir_all(data_dir.join("fonts"))?;
-        let store = Store::open(data_dir.join("library.sqlite"))?;
-        if options.demo {
-            crate::demo::seed(&store)?;
-        }
-        let cache = if defer_post_frame_work && options.initial_screen.is_empty() && !options.demo {
-            FileCache::open_deferred_maintenance(data_dir.join("covers"), 96 * 1024 * 1024)?
-        } else {
-            FileCache::open(data_dir.join("covers"), 96 * 1024 * 1024)?
-        };
-        let book_assets = LazyBookAssets::new(data_dir.join("images"), 512 * 1024 * 1024);
-        if options.demo {
-            crate::demo::seed_images(&store, book_assets.get(&store)?)?;
-        }
         let session_file = SessionFile::new(&data_dir);
         let mut session = if options.demo {
             None
@@ -728,7 +742,24 @@ impl App {
         let content_owner = persisted_session
             .as_ref()
             .and_then(library::download_account_key);
-        store.invalidate_content_ownership(content_owner.as_deref())?;
+        let store = Store::open_for_owner(
+            data_dir.join("library.sqlite"),
+            content_owner.as_deref(),
+        )?;
+        if options.demo {
+            crate::demo::seed(&store)?;
+        }
+        let startup_deferrable_screen =
+            options.initial_screen.is_empty() || options.initial_screen == "resume";
+        let cache = if defer_post_frame_work && startup_deferrable_screen && !options.demo {
+            FileCache::open_deferred_maintenance(data_dir.join("covers"), 96 * 1024 * 1024)?
+        } else {
+            FileCache::open(data_dir.join("covers"), 96 * 1024 * 1024)?
+        };
+        let book_assets = LazyBookAssets::new(data_dir.join("images"), 512 * 1024 * 1024);
+        if options.demo {
+            crate::demo::seed_images(&store, book_assets.get(&store)?)?;
+        }
         let deferred_session = session.filter(|s| s.is_configured());
         let (sender, events) = mpsc::channel();
         let jobs = Jobs::new_with_deferred_session(runtime, sender, deferred_session)?;
@@ -778,10 +809,13 @@ impl App {
         } else {
             Route::Login
         };
-        let defer_auxiliary_startup = defer_post_frame_work
+        let defer_mp_startup = defer_post_frame_work
+            && (options.initial_screen.is_empty() || options.initial_screen == "resume")
+            && matches!(start, Route::Library | Route::Login);
+        let defer_report_recovery = defer_post_frame_work
             && options.initial_screen.is_empty()
             && matches!(start, Route::Library | Route::Login);
-        let (mp_accounts, mp_articles) = if defer_auxiliary_startup {
+        let (mp_accounts, mp_articles) = if defer_mp_startup {
             (Vec::new(), BTreeMap::new())
         } else {
             (
@@ -816,8 +850,8 @@ impl App {
             #[cfg(all(target_os = "linux", any(feature = "kindle", test)))]
             startup_library_pending: false,
             deferred_startup_work_pending: defer_post_frame_work,
-            deferred_mp_state_pending: defer_auxiliary_startup,
-            deferred_report_recovery_pending: defer_auxiliary_startup,
+            deferred_mp_state_pending: defer_mp_startup,
+            deferred_report_recovery_pending: defer_report_recovery,
             deferred_font_loader: None,
             startup_cover_preloader,
             history: vec![],
@@ -859,6 +893,7 @@ impl App {
                 press: None,
                 suppress_tap: false,
                 position_confirmed: false,
+                has_pending_progress_request: true,
                 cloud: None,
                 draft: PinyinInput::empty(crate::input::InputPurpose::Thought),
                 session_started: None,
@@ -1174,7 +1209,16 @@ impl App {
             match self.poll_image_preparation_outcome()? {
                 image_preparation::ImagePreparationPoll::CurrentChanged => {
                     if matches!(self.route, Route::Reader(..) | Route::Article(_)) {
-                        self.render()?;
+                        if matches!(self.route, Route::Reader(..))
+                            && self.reader.chapter_cache.as_ref().is_some_and(|cache| {
+                                cache.book_id == self.reader.book_id
+                                    && cache.chapter_index == self.reader.chapter_index
+                            })
+                        {
+                            self.render_reader_images()?;
+                        } else {
+                            self.render()?;
+                        }
                         // A reply can arrive just before the worker's exit flag. Give
                         // that join boundary one deferred retry, never a polling loop.
                         if value == "1" && self.image_preparation_busy() {
@@ -1266,8 +1310,8 @@ impl App {
             return Err(error);
         }
         self.poll_lighting();
-        let mut changed = self.poll_image_preparation()?;
-        changed |= self.poll_article_preparation()?;
+        let image_changed = self.poll_image_preparation()?;
+        let mut changed = self.poll_article_preparation()?;
         for _ in 0..64 {
             match self.events.try_recv() {
                 Ok(event) => {
@@ -1327,6 +1371,17 @@ impl App {
             loaded_article_images || self.pending_article_images.len() != pending_article_images;
         if changed {
             self.render()?;
+        } else if image_changed {
+            if matches!(self.route, Route::Reader(..))
+                && self.reader.chapter_cache.as_ref().is_some_and(|cache| {
+                    cache.book_id == self.reader.book_id
+                        && cache.chapter_index == self.reader.chapter_index
+                })
+            {
+                self.render_reader_images()?;
+            } else {
+                self.render()?;
+            }
         } else {
             self.flush_download_ui(Instant::now())?;
             self.refill_deferred_visible_covers();
@@ -1838,10 +1893,38 @@ impl App {
         let registration = self.model_layout.register(owner.bytes())?;
         Ok(Rc::new(AdmittedViewModel {
             rows: VecModel::from(items),
-            _storage: owner,
-            _registration: registration,
+            ownership: RefCell::new((owner, registration)),
         })
         .into())
+    }
+
+    /// Update an existing `AdmittedViewModel<T>` in-place when already installed
+    /// on a Slint property, avoiding repeater teardown and full-screen
+    /// invalidation while keeping full peak-memory admission before mutation.
+    fn publish_admitted_view_model<T: Clone + 'static>(
+        &self,
+        current: &ModelRc<T>,
+        items: crate::reader::layout_budget::LayoutVec<T>,
+        budget: &crate::reader::LayoutBudget,
+    ) -> Result<Option<ModelRc<T>>> {
+        let (items, mut owner) = items.into_parts();
+        owner.merge(budget.copy_storage(
+            std::mem::size_of::<AdmittedViewModel<T>>() + 2 * std::mem::size_of::<usize>(),
+        )?);
+        let registration = self.model_layout.register(owner.bytes())?;
+        if let Some(existing) =
+            slint::Model::as_any(current).downcast_ref::<AdmittedViewModel<T>>()
+        {
+            existing.replace_rows(items, owner, registration);
+            return Ok(None);
+        }
+        Ok(Some(
+            Rc::new(AdmittedViewModel {
+                rows: VecModel::from(items),
+                ownership: RefCell::new((owner, registration)),
+            })
+            .into(),
+        ))
     }
 
     fn view_capacity(error: &anyhow::Error) -> bool {

@@ -168,11 +168,16 @@ pub struct RenderHandle {
     pub(crate) dithering: Arc<DitheringControl>,
     pub(crate) frame_spec: Arc<Mutex<Option<FrameRenderSpec>>>,
     pub(crate) prerendered_frame: Arc<Mutex<Option<Arc<PreRenderedGrayFrame>>>>,
+    pub(crate) touch_pending: Arc<AtomicBool>,
     pub(crate) wake: Arc<OwnedFd>,
     pub(crate) quit: Arc<AtomicBool>,
 }
 
 impl RenderHandle {
+    pub fn has_pending_touch(&self) -> bool {
+        self.touch_pending.load(Ordering::Relaxed)
+    }
+
     pub fn current_frame_spec(&self) -> Option<FrameRenderSpec> {
         if self.quit.load(Ordering::SeqCst) {
             return None;

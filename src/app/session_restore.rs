@@ -458,7 +458,7 @@ struct SavedReaderSession {
 }
 
 impl SavedReaderSession {
-    fn resolve(&self, store: &Store, account_key: &str) -> Result<Option<u32>> {
+    fn resolve(&self, store: &Store, account_key: &str) -> Result<Option<(u32, String)>> {
         if self.version != 1
             || self.account_key != account_key
             || self.book_id.is_empty()
@@ -485,7 +485,7 @@ impl SavedReaderSession {
         {
             return Ok(None);
         }
-        Ok(Some(index))
+        Ok(Some((index, body)))
     }
 }
 
@@ -593,8 +593,8 @@ impl App {
             self.show_toast("resume_session_account_changed");
             return Ok(());
         }
-        let index = match saved.resolve(&self.store, &owner) {
-            Ok(Some(index)) => index,
+        let (index, body) = match saved.resolve(&self.store, &owner) {
+            Ok(Some(resolved)) => resolved,
             Ok(None) => {
                 self.show_toast("resume_session_unavailable");
                 return Ok(());
@@ -614,7 +614,8 @@ impl App {
         let pull_on_open = self.prefs.pull_on_open;
         self.force_offline = true;
         self.prefs.pull_on_open = !saved.position_confirmed;
-        let result = self.load_local_reader(&saved.book_id, index, Some(saved.anchor));
+        let result =
+            self.load_local_reader_with_body(&saved.book_id, index, Some(saved.anchor), Some(body));
         self.force_offline = force_offline;
         self.prefs.pull_on_open = pull_on_open;
         if let Err(error) = result {
@@ -760,7 +761,10 @@ mod tests {
     #[test]
     fn resume_requires_the_same_account_and_readable_content() -> Result<()> {
         let (store, saved) = fixture()?;
-        assert_eq!(saved.resolve(&store, "local")?, Some(0));
+        assert_eq!(
+            saved.resolve(&store, "local")?.map(|(index, _)| index),
+            Some(0)
+        );
         assert_eq!(saved.resolve(&store, "account:another")?, None);
         store.clear_book_cache("book-1")?;
         assert_eq!(saved.resolve(&store, "local")?, None);
@@ -801,7 +805,10 @@ mod tests {
             ],
         )?;
         assert_eq!(saved.chapter_index, 0);
-        assert_eq!(saved.resolve(&store, "local")?, Some(1));
+        assert_eq!(
+            saved.resolve(&store, "local")?.map(|(index, _)| index),
+            Some(1)
+        );
         Ok(())
     }
 

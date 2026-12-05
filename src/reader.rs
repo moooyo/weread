@@ -340,11 +340,13 @@ impl TextMetrics {
     pub fn kerning(&self, left: char, right: char, font_size: f32) -> f32 {
         let Some(font) = &self.font else { return 0.0 };
         let face = font.as_face_ref();
-        let (Some(left), Some(right), Some(table)) = (
-            face.glyph_index(left),
-            face.glyph_index(right),
-            face.tables().kern,
-        ) else {
+        // Check for a legacy `kern` table before doing two cmap binary searches.
+        // Most CJK OpenType fonts omit `kern`, so checking it first avoids two
+        // wasted glyph_index lookups per character during pagination.
+        let Some(table) = face.tables().kern else {
+            return 0.0;
+        };
+        let (Some(left), Some(right)) = (face.glyph_index(left), face.glyph_index(right)) else {
             return 0.0;
         };
         let mut units = 0i32;
@@ -367,24 +369,58 @@ impl TextMetrics {
         })
     }
 
-    fn measure_with_budget(
+    fn measure_with_budget_cached(
         &self,
         text: &str,
         font_size: f32,
+        cache: &mut AdvanceCache,
         budget: &LayoutBudget,
-    ) -> Result<f32, LayoutLimitError> {
+    ) -> Result<(f32, u32), LayoutLimitError> {
         let mut scan = budget.scan();
         let mut previous = None;
         let mut width = 0.0;
+        let mut positive_width_chars = 0_u32;
         for character in text.chars() {
             scan.step()?;
             let kern = previous
                 .map(|left| self.kerning(left, character, font_size))
                 .unwrap_or(0.0);
+            let advance = cache.advance(self, character, font_size);
+            if advance > 0.0 {
+                positive_width_chars = positive_width_chars.saturating_add(1);
+            }
             previous = Some(character);
-            width = width + kern + self.advance(character, font_size);
+            width = width + kern + advance;
         }
-        Ok(width)
+        Ok((width, positive_width_chars))
+    }
+}
+
+/// Stack-local direct-mapped character advance cache used within one pagination pass.
+struct AdvanceCache {
+    keys: [u32; 512],
+    values: [f32; 512],
+}
+
+impl AdvanceCache {
+    fn new() -> Self {
+        Self {
+            keys: [u32::MAX; 512],
+            values: [0.0; 512],
+        }
+    }
+
+    #[inline]
+    fn advance(&mut self, metrics: &TextMetrics, character: char, font_size: f32) -> f32 {
+        let key = character as u32;
+        let slot = ((key.wrapping_mul(2_654_435_761)) >> 23) as usize & 511;
+        if self.keys[slot] == key {
+            return self.values[slot];
+        }
+        let value = metrics.advance(character, font_size);
+        self.keys[slot] = key;
+        self.values[slot] = value;
+        value
     }
 }
 
@@ -421,6 +457,9 @@ pub struct Line {
     pub indent: bool,
     pub paragraph_end: bool,
     pub width: f32,
+    /// Number of scalars in `text` with positive horizontal advance; populated
+    /// during pagination so `letter_spacing` avoids per-turn font lookups.
+    pub positive_width_chars: u32,
     pub gap_after: f32,
     /// Top and allocated line height within the page's body rectangle.
     pub y: f32,
@@ -432,12 +471,15 @@ impl Line {
     pub fn letter_spacing(&self, layout: &Layout, metrics: &TextMetrics) -> f32 {
         let layout = layout.sanitized();
         if layout.justify && !self.paragraph_end {
-            let gaps = self
-                .text
-                .chars()
-                .filter(|character| metrics.advance(*character, layout.font_size) > 0.0)
-                .count()
-                .saturating_sub(1);
+            let positive = if self.positive_width_chars > 0 {
+                self.positive_width_chars as usize
+            } else {
+                self.text
+                    .chars()
+                    .filter(|character| metrics.advance(*character, layout.font_size) > 0.0)
+                    .count()
+            };
+            let gaps = positive.saturating_sub(1);
             if gaps > 0 {
                 let indent = if self.indent {
                     layout.font_size * layout.indent as f32
@@ -1314,6 +1356,7 @@ fn layout_lines_with_indent(
     budget: &LayoutBudget,
 ) -> Result<LayoutVec<(Line, u32)>, LayoutLimitError> {
     let mut lines = LayoutVec::new(budget);
+    let mut advance_cache = AdvanceCache::new();
     let mut paragraph_start = 0;
     while paragraph_start < characters.len() {
         let mut paragraph_end = paragraph_start;
@@ -1369,7 +1412,8 @@ fn layout_lines_with_indent(
                         let kern = previous
                             .map(|left| metrics.kerning(left, character, layout.font_size))
                             .unwrap_or(0.0);
-                        let advance = metrics.advance(character, layout.font_size) + kern;
+                        let advance =
+                            advance_cache.advance(metrics, character, layout.font_size) + kern;
                         if end > start && width + advance > available + 0.01 {
                             break;
                         }
@@ -1417,8 +1461,15 @@ fn layout_lines_with_indent(
                 }
                 let (text, text_owner) = text.into_parts();
                 let is_last = end == paragraph_end;
+                let (width, positive_width_chars) = metrics.measure_with_budget_cached(
+                    &text,
+                    layout.font_size,
+                    &mut advance_cache,
+                    budget,
+                )?;
                 let line = Line {
-                    width: metrics.measure_with_budget(&text, layout.font_size, budget)?,
+                    width,
+                    positive_width_chars,
                     text,
                     start: start as u32,
                     end: end as u32,

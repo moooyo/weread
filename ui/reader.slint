@@ -285,7 +285,7 @@ export component DashedUnderline inherits Rectangle {
     in property <color> line-color: Theme.ink;
     height: 1px;
     clip: true;
-    for dash in 128: Rectangle {
+    for dash in max(0, ceil(root.width / 10px)): Rectangle {
         x: dash * 10px;
         width: 6px;
         height: 1px;

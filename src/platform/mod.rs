@@ -249,6 +249,10 @@ pub trait RenderSink: Send + Sync {
         Ok(false)
     }
 
+    fn has_pending_touch(&self) -> bool {
+        false
+    }
+
     fn set_native_output_inverted(&self, _: bool) -> Result<(), PlatformError> {
         Err(PlatformError::Unsupported("native_output_inversion"))
     }
@@ -728,6 +732,14 @@ impl Platform {
         }
     }
 
+    pub fn has_pending_touch(&self) -> bool {
+        self.render_sink
+            .lock()
+            .ok()
+            .and_then(|sink| sink.clone())
+            .is_some_and(|sink| sink.has_pending_touch())
+    }
+
     /// Keep a task active without changing persistent power settings.
     ///
     /// The initial reset must succeed before a guard is returned. Subsequent
@@ -1147,6 +1159,10 @@ impl RenderSink for KindleRenderSink {
             .queue_prerendered_frame(native_frame)
             .map(|()| true)
             .map_err(|error| PlatformError::Operation(error.to_string()))
+    }
+
+    fn has_pending_touch(&self) -> bool {
+        self.handle.has_pending_touch()
     }
 }
 

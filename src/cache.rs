@@ -136,6 +136,7 @@ pub struct FileCache {
     text_encoding: CacheTextEncoding,
     identity: u64,
     maintenance_pending: std::cell::Cell<bool>,
+    deferred_touches: std::cell::RefCell<Vec<String>>,
     #[cfg(test)]
     inventory_reads: Rc<std::cell::Cell<InventoryReadStats>>,
 }
@@ -864,13 +865,17 @@ impl CacheInspection {
             }
         }
         if touch {
+            let mut hit_keys = Vec::new();
             for (key, inspected) in &self.entries {
                 if inspected.path.is_some() {
-                    // A logical key is touched once per successful bulk access,
-                    // not once for every occurrence of its physical image.
-                    self.protection.borrow().validate(cache)?;
-                    cache.touch(key)?;
+                    hit_keys.push(key.as_str());
                 }
+            }
+            if !hit_keys.is_empty() {
+                // A logical key is touched once per successful bulk access,
+                // not once for every occurrence of its physical image.
+                self.protection.borrow().validate(cache)?;
+                cache.touch_many(&hit_keys)?;
             }
         }
         Ok(())
@@ -1062,6 +1067,7 @@ impl FileCache {
             connection,
             identity: NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed),
             maintenance_pending: std::cell::Cell::new(defer_maintenance),
+            deferred_touches: std::cell::RefCell::new(Vec::new()),
             #[cfg(test)]
             inventory_reads: Rc::new(std::cell::Cell::new(InventoryReadStats::default())),
         };
@@ -1077,6 +1083,11 @@ impl FileCache {
             return Ok(());
         }
         self.recover()?;
+        let pending_touches = std::mem::take(&mut *self.deferred_touches.borrow_mut());
+        if !pending_touches.is_empty() {
+            let keys: Vec<&str> = pending_touches.iter().map(String::as_str).collect();
+            self.touch_many(&keys)?;
+        }
         self.evict_to_budget()?;
         self.maintenance_pending.set(false);
         Ok(())
@@ -1858,6 +1869,28 @@ impl FileCache {
         Ok(())
     }
 
+    fn touch_many(&self, keys: &[&str]) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let transaction = self.connection.unchecked_transaction()?;
+        let mut next_access: i64 = transaction.query_row(
+            "SELECT COALESCE(MAX(last_access),0) FROM cache_entries",
+            [],
+            |row| row.get(0),
+        )?;
+        {
+            let mut touch =
+                transaction.prepare("UPDATE cache_entries SET last_access=?1 WHERE key=?2")?;
+            for &key in keys {
+                next_access = next_access.saturating_add(1);
+                touch.execute(params![next_access, key])?;
+            }
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
     /// Check a page of display objects by regular-file shape and indexed size,
     /// retire missing/truncated entries, and commit LRU updates in display order.
     pub(crate) fn get_many(&self, keys: &[&str]) -> Result<BTreeMap<String, PathBuf>> {
@@ -1874,14 +1907,19 @@ impl FileCache {
             .filter_map(|&key| Some((key.to_owned(), inspected.path(key)?.clone())))
             .collect();
         if !hits.is_empty() {
-            let transaction = self.connection.unchecked_transaction()?;
-            {
-                let mut touch = transaction.prepare(Self::TOUCH_ENTRY)?;
+            if self.maintenance_pending.get() {
+                let mut deferred = self.deferred_touches.borrow_mut();
                 for &key in keys.iter().filter(|&&key| hits.contains_key(key)) {
-                    touch.execute([key])?;
+                    deferred.push(key.to_owned());
                 }
+            } else {
+                let ordered: Vec<&str> = keys
+                    .iter()
+                    .copied()
+                    .filter(|key| hits.contains_key(*key))
+                    .collect();
+                self.touch_many(&ordered)?;
             }
-            transaction.commit()?;
         }
         Ok(hits)
     }

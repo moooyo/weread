@@ -972,28 +972,32 @@ fn inline_illustration_pages_predecode_and_use_route_b_with_hardware_y4_regions(
             }
             assert!(!app.image_preparation_busy());
 
-            // Stage 2: now prerender builds the offscreen frame WITH images and hardware Y4 regions.
-            assert!(app.poll_reader_prerender_next_page());
-            let cached = app
-                .reader
-                .prerendered_next_page
-                .as_ref()
-                .expect("prerendered illustration page must be cached");
-            assert_eq!(cached.key.page_index, img_page_index);
+            // Stage 2: Hardware Y4 illustration pages skip wasted offscreen Gray8
+            // prerendering (which Kindle's fast-frame path rejects because Y4 needs
+            // the RGB fallback buffer). Stage 1 already pre-decoded the image pixels,
+            // so turning onto the page hits Route A with loaded=true immediately and
+            // applies hardware Y4 regions cleanly.
             assert!(
-                !cached.hardware_y4_regions.is_empty(),
-                "Hardware dithering mode must carry clean ImageRegion rects into Route B (placed={:?}, viewport={:?})",
-                app.reader.paginator.as_ref().unwrap().pages[img_page_index].images,
-                app.image_viewport(),
+                !app.poll_reader_prerender_next_page(),
+                "Hardware Y4 illustration page should skip wasted Gray8 offscreen prerender"
             );
+            assert!(app.reader.prerendered_next_page.is_none());
 
-            // Turning into the illustration page must hit Route B and apply hardware Y4 regions.
             let queued_before = sink.queued.lock().unwrap().len();
             app.dispatch("reader", "turn", "1")?;
-            assert_eq!(sink.queued.lock().unwrap().len(), queued_before + 1);
+            assert_eq!(sink.queued.lock().unwrap().len(), queued_before);
             assert_eq!(
                 app.reader.paginator.as_ref().unwrap().current_index(),
                 img_page_index
+            );
+            let images_model = ui.global::<ReaderModel>().get_images();
+            assert!(
+                slint::Model::row_count(&images_model) > 0,
+                "Route A turn onto pre-decoded illustration page must publish ReaderModel.images"
+            );
+            assert!(
+                slint::Model::iter(&images_model).all(|row| row.loaded),
+                "pre-decoded illustration page must be immediately loaded with zero placeholder"
             );
             assert!(
                 sink.y4_history
@@ -1001,10 +1005,10 @@ fn inline_illustration_pages_predecode_and_use_route_b_with_hardware_y4_regions(
                     .unwrap()
                     .last()
                     .is_some_and(|regions| !regions.is_empty()),
-                "Route B enter on illustration page must apply hardware Y4 regions"
+                "Route A enter on illustration page must apply hardware Y4 regions"
             );
-            app.on_fast_frame_presented(true)?;
-            // Pre-render the previous text page and turn back: hardware Y4 regions must clear.
+            app.on_frame_presented()?;
+            // Pre-render the previous text page and turn back: Route B succeeds and clears Y4 regions.
             assert!(app.poll_reader_prerender_prev_page());
             let queued_back = sink.queued.lock().unwrap().len();
             app.dispatch("reader", "turn", "-1")?;

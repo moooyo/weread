@@ -161,6 +161,10 @@ impl App {
             .cancel_pending();
     }
 
+    pub(super) fn has_active_image_scene(&self) -> bool {
+        self.image_processing.scene.is_some()
+    }
+
     pub(super) fn image_preparation_busy(&self) -> bool {
         self.image_processing.preparation.borrow().busy()
     }
@@ -704,8 +708,7 @@ impl App {
         let registration = self.model_layout.register(owner.bytes())?;
         Ok(Rc::new(AdmittedViewModel {
             rows: VecModel::from(rows),
-            _storage: owner,
-            _registration: registration,
+            ownership: RefCell::new((owner, registration)),
         })
         .into())
     }
