@@ -1154,6 +1154,11 @@ impl RenderSink for KindleRenderSink {
                 black_and_white: frame.spec.black_and_white,
             },
             pixels: frame.pixels,
+            paper_gray: kindle_hw::GrayMode {
+                dark_mode: frame.spec.invert,
+                black_and_white: frame.spec.black_and_white,
+            }
+            .paper(),
         });
         self.handle
             .queue_prerendered_frame(native_frame)
@@ -1176,32 +1181,9 @@ impl KindleRefreshSink {
 #[cfg(all(feature = "kindle", target_os = "linux"))]
 impl RefreshSink for KindleRefreshSink {
     fn submit(&self, plan: RefreshPlan) -> Result<(), PlatformError> {
-        use slint_backend_kindle::{PhysicalRect, RefreshArea, RefreshRequest, RefreshWaveform};
-        let (waveform, flashing) = match plan.kind {
-            RefreshKind::Full | RefreshKind::FlashUi | RefreshKind::FlashPartial => {
-                (RefreshWaveform::Gc16, true)
-            }
-            RefreshKind::Fast => (RefreshWaveform::Du, false),
-            RefreshKind::Ui | RefreshKind::Partial => (RefreshWaveform::Auto, false),
-        };
-        let area = if let Some(rect) = plan.rect {
-            RefreshArea::Rect(PhysicalRect {
-                x: i32::try_from(rect.x.saturating_mul(2)).unwrap_or(i32::MAX),
-                y: i32::try_from(rect.y.saturating_mul(2)).unwrap_or(i32::MAX),
-                width: rect.width.saturating_mul(2),
-                height: rect.height.saturating_mul(2),
-            })
-        } else if matches!(plan.kind, RefreshKind::Full | RefreshKind::FlashUi) {
-            RefreshArea::Full
-        } else {
-            RefreshArea::Dirty
-        };
+        let request = plan.to_request(&refresh::RefreshPolicyConfig::text_default(), None);
         self.0
-            .request(RefreshRequest {
-                waveform,
-                flashing,
-                area,
-            })
+            .request(request)
             .map_err(|error| PlatformError::Operation(error.to_string()))
     }
 }

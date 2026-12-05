@@ -1,6 +1,8 @@
 //! Serialized lighting I/O shared by Reader lighting controls.
 
 use crate::platform::{Platform, PlatformError};
+pub(super) use kindle_hw::frontlight::LightKind;
+use kindle_hw::frontlight::FRONTLIGHT_MAX_LEVEL;
 use std::{
     sync::{
         Arc,
@@ -10,12 +12,6 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum LightKind {
-    Brightness,
-    Warmth,
-}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum LightRequest {
@@ -178,7 +174,7 @@ fn shutdown_timeout(name: &str) -> PlatformError {
 }
 
 fn validate_value(kind: LightKind, value: u8) -> Result<u8, PlatformError> {
-    if value <= 24 {
+    if value <= FRONTLIGHT_MAX_LEVEL {
         Ok(value)
     } else {
         Err(PlatformError::InvalidValue(match kind {

@@ -266,6 +266,11 @@ pub fn render_offscreen_window_to_gray(
     drawn.then(|| PreRenderedGrayFrame {
         spec,
         pixels: Arc::from(pixels),
+        paper_gray: kindle_hw::GrayMode {
+            dark_mode: spec.invert,
+            black_and_white: spec.black_and_white,
+        }
+        .paper(),
     })
 }
 

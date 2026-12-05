@@ -56,13 +56,8 @@ impl From<DitheringError> for RenderError {
     }
 }
 
-/// Hardware support must be approved for the exact model and firmware.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum NightModeConfig {
-    #[default]
-    SoftwareOnly,
-    HardwareIfSupported,
-}
+pub use kindle_hw::epdc::{FrameRenderSpec, PreRenderedGrayFrame};
+pub use kindle_hw::epdc::night_mode::NightModeConfig;
 
 const HARDWARE_ENABLED: u8 = 1;
 const CONFIGURATION_LOCKED: u8 = 2;
@@ -127,21 +122,6 @@ impl NightModeControl {
             _ => None,
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct FrameRenderSpec {
-    pub width: u32,
-    pub height: u32,
-    pub rotation: u32,
-    pub invert: bool,
-    pub black_and_white: bool,
-}
-
-#[derive(Clone)]
-pub struct PreRenderedGrayFrame {
-    pub spec: FrameRenderSpec,
-    pub pixels: Arc<[u8]>,
 }
 
 pub fn convert_rgb_scanline_to_gray(

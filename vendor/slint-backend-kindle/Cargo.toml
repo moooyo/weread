@@ -19,6 +19,7 @@ startup-orientation-reuse = []
 startup-orientation-reconcile = ["startup-orientation-reuse"]
 
 [dependencies]
+kindle-hw = { path = "../../third_party/kindle-dev-kit/crates/kindle-hw" }
 slint = { version = "=1.17.1", default-features = false, features = ["compat-1-2", "std", "renderer-software", "software-renderer-path"] }
 libc = "0.2"
 log = "0.4"

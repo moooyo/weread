@@ -3,94 +3,24 @@
 //! Identity and palette rules follow the reviewed bilicomics implementation at
 //! 7241a85fac8aa032b79f4e7f2f6eb29aacdbebd3. Display ownership stays in this backend.
 
-use std::fmt;
-use std::io::{self, Read};
 use std::sync::{Arc, Mutex};
+
+pub use kindle_hw::dithering::RawImageRegion;
+pub(crate) use kindle_hw::dithering::{
+    DitheringError, PhysicalImageRegion, read_supported_scribe, software_gray,
+};
 
 pub(crate) const MAX_RAW_IMAGE_REGIONS: usize = 128;
 
-/// A raw image in the published, unrotated Slint window's physical pixels.
-///
-/// The renderer rotates and clips these regions exactly once into framebuffer
-/// coordinates. Empty scenes contain no raw images; every region is nonempty.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RawImageRegion {
-    pub x: u32,
-    pub y: u32,
-    pub width: u32,
-    pub height: u32,
-}
-
-/// A visible image rectangle with the original, uncropped image coordinate
-/// system retained for matching the software-prepared image's Bayer phase.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct PhysicalImageRegion {
-    pub region: RawImageRegion,
-    pub source: RawImageRegion,
-    pub panel: (u32, u32),
-    pub rotation: u32,
-}
-
-impl PhysicalImageRegion {
-    /// Recover final-size image-local coordinates without resetting phase at a
-    /// clipped edge or at the rotated rectangle's physical upper-left corner.
-    pub(crate) fn image_local(&self, x: usize, y: usize) -> Option<(usize, usize)> {
-        if !region_contains(std::slice::from_ref(&self.region), x, y) {
-            return None;
-        }
-        self.source.endpoints()?;
-        let x = u32::try_from(x).ok()?;
-        let y = u32::try_from(y).ok()?;
-        if x >= self.panel.0 || y >= self.panel.1 {
-            return None;
-        }
-        let (source_x, source_y) = match self.rotation % 360 {
-            0 => (x, y),
-            90 => (y, self.panel.0.checked_sub(x)?.checked_sub(1)?),
-            180 => (
-                self.panel.0.checked_sub(x)?.checked_sub(1)?,
-                self.panel.1.checked_sub(y)?.checked_sub(1)?,
-            ),
-            270 => (self.panel.1.checked_sub(y)?.checked_sub(1)?, x),
-            _ => return None,
-        };
-        let local_x = source_x.checked_sub(self.source.x)?;
-        let local_y = source_y.checked_sub(self.source.y)?;
-        (local_x < self.source.width && local_y < self.source.height)
-            .then_some((local_x as usize, local_y as usize))
+fn endpoints(region: RawImageRegion) -> Option<(u32, u32)> {
+    if region.width == 0 || region.height == 0 {
+        return None;
     }
+    Some((
+        region.x.checked_add(region.width)?,
+        region.y.checked_add(region.height)?,
+    ))
 }
-
-impl RawImageRegion {
-    fn endpoints(self) -> Option<(u32, u32)> {
-        if self.width == 0 || self.height == 0 {
-            return None;
-        }
-        Some((
-            self.x.checked_add(self.width)?,
-            self.y.checked_add(self.height)?,
-        ))
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum DitheringError {
-    InvalidRegions,
-    SequenceExhausted,
-    StateUnavailable,
-}
-
-impl fmt::Display for DitheringError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::InvalidRegions => "the raw-image regions exceed their count or geometry limits",
-            Self::SequenceExhausted => "the frame dithering sequence is exhausted",
-            Self::StateUnavailable => "the frame dithering state is unavailable",
-        })
-    }
-}
-
-impl std::error::Error for DitheringError {}
 
 /// An immutable scene snapshot. Later publications or device rejection cannot
 /// change the regions associated with a frame already rendered to canonical RGB.
@@ -151,7 +81,7 @@ impl DitheringControl {
     /// Preparing a future image must not change the currently displayed scene.
     pub(crate) fn publish(&self, regions: Vec<RawImageRegion>) -> Result<(), DitheringError> {
         if regions.len() > MAX_RAW_IMAGE_REGIONS
-            || regions.iter().any(|region| region.endpoints().is_none())
+            || regions.iter().any(|region| endpoints(*region).is_none())
         {
             return Err(DitheringError::InvalidRegions);
         }
@@ -221,53 +151,6 @@ impl DitheringControl {
     }
 }
 
-/// The proc transport may append NUL padding. Read exactly the fixed identity
-/// width, without consuming its padding or retaining a complete serial number.
-pub(crate) fn read_supported_scribe(mut reader: impl Read) -> io::Result<bool> {
-    let mut identity = [0u8; 16];
-    reader.read_exact(&mut identity)?;
-    Ok(supported_scribe(&identity))
-}
-
-fn supported_scribe(identity: &[u8; 16]) -> bool {
-    if identity[0] != b'G'
-        || !identity
-            .iter()
-            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
-    {
-        return false;
-    }
-    // Public hardware codes follow KOReader 7c38cf104cb9ea89df243e47ec820ef4aa97cab8.
-    // They identify only the reviewed monochrome Scribe 2022 and 2024 families.
-    matches!(
-        &identity[3..6],
-        b"27J"
-            | b"2BL"
-            | b"263"
-            | b"227"
-            | b"2BM"
-            | b"23L"
-            | b"23M"
-            | b"270"
-            | b"3V0"
-            | b"3V1"
-            | b"3X5"
-            | b"3UV"
-            | b"3X4"
-            | b"3X3"
-            | b"41E"
-            | b"410"
-    )
-}
-
-/// Quantize logical gray at its final-size image-local coordinate. Already
-/// quantized sixteen-level image pixels remain unchanged in overlapping regions.
-pub(crate) fn software_gray(value: u8, x: usize, y: usize) -> u8 {
-    const BAYER: [[i16; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
-    let adjusted = (i16::from(value) + BAYER[y % 4][x % 4] - 8).clamp(0, 255) as u16;
-    (((adjusted + 8) / 17).min(15) * 17) as u8
-}
-
 /// Convert the published window regions once using the same quadrant mapping as
 /// refresh rectangles. Invalid geometry or angles fail closed instead of touching
 /// pixels outside an image, such as a paragraph or a control.
@@ -319,7 +202,7 @@ fn physical_region(
     } else {
         panel
     };
-    let (right, bottom) = region.endpoints()?;
+    let (right, bottom) = endpoints(region)?;
     let x = region.x.min(window.0);
     let y = region.y.min(window.1);
     let right = right.min(window.0);
@@ -360,7 +243,7 @@ fn physical_region(
 /// Test half-open image bounds without allowing malformed endpoints to wrap.
 pub(crate) fn region_contains(regions: &[RawImageRegion], x: usize, y: usize) -> bool {
     regions.iter().any(|region| {
-        region.endpoints().is_some_and(|(right, bottom)| {
+        endpoints(*region).is_some_and(|(right, bottom)| {
             x >= region.x as usize
                 && x < right as usize
                 && y >= region.y as usize
@@ -372,6 +255,7 @@ pub(crate) fn region_contains(regions: &[RawImageRegion], x: usize, y: usize) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{self, Read};
 
     fn region(x: u32, y: u32, width: u32, height: u32) -> RawImageRegion {
         RawImageRegion {

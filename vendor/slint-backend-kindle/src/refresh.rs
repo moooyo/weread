@@ -1,104 +1,12 @@
-//! Project-owned queued refresh extension; see PATCHES.md for provenance.
+//! Project-owned queued refresh extension backed by `kindle-hw::refresh`.
 
-use std::fmt;
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-const MAX_PENDING: usize = 32;
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum RefreshWaveform {
-    #[default]
-    Auto,
-    Gc16,
-    Du,
-    A2,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PhysicalRect {
-    pub x: i32,
-    pub y: i32,
-    pub width: u32,
-    pub height: u32,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RefreshArea {
-    /// The dirty pixels from this frame. No dirty pixels means no update.
-    Dirty,
-    Full,
-    /// Window physical coordinates, before the backend's render rotation.
-    Rect(PhysicalRect),
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RefreshRequest {
-    pub waveform: RefreshWaveform,
-    pub flashing: bool,
-    pub area: RefreshArea,
-}
-
-impl RefreshRequest {
-    pub const fn full() -> Self {
-        Self {
-            waveform: RefreshWaveform::Gc16,
-            flashing: true,
-            area: RefreshArea::Full,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RefreshError {
-    EmptyRegion,
-    EventLoopTerminated,
-    QueuePoisoned,
-}
-
-impl fmt::Display for RefreshError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::EmptyRegion => "refresh rectangle has no area",
-            Self::EventLoopTerminated => "the Kindle event loop has terminated",
-            Self::QueuePoisoned => "the refresh queue lock was poisoned",
-        })
-    }
-}
-
-impl std::error::Error for RefreshError {}
-
-#[derive(Default)]
-pub(crate) struct PendingRefresh {
-    requests: Vec<RefreshRequest>,
-    overflowed: bool,
-}
-
-impl PendingRefresh {
-    fn push(&mut self, request: RefreshRequest) {
-        if self.overflowed {
-            return;
-        }
-        if self.requests.len() == MAX_PENDING {
-            // A stalled producer must not grow an unbounded allocation. A full
-            // refresh conservatively includes all requests already accepted.
-            self.requests.clear();
-            self.requests.push(RefreshRequest::full());
-            self.overflowed = true;
-        } else {
-            self.requests.push(request);
-        }
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.requests.is_empty()
-    }
-
-    pub(crate) fn take(&mut self) -> Self {
-        std::mem::take(self)
-    }
-}
+pub use kindle_hw::refresh::{
+    PendingRefresh, PhysicalRect, RefreshArea, RefreshError, RefreshRequest, RefreshWaveform,
+};
 
 /// A thread-safe producer. Success acknowledges queueing, not a panel result.
 #[derive(Clone)]
@@ -152,7 +60,7 @@ pub(crate) fn resolve(
     let mut region = None;
     let mut waveform = RefreshWaveform::A2;
     let mut flashing = false;
-    for request in pending.requests {
+    for &request in pending.requests() {
         let requested_region = match request.area {
             RefreshArea::Dirty => dirty,
             RefreshArea::Full => clamp(
@@ -202,7 +110,7 @@ fn priority(waveform: RefreshWaveform) -> u8 {
     match waveform {
         RefreshWaveform::A2 => 0,
         RefreshWaveform::Du => 1,
-        RefreshWaveform::Auto => 2,
+        RefreshWaveform::Auto | RefreshWaveform::Gl16 | RefreshWaveform::Reagl => 2,
         RefreshWaveform::Gc16 => 3,
     }
 }
@@ -335,6 +243,7 @@ mod tests {
         let request = RefreshRequest {
             waveform: RefreshWaveform::Du,
             flashing: false,
+            animation: None,
             area: RefreshArea::Rect(rect(2000, 0, 20, 20)),
         };
         assert!(resolve(pending(request), None, 1264, 1680, 0).is_none());
@@ -360,6 +269,7 @@ mod tests {
         let request = RefreshRequest {
             waveform: RefreshWaveform::Gc16,
             flashing: true,
+            animation: None,
             area: RefreshArea::Rect(rect(20, 40, 200, 300)),
         };
         let result = resolve(pending(request), Some(rect(0, 0, 48, 48)), 1264, 1680, 0).unwrap();
@@ -388,11 +298,13 @@ mod tests {
         pending.push(RefreshRequest {
             waveform: RefreshWaveform::Du,
             flashing: false,
+            animation: None,
             area: RefreshArea::Rect(rect(0, 0, 48, 48)),
         });
         pending.push(RefreshRequest {
             waveform: RefreshWaveform::Gc16,
             flashing: false,
+            animation: None,
             area: RefreshArea::Rect(rect(40, 40, 200, 300)),
         });
         let result = resolve(pending, None, 1264, 1680, 0).unwrap();
@@ -419,6 +331,7 @@ mod tests {
                             .request(RefreshRequest {
                                 waveform: RefreshWaveform::Auto,
                                 flashing: false,
+                                animation: None,
                                 area: RefreshArea::Dirty,
                             })
                             .unwrap();
@@ -430,8 +343,8 @@ mod tests {
             worker.join().unwrap();
         }
         let pending = handle.pending.lock().unwrap().take();
-        assert_eq!(pending.requests.len(), 1);
-        assert_eq!(pending.requests[0], RefreshRequest::full());
+        assert_eq!(pending.requests().len(), 1);
+        assert_eq!(pending.requests()[0], RefreshRequest::full());
         handle.quit.store(true, Ordering::SeqCst);
         assert_eq!(
             handle.request(RefreshRequest::full()),

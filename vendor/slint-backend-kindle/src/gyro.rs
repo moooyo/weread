@@ -43,11 +43,9 @@ impl NativePortrait {
 }
 
 fn decode_portrait(value: i32) -> Option<NativePortrait> {
-    match value {
-        // The reviewed Scribe contract groups U/L and D/R into portrait poses.
-        15 | 17 => Some(NativePortrait::Up),
-        16 | 18 => Some(NativePortrait::Down),
-        _ => None,
+    match kindle_hw::orientation::decode_portrait_pressure(value)? {
+        kindle_hw::orientation::NativePortraitOrientation::Up => Some(NativePortrait::Up),
+        kindle_hw::orientation::NativePortraitOrientation::Down => Some(NativePortrait::Down),
     }
 }
 
@@ -270,22 +268,22 @@ fn record_unique_sensor(found: &mut Option<File>, file: File) -> io::Result<()> 
     Ok(())
 }
 
-fn discover_sensor_in_snapshot<F, Open, Inspect, Current>(
-    snapshot: &EventSnapshot,
+fn discover_sensor_in_entries<'a, C, F, Open, Inspect, Current>(
+    entries: impl IntoIterator<Item = (C, Option<&'a [u8]>)>,
     mut open_candidate: Open,
     mut inspect: Inspect,
     is_current: Current,
 ) -> io::Result<Option<Option<F>>>
 where
-    Open: FnMut(&crate::input_discovery::EventCandidate) -> io::Result<Option<F>>,
+    Open: FnMut(C) -> io::Result<Option<F>>,
     Inspect: FnMut(&F) -> io::Result<Option<[u8; NAME_BYTES]>>,
-    Current: FnOnce(&EventSnapshot) -> bool,
+    Current: FnOnce() -> bool,
 {
     let mut found = None;
     let mut current = true;
-    for candidate in snapshot
-        .entries()
-        .filter(|entry| entry.name().is_some_and(trusted_name))
+    for (candidate, candidate_name) in entries
+        .into_iter()
+        .filter(|(_, name)| name.is_some_and(trusted_name))
     {
         let file = match open_candidate(candidate) {
             Ok(Some(file)) => file,
@@ -305,7 +303,7 @@ where
             .iter()
             .position(|byte| *byte == 0)
             .unwrap_or(name.len());
-        if candidate.name() != Some(&name[..end]) {
+        if candidate_name != Some(&name[..end]) {
             current = false;
             break;
         }
@@ -321,7 +319,7 @@ where
     // portrait accelerometer is present (e.g. KPW6). Return early instead of
     // opening and closing every /dev/input/event* node (which triggers Linux
     // 4.9 close() synchronize_rcu stalls).
-    if current && is_current(snapshot) {
+    if current && is_current() {
         return Ok(Some(found));
     }
     Ok(None)
@@ -329,11 +327,11 @@ where
 
 fn discover_sensor() -> io::Result<Option<File>> {
     if let Some(snapshot) = EventSnapshot::capture(MetadataKind::Name, 31) {
-        if let Some(result) = discover_sensor_in_snapshot(
-            &snapshot,
+        if let Some(result) = discover_sensor_in_entries(
+            snapshot.entries().map(|entry| (entry, entry.name())),
             |candidate| candidate.open_checked(),
             inspect_sensor,
-            EventSnapshot::is_current,
+            || snapshot.is_current(),
         )? {
             return Ok(result);
         }
@@ -550,20 +548,31 @@ fn descriptor_is_quiet(descriptor: RawFd) -> bool {
 }
 
 #[cfg(any(feature = "startup-orientation-reuse", test))]
-fn unique_trusted_candidate_matches(
-    snapshot: &EventSnapshot,
-    matches_pinned: impl FnOnce(&crate::input_discovery::EventCandidate) -> bool,
+fn unique_trusted_entry_matches<'a, C>(
+    entries: impl IntoIterator<Item = (C, Option<&'a [u8]>)>,
+    matches_pinned: impl FnOnce(C) -> bool,
 ) -> bool {
-    let mut trusted = snapshot
-        .entries()
-        .filter(|entry| entry.name().is_some_and(trusted_name));
-    let Some(sole) = trusted.next() else {
+    let mut trusted = entries
+        .into_iter()
+        .filter(|(_, name)| name.is_some_and(trusted_name));
+    let Some((sole, _)) = trusted.next() else {
         return false;
     };
     if trusted.next().is_some() {
         return false;
     }
     matches_pinned(sole)
+}
+
+#[cfg(feature = "startup-orientation-reuse")]
+fn unique_trusted_candidate_matches(
+    snapshot: &EventSnapshot,
+    matches_pinned: impl FnOnce(&crate::input_discovery::EventCandidate) -> bool,
+) -> bool {
+    unique_trusted_entry_matches(
+        snapshot.entries().map(|entry| (entry, entry.name())),
+        matches_pinned,
+    )
 }
 
 fn snapshot_backlog() -> io::Error {
@@ -669,43 +678,43 @@ mod tests {
 
     #[test]
     fn valid_snapshot_without_trusted_sensor_exits_early_without_opening_nodes() {
-        let kpw6 = EventSnapshot::from_test_names(&[
-            (0, b"gpio-keys"),
-            (1, b"mtk-pmic-keys"),
-            (2, b"touchscreen"),
-        ]);
+        let kpw6: &[(usize, Option<&[u8]>)] = &[
+            (0, Some(b"gpio-keys")),
+            (1, Some(b"mtk-pmic-keys")),
+            (2, Some(b"touchscreen")),
+        ];
         let mut opened = 0usize;
-        let result = discover_sensor_in_snapshot(
-            &kpw6,
+        let result = discover_sensor_in_entries(
+            kpw6.iter().copied(),
             |_| {
                 opened += 1;
                 Ok(Some(()))
             },
             |_| unreachable!("no non-trusted node may be inspected"),
-            |_| true,
+            || true,
         )
         .unwrap();
         assert_eq!(opened, 0);
         assert_eq!(result, Some(None));
 
         // A drifted snapshot must fall back to authoritative scanning.
-        let drifted = discover_sensor_in_snapshot(
-            &kpw6,
+        let drifted = discover_sensor_in_entries(
+            kpw6.iter().copied(),
             |_| Ok(Some(())),
             |_| unreachable!(),
-            |_| false,
+            || false,
         )
         .unwrap();
         assert_eq!(drifted, None);
 
         // Multiple trusted candidates remain an ambiguity error.
-        let ambiguous = EventSnapshot::from_test_names(&[
-            (1, b"bma4xy_feature"),
-            (2, b"kx132"),
-        ]);
+        let ambiguous: &[(usize, Option<&[u8]>)] = &[
+            (1, Some(b"bma4xy_feature")),
+            (2, Some(b"kx132")),
+        ];
         let mut names = [b"bma4xy_feature".as_slice(), b"kx132".as_slice()].into_iter();
-        let error = discover_sensor_in_snapshot(
-            &ambiguous,
+        let error = discover_sensor_in_entries(
+            ambiguous.iter().copied(),
             |_| Ok(Some(())),
             |_| {
                 let mut buf = [0u8; NAME_BYTES];
@@ -713,7 +722,7 @@ mod tests {
                 buf[..raw.len()].copy_from_slice(raw);
                 Ok(Some(buf))
             },
-            |_| true,
+            || true,
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
@@ -721,23 +730,27 @@ mod tests {
 
     #[test]
     fn unique_trusted_recheck_requires_single_matching_candidate() {
-        let single = EventSnapshot::from_test_names(&[
-            (0, b"gpio-keys"),
-            (3, b"bma4xy_feature"),
-        ]);
-        assert!(unique_trusted_candidate_matches(&single, |candidate| {
-            candidate.name() == Some(b"bma4xy_feature".as_slice())
-        }));
-        assert!(!unique_trusted_candidate_matches(&single, |_| false));
+        let single: &[(&[u8], Option<&[u8]>)] = &[
+            (b"gpio-keys", Some(b"gpio-keys")),
+            (b"bma4xy_feature", Some(b"bma4xy_feature")),
+        ];
+        assert!(unique_trusted_entry_matches(
+            single.iter().copied(),
+            |name| name == b"bma4xy_feature"
+        ));
+        assert!(!unique_trusted_entry_matches(single.iter().copied(), |_| false));
 
-        let absent = EventSnapshot::from_test_names(&[(0, b"gpio-keys")]);
-        assert!(!unique_trusted_candidate_matches(&absent, |_| true));
+        let absent: &[(&[u8], Option<&[u8]>)] = &[(b"gpio-keys", Some(b"gpio-keys"))];
+        assert!(!unique_trusted_entry_matches(absent.iter().copied(), |_| true));
 
-        let ambiguous = EventSnapshot::from_test_names(&[
-            (1, b"bma4xy_feature"),
-            (2, b"KX132 accelerometer"),
-        ]);
-        assert!(!unique_trusted_candidate_matches(&ambiguous, |_| true));
+        let ambiguous: &[(&[u8], Option<&[u8]>)] = &[
+            (b"bma4xy_feature", Some(b"bma4xy_feature")),
+            (b"KX132 accelerometer", Some(b"KX132 accelerometer")),
+        ];
+        assert!(!unique_trusted_entry_matches(
+            ambiguous.iter().copied(),
+            |_| true
+        ));
     }
 
     #[test]
