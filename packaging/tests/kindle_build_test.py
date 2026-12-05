@@ -60,7 +60,11 @@ class KindleBuildTests(unittest.TestCase):
             ),
             (
                 "slint-backend-kindle",
-                {"startup-orientation-reuse", "startup-orientation-reconcile"},
+                {
+                    "static-default-font",
+                    "startup-orientation-reuse",
+                    "startup-orientation-reconcile",
+                },
             ),
         ):
             with self.subTest(package=name):

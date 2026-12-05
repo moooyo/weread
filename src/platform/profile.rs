@@ -39,13 +39,17 @@ impl DeviceProfile {
         }
     }
 
-    pub const fn logical_size(self) -> (u32, u32) {
+    pub const fn hw_profile(self) -> kindle_hw::profile::DeviceProfile {
         match self {
-            Self::Paperwhite5 => (618, 824),
-            Self::Paperwhite6 => (632, 840),
-            Self::Scribe => (930, 1240),
-            Self::Scribe2025 => (990, 1320),
+            Self::Paperwhite5 => kindle_hw::profile::DeviceProfile::Paperwhite5,
+            Self::Paperwhite6 => kindle_hw::profile::DeviceProfile::Paperwhite6,
+            Self::Scribe => kindle_hw::profile::DeviceProfile::Scribe,
+            Self::Scribe2025 => kindle_hw::profile::DeviceProfile::Scribe3,
         }
+    }
+
+    pub const fn logical_size(self) -> (u32, u32) {
+        self.hw_profile().portrait_logical_size()
     }
 
     pub const fn physical_size(self) -> (u32, u32) {
@@ -54,7 +58,7 @@ impl DeviceProfile {
     }
 
     pub const fn is_scribe(self) -> bool {
-        self.logical_size().0 >= 900
+        self.hw_profile().is_scribe()
     }
 
     pub const fn page_margin(self) -> u32 {

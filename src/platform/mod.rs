@@ -906,7 +906,7 @@ pub fn configure_window(
 pub fn install_kindle_backend(
     font_bytes: &'static [u8],
 ) -> Result<slint_backend_kindle::KindleBackend, slint::PlatformError> {
-    slint_backend_kindle::install(font_bytes)
+    slint_backend_kindle::install_static(font_bytes)
 }
 
 #[cfg(all(feature = "kindle", target_os = "linux"))]
@@ -1060,13 +1060,10 @@ impl RenderSink for KindleRenderSink {
             .lock()
             .map_err(|_| PlatformError::Operation("portrait anchor lock was poisoned".into()))?;
         let Some(anchor) = anchor else { return Ok(()) };
-        let Ok(true) = slint_backend_kindle::native_accelerometer_available() else {
+        let Ok((true, raw_rotation)) = slint_backend_kindle::probe_native_portrait_framebuffer()
+        else {
             return Ok(());
         };
-        let Ok(framebuffer) = slint_backend_kindle::probe_native_framebuffer() else {
-            return Ok(());
-        };
-        let raw_rotation = framebuffer.rotation;
         if raw_rotation != observation.framebuffer_rotation {
             return Ok(());
         }
@@ -1076,10 +1073,11 @@ impl RenderSink for KindleRenderSink {
         let Ok(Some(holding)) = slint_backend_kindle::probe_native_portrait_pose() else {
             return Ok(());
         };
-        let Ok(confirmed_framebuffer) = slint_backend_kindle::probe_native_framebuffer() else {
+        let Ok((true, confirmed_rotation)) =
+            slint_backend_kindle::probe_native_portrait_framebuffer()
+        else {
             return Ok(());
         };
-        let confirmed_rotation = confirmed_framebuffer.rotation;
         if confirmed_rotation != raw_rotation {
             return Ok(());
         }

@@ -22,131 +22,6 @@ const BUNDLED_FONT_FILES: &[(&str, &str)] = &[
     ("SERIF_BOLD", "NotoSerifSC-Bold.otf"),
 ];
 
-fn sfnt_table_checksum(data: &[u8]) -> u32 {
-    let mut sum = 0u32;
-    let mut chunks = data.chunks_exact(4);
-    for chunk in &mut chunks {
-        sum = sum.wrapping_add(u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-    }
-    let rem = chunks.remainder();
-    if !rem.is_empty() {
-        let mut tail = [0u8; 4];
-        tail[..rem.len()].copy_from_slice(rem);
-        sum = sum.wrapping_add(u32::from_be_bytes(tail));
-    }
-    sum
-}
-
-/// Repack a standalone OpenType CFF font so all horizontal metadata and metrics
-/// tables sit contiguously at the front of the file, `CFF ` sits last, and
-/// unused vertical-writing tables (`vhea`, `vmtx`, `VORG`) are dropped.
-/// This eliminates Linux 128 KB mmap readahead collateral into `CFF ` and `vmtx`
-/// during cold startup while keeping every retained table byte-for-byte identical.
-fn repack_otf_for_fast_startup(raw: &[u8]) -> Vec<u8> {
-    assert!(raw.len() >= 12, "Bundled font header is truncated");
-    let sfnt_version = &raw[0..4];
-    assert_eq!(sfnt_version, b"OTTO", "Expected standalone CFF OpenType font");
-    let num_tables = u16::from_be_bytes([raw[4], raw[5]]) as usize;
-    assert!(
-        raw.len() >= 12 + num_tables * 16,
-        "Bundled font table directory is truncated"
-    );
-
-    struct Table<'a> {
-        tag: [u8; 4],
-        data: &'a [u8],
-    }
-
-    let mut tables = Vec::with_capacity(num_tables);
-    for index in 0..num_tables {
-        let rec = 12 + index * 16;
-        let tag: [u8; 4] = raw[rec..rec + 4].try_into().unwrap();
-        if matches!(&tag, b"vhea" | b"vmtx" | b"VORG") {
-            continue;
-        }
-        let offset = u32::from_be_bytes(raw[rec + 8..rec + 12].try_into().unwrap()) as usize;
-        let length = u32::from_be_bytes(raw[rec + 12..rec + 16].try_into().unwrap()) as usize;
-        let end = offset.checked_add(length).expect("Font table bounds overflow");
-        assert!(end <= raw.len(), "Font table exceeds file bounds");
-        tables.push(Table {
-            tag,
-            data: &raw[offset..end],
-        });
-    }
-
-    // Physical payload order: all horizontal metadata/metrics contiguously first,
-    // giant `CFF ` glyph outline table last.
-    fn physical_rank(tag: &[u8; 4]) -> u8 {
-        match tag {
-            b"head" => 0,
-            b"hhea" => 1,
-            b"maxp" => 2,
-            b"OS/2" => 3,
-            b"name" => 4,
-            b"cmap" => 5,
-            b"post" => 6,
-            b"GDEF" => 7,
-            b"GPOS" => 8,
-            b"GSUB" => 9,
-            b"hmtx" => 10,
-            b"CFF " => 255,
-            _ => 50,
-        }
-    }
-    tables.sort_by_key(|t| (physical_rank(&t.tag), t.tag));
-
-    let kept_count = tables.len() as u16;
-    let header_len = 12 + tables.len() * 16;
-    let total_len: usize = header_len
-        + tables
-            .iter()
-            .map(|t| (t.data.len() + 3) & !3)
-            .sum::<usize>();
-    let mut out = vec![0u8; total_len];
-
-    // Write SFNT offset table.
-    let highest_pow2_exp = (15 - kept_count.leading_zeros()) as u16;
-    let search_range = (1u16 << highest_pow2_exp) * 16;
-    let range_shift = kept_count * 16 - search_range;
-    out[0..4].copy_from_slice(sfnt_version);
-    out[4..6].copy_from_slice(&kept_count.to_be_bytes());
-    out[6..8].copy_from_slice(&search_range.to_be_bytes());
-    out[8..10].copy_from_slice(&highest_pow2_exp.to_be_bytes());
-    out[10..12].copy_from_slice(&range_shift.to_be_bytes());
-
-    let mut dir_entries: Vec<([u8; 4], u32, u32, u32)> = Vec::with_capacity(tables.len());
-    let mut cursor = header_len;
-    let mut head_offset = None;
-    for table in &tables {
-        let start = cursor;
-        out[start..start + table.data.len()].copy_from_slice(table.data);
-        if &table.tag == b"head" {
-            assert!(table.data.len() >= 12, "Truncated head table");
-            out[start + 8..start + 12].fill(0);
-            head_offset = Some(start);
-        }
-        let checksum = sfnt_table_checksum(&out[start..start + table.data.len()]);
-        dir_entries.push((table.tag, checksum, start as u32, table.data.len() as u32));
-        cursor += (table.data.len() + 3) & !3;
-    }
-    assert_eq!(cursor, total_len);
-
-    // OpenType requires the table directory records to be sorted ascending by tag.
-    dir_entries.sort_by_key(|entry| entry.0);
-    for (index, (tag, checksum, offset, length)) in dir_entries.into_iter().enumerate() {
-        let rec = 12 + index * 16;
-        out[rec..rec + 4].copy_from_slice(&tag);
-        out[rec + 4..rec + 8].copy_from_slice(&checksum.to_be_bytes());
-        out[rec + 8..rec + 12].copy_from_slice(&offset.to_be_bytes());
-        out[rec + 12..rec + 16].copy_from_slice(&length.to_be_bytes());
-    }
-
-    let head_start = head_offset.expect("Missing head table in bundled font");
-    let adjustment = 0xB1B0_AFBA_u32.wrapping_sub(sfnt_table_checksum(&out));
-    out[head_start + 8..head_start + 12].copy_from_slice(&adjustment.to_be_bytes());
-    out
-}
-
 /// Strip compiler-generated `sp::BitmapFont` fallback blobs (e.g. host DejaVu Sans
 /// emitted by `EmbedForSoftwareRenderer`) and their `register_bitmap_font` calls
 /// from `OUT_DIR/app.rs`, while preserving all pre-rasterized `sp::StaticTextures`
@@ -328,7 +203,8 @@ fn prepare_bundled_fonts(output: &Path) {
                 "Expected a standalone bundled CFF font: {name}"
             );
         }
-        let bytes = repack_otf_for_fast_startup(&raw_bytes);
+        let bytes = kindle_fonts::otf::repack_otf_for_fast_startup(&raw_bytes)
+            .expect("Repack bundled OTF font for fast startup");
         let target = directory.join(name);
         if fs::read(&target).ok().as_deref() != Some(bytes.as_slice()) {
             fs::write(&target, &bytes).expect("Write a generated font payload");

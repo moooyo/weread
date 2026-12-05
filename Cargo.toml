@@ -20,7 +20,7 @@ resolver = "3"
 [features]
 default = ["desktop"]
 desktop = ["slint/backend-winit", "slint/renderer-software"]
-kindle = ["dep:slint-backend-kindle"]
+kindle = ["dep:slint-backend-kindle", "slint-backend-kindle?/static-default-font"]
 trial-library-frame = []
 bundled-font-preflight = ["dep:anyhow", "dep:owned_ttf_parser", "dep:sha2"]
 startup-orientation-reuse = ["slint-backend-kindle?/startup-orientation-reuse"]
@@ -38,6 +38,8 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 kindle-fonts = { path = "third_party/kindle-dev-kit/crates/kindle-fonts" }
 kindle-hot-pages = { path = "third_party/kindle-dev-kit/crates/kindle-hot-pages" }
 kindle-hw = { path = "third_party/kindle-dev-kit/crates/kindle-hw" }
+kindle-imaging = { path = "third_party/kindle-dev-kit/crates/kindle-imaging" }
+kindle-ime = { path = "third_party/kindle-dev-kit/crates/kindle-ime" }
 libc = "0.2"
 md5 = "0.7"
 qrcode = { version = "0.14", default-features = false }
@@ -60,6 +62,7 @@ slint-backend-kindle = { path = "third_party/kindle-dev-kit/crates/slint-backend
 [build-dependencies]
 anyhow = { version = "1", optional = true }
 flate2 = "1"
+kindle-fonts = { path = "third_party/kindle-dev-kit/crates/kindle-fonts" }
 owned_ttf_parser = { version = "0.25", optional = true }
 serde_json = "1"
 sha2 = { version = "0.10", optional = true }
@@ -91,6 +94,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.kindle-hw]
+opt-level = 3
+
+[profile.release.package.kindle-imaging]
 opt-level = 3
 
 [profile.release.package.image]

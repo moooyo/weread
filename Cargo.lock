@@ -2774,6 +2774,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kindle-imaging"
+version = "0.1.0"
+
+[[package]]
+name = "kindle-ime"
+version = "0.1.0"
+
+[[package]]
 name = "kurbo"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6247,6 +6255,8 @@ dependencies = [
  "kindle-fonts",
  "kindle-hot-pages",
  "kindle-hw",
+ "kindle-imaging",
+ "kindle-ime",
  "libc",
  "md5",
  "owned_ttf_parser",

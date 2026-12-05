@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use image::{DynamicImage, GrayImage, imageops::FilterType};
+use image::{DynamicImage, GrayImage};
 
 use crate::preferences::ImageDithering;
 
@@ -267,26 +267,53 @@ fn encoded_image(path: &Path, cancelled: &AtomicBool) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn map_imaging_error(error: Result<kindle_imaging::ImagingError, anyhow::Error>) -> anyhow::Error {
+    match error {
+        Err(cancel) => cancel,
+        Ok(kindle_imaging::ImagingError::Cancelled) => PreparationCancelled.into(),
+        Ok(other) => anyhow::Error::new(other),
+    }
+}
+
 fn opaque_gray(decoded: DynamicImage, cancelled: &AtomicBool) -> Result<GrayImage> {
     check_cancelled(cancelled)?;
     match decoded {
         DynamicImage::ImageLuma8(gray) => Ok(gray),
+        DynamicImage::ImageLumaA8(luma_a) => {
+            let (width, height) = luma_a.dimensions();
+            let pixels = (width as usize)
+                .checked_mul(height as usize)
+                .context("image pixel count overflow")?;
+            let raw = kindle_imaging::luma_a8_to_gray_with_cancel(luma_a.as_raw(), pixels, || {
+                check_cancelled(cancelled)
+            })
+            .map_err(map_imaging_error)?;
+            GrayImage::from_raw(width, height, raw)
+                .context("construct grayscale image from LumaA8")
+        }
+        DynamicImage::ImageRgb8(rgb) => {
+            let (width, height) = rgb.dimensions();
+            let pixels = (width as usize)
+                .checked_mul(height as usize)
+                .context("image pixel count overflow")?;
+            let raw = kindle_imaging::rgb8_to_gray_with_cancel(rgb.as_raw(), pixels, || {
+                check_cancelled(cancelled)
+            })
+            .map_err(map_imaging_error)?;
+            GrayImage::from_raw(width, height, raw).context("construct grayscale image from RGB8")
+        }
         decoded => {
-            let mut rgba = decoded.into_rgba8();
-            let width = rgba.width() as usize;
-            for row in rgba.as_mut().chunks_exact_mut(width * 4) {
-                check_cancelled(cancelled)?;
-                for pixel in row.chunks_exact_mut(4) {
-                    let alpha = u32::from(pixel[3]);
-                    for channel in &mut pixel[..3] {
-                        *channel =
-                            ((u32::from(*channel) * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
-                    }
-                    pixel[3] = 255;
-                }
-            }
-            check_cancelled(cancelled)?;
-            Ok(DynamicImage::ImageRgba8(rgba).into_luma8())
+            let rgba = decoded.into_rgba8();
+            let (width, height) = rgba.dimensions();
+            let pixels = (width as usize)
+                .checked_mul(height as usize)
+                .context("image pixel count overflow")?;
+            let raw = kindle_imaging::rgba8_to_gray_with_cancel(rgba.as_raw(), pixels, || {
+                check_cancelled(cancelled)
+            })
+            .map_err(map_imaging_error)?;
+            GrayImage::from_raw(width, height, raw)
+                .context("construct grayscale image from RGBA8")
         }
     }
 }
@@ -334,6 +361,24 @@ fn picture_pixels(
                 };
                 let value = quantize(source, x as u32, y as u32, true);
                 *software = slint::Rgb8Pixel {
+                    r: value,
+                    g: value,
+                    b: value,
+                };
+            }
+        }
+    } else if method == ImageDithering::Off {
+        const OFF_THRESH16: [u8; 16] = [9; 16];
+        let mut quantized = vec![0u8; width as usize];
+        for (destination, source) in primary
+            .make_mut_slice()
+            .chunks_exact_mut(width as usize)
+            .zip(gray.as_raw().chunks_exact(width as usize))
+        {
+            check_cancelled(cancelled)?;
+            kindle_imaging::quantize_row_with_thresholds(source, &mut quantized, &OFF_THRESH16);
+            for (destination, value) in destination.iter_mut().zip(quantized.iter().copied()) {
+                *destination = slint::Rgb8Pixel {
                     r: value,
                     g: value,
                     b: value,
@@ -410,14 +455,32 @@ fn prepare_encoded_picture(
     let raster = if plan.crop == (0, 0, source.0, source.1) && plan.output == source {
         gray
     } else {
-        let cropped =
-            image::imageops::crop_imm(&gray, plan.crop.0, plan.crop.1, plan.crop.2, plan.crop.3);
-        image::imageops::resize(
-            &*cropped,
+        let (crop_x, crop_y, crop_w, crop_h) = plan.crop;
+        let cropped = if plan.crop == (0, 0, source.0, source.1) {
+            gray.into_raw()
+        } else {
+            let src_stride = source.0 as usize;
+            let dst_w = crop_w as usize;
+            let mut out = Vec::with_capacity(dst_w * crop_h as usize);
+            for row in crop_y..crop_y + crop_h {
+                check_cancelled(cancelled)?;
+                let start = row as usize * src_stride + crop_x as usize;
+                out.extend_from_slice(&gray.as_raw()[start..start + dst_w]);
+            }
+            out
+        };
+        let resized = kindle_imaging::resize_gray_with_cancel(
+            &cropped,
+            crop_w,
+            crop_h,
             plan.output.0,
             plan.output.1,
-            FilterType::Triangle,
+            kindle_imaging::ResizeFilter::Triangle,
+            || check_cancelled(cancelled),
         )
+        .map_err(map_imaging_error)?;
+        GrayImage::from_raw(plan.output.0, plan.output.1, resized)
+            .context("construct resized grayscale image")?
     };
     check_cancelled(cancelled)?;
     let prepared = picture_pixels(&raster, method, cancelled)?;
@@ -476,6 +539,7 @@ fn prepare_picture(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::imageops::FilterType;
     use std::{collections::BTreeSet, io::Write};
 
     fn fixture(image: DynamicImage) -> Result<tempfile::NamedTempFile> {

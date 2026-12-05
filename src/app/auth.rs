@@ -819,6 +819,9 @@ impl App {
                 .map(Into::into)
                 .collect(),
         ));
+        let candidate_pages = self.query.candidate_page_count().max(1);
+        search.set_candidate_page((self.query.candidate_page.min(candidate_pages - 1) + 1) as i32);
+        search.set_candidate_page_count(candidate_pages as i32);
         let recent = if self.search_purpose == "books" {
             self.store.recent_queries(4)?
         } else {
@@ -908,7 +911,8 @@ fn search_page_size(profile: DeviceProfile, viewport: (u32, u32), keyboard: bool
         (false, true) => 5,
     };
     // The pager shares the scope row; only the touch keyboard takes bottom space.
-    let reserved = 28 + 60 + 49 + if keyboard { 300 } else { 0 };
+    let keyboard_height = if profile.is_scribe() { 370 } else { 300 };
+    let reserved = 28 + 60 + 49 + if keyboard { keyboard_height } else { 0 };
     let available = (viewport.1 as usize).saturating_sub(reserved);
     (available / 72).clamp(1, maximum)
 }
@@ -1129,12 +1133,13 @@ mod tests {
         for (profile, closed, open) in [
             (DeviceProfile::Paperwhite5, 9, 5),
             (DeviceProfile::Paperwhite6, 9, 5),
-            (DeviceProfile::Scribe, 15, 11),
+            (DeviceProfile::Scribe, 15, 10),
             (DeviceProfile::Scribe2025, 15, 11),
         ] {
             for (keyboard, expected) in [(false, closed), (true, open)] {
                 let viewport = profile.logical_size();
-                let reserved = 137 + if keyboard { 300 } else { 0 };
+                let keyboard_height = if profile.is_scribe() { 370 } else { 300 };
+                let reserved = 137 + if keyboard { keyboard_height } else { 0 };
                 let rows = search_page_size(profile, viewport, keyboard);
                 assert_eq!(rows, expected, "{profile:?}, keyboard={keyboard}");
                 assert!(rows * 72 + reserved <= viewport.1 as usize);

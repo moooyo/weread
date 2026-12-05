@@ -272,9 +272,7 @@ fn dispatch_native_portrait_probe(
 fn query_native_portrait_probe() -> Result<(bool, u32)> {
     #[cfg(all(feature = "kindle", target_os = "linux"))]
     {
-        let automatic = slint_backend_kindle::native_accelerometer_available()?;
-        let framebuffer = slint_backend_kindle::probe_native_framebuffer()?;
-        Ok((automatic, framebuffer.rotation))
+        Ok(slint_backend_kindle::probe_native_portrait_framebuffer()?)
     }
     #[cfg(not(all(feature = "kindle", target_os = "linux")))]
     {
