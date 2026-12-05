@@ -47,6 +47,13 @@ cargo zigbuild --offline --locked --release \
     --no-default-features --features "${FEATURES}" \
     --target "${TARGET}"
 
+zig cc -target arm-linux-gnueabihf.2.17 -std=c11 -Wall -Wextra -Werror -O2 -s \
+    "${WORK_DIR}/packaging/kindle/frame_guard.c" -ldl \
+    -o "${WORK_DIR}/target/${TARGET}/release/weread-frame-guard"
+zig cc -target arm-linux-gnueabihf.2.4 -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-abi=hard \
+    -std=c11 -O2 -Wall -Wextra -Werror -fstack-protector-strong -fPIE -pie \
+    -Wl,-z,relro,-z,now -s "${WORK_DIR}/packaging/kindle/native_query.c" -ldl \
+    -o "${WORK_DIR}/target/${TARGET}/release/weread-native-query"
 zig cc -target arm-linux-musleabihf -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-abi=hard \
     -static -Os -std=c11 -Wall -Wextra -Werror -pthread -s \
     "${WORK_DIR}/packaging/kindle/weread_launcher.c" \

@@ -14,19 +14,21 @@ STAGED_APP=$STAGING_ROOT/weread/app
 
 command -v cargo >/dev/null 2>&1 || { printf '%s\n' 'Rust Cargo is required.' >&2; exit 1; }
 command -v zig >/dev/null 2>&1 || { printf '%s\n' 'Zig is required by cargo-zigbuild.' >&2; exit 1; }
-[ -r "$X11_HEADER_ROOT/X11/Xlib.h" ] && [ -r "$X11_HEADER_ROOT/X11/Xutil.h" ] || {
-    printf '%s\n' 'X11 development headers are required for the native frame guard.' >&2
-    exit 1
-}
 
 export CARGO_TARGET_DIR CARGO_BUILD_JOBS
 cd "$REPO_ROOT"
 cargo zigbuild --locked --release --no-default-features --features kindle,bundled-font-preflight,startup-orientation-reconcile --target "$TARGET"
 # The existing Kindle X11 runtime stays in an independent glibc process.
 # The main application remains a static musl executable.
-zig cc -target arm-linux-gnueabihf.2.17 -std=c11 -Wall -Wextra -Werror -O2 -s \
-    -idirafter "$X11_HEADER_ROOT" "$REPO_ROOT/packaging/kindle/frame_guard.c" -ldl \
-    -o "$CARGO_TARGET_DIR/$TARGET/release/weread-frame-guard"
+if [ -r "$X11_HEADER_ROOT/X11/Xlib.h" ] && [ -r "$X11_HEADER_ROOT/X11/Xutil.h" ]; then
+    zig cc -target arm-linux-gnueabihf.2.17 -std=c11 -Wall -Wextra -Werror -O2 -s \
+        -idirafter "$X11_HEADER_ROOT" "$REPO_ROOT/packaging/kindle/frame_guard.c" -ldl \
+        -o "$CARGO_TARGET_DIR/$TARGET/release/weread-frame-guard"
+else
+    zig cc -target arm-linux-gnueabihf.2.17 -std=c11 -Wall -Wextra -Werror -O2 -s \
+        "$REPO_ROOT/packaging/kindle/frame_guard.c" -ldl \
+        -o "$CARGO_TARGET_DIR/$TARGET/release/weread-frame-guard"
+fi
 zig cc -target arm-linux-gnueabihf.2.4 -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-abi=hard \
     -std=c11 -O2 -Wall -Wextra -Werror -fstack-protector-strong -fPIE -pie \
     -Wl,-z,relro,-z,now -s "$REPO_ROOT/packaging/kindle/native_query.c" -ldl \

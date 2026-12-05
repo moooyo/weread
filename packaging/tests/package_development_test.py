@@ -228,6 +228,49 @@ class DevelopmentArchiveTests(unittest.TestCase):
         for name in excluded:
             with self.subTest(excluded=name):
                 self.assertNotIn(name, names)
+        self.assertFalse(self.output.with_suffix(".byte-verification.json").exists())
+
+    def test_byte_verified_flag_emits_per_member_crc_receipt_without_extra_hashes(self) -> None:
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(PACKAGE_SCRIPT),
+                "--staged",
+                str(self.staged),
+                "--output",
+                str(self.output),
+                "--byte-verified",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt_path = self.output.with_suffix(".byte-verification.json")
+        self.assertTrue(receipt_path.is_file())
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        expected = BUILD_INPUTS | NOTICE_INPUTS
+        self.assertEqual(receipt["artifact"], self.output.name)
+        self.assertIs(receipt["byte_verified"], True)
+        self.assertEqual(receipt["member_count"], len(expected))
+        members = receipt["members"]
+        self.assertEqual([entry["path"] for entry in members], sorted(expected))
+        with zipfile.ZipFile(self.output, "r") as archive:
+            for entry in members:
+                self.assertEqual(set(entry), {"path", "bytes", "crc32"})
+                info = archive.getinfo(entry["path"])
+                self.assertEqual(entry["bytes"], len(expected[entry["path"]]))
+                self.assertEqual(entry["crc32"], f"{info.CRC:08x}")
+
+    def test_verify_archive_bytes_rejects_member_mismatch_and_drift(self) -> None:
+        PACKAGE.archive(self.staged, self.output, byte_verified=True)
+        expected_names = sorted(BUILD_INPUTS | NOTICE_INPUTS)
+        with self.assertRaisesRegex(ValueError, "member list"):
+            PACKAGE.verify_archive_bytes(self.staged, self.output, expected_names[:-1])
+        # Mutate a staged file after archiving and ensure byte-for-byte check catches it.
+        (self.staged / APPLICATION).write_bytes(BUILD_INPUTS[APPLICATION] + b"\xff")
+        with self.assertRaisesRegex(ValueError, "Byte-for-byte mismatch"):
+            PACKAGE.verify_archive_bytes(self.staged, self.output, expected_names)
 
 
 if __name__ == "__main__":

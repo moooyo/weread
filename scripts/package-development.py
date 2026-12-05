@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 from pathlib import Path
 import stat
 import zipfile
@@ -37,7 +38,30 @@ EXECUTABLE_INPUTS = frozenset((
 ))
 
 
-def archive(staged: Path, output: Path) -> dict[str, str]:
+def verify_archive_bytes(staged: Path, output: Path, expected_names: list[str]) -> list[dict[str, object]]:
+    verified_members: list[dict[str, object]] = []
+    with zipfile.ZipFile(output, "r") as result:
+        actual_names = result.namelist()
+        if actual_names != expected_names:
+            raise ValueError("Archive member list differs from staging inventory")
+        bad = result.testzip()
+        if bad is not None:
+            raise ValueError(f"Archive CRC verification failed on member: {bad}")
+        for name in expected_names:
+            info = result.getinfo(name)
+            archived = result.read(name)
+            staged_bytes = (staged / name).read_bytes()
+            if archived != staged_bytes:
+                raise ValueError(f"Byte-for-byte mismatch between staging and archive for {name}")
+            verified_members.append({
+                "path": name,
+                "bytes": len(archived),
+                "crc32": f"{info.CRC:08x}",
+            })
+    return verified_members
+
+
+def archive(staged: Path, output: Path, *, byte_verified: bool = False) -> dict[str, str]:
     staged = staged.resolve(strict=True)
     paths = [staged / name for name in REQUIRED]
     required_paths = set(paths)
@@ -60,15 +84,32 @@ def archive(staged: Path, output: Path) -> dict[str, str]:
         if path not in required_paths and path.suffix not in (".txt", ".md", ".json") and path.name not in ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "UPSTREAM_REVISION"):
             raise ValueError(f"Unexpected dependency notice file: {path.name}")
     output.parent.mkdir(parents=True, exist_ok=True)
+    expected_names: list[str] = []
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as result:
         for path in sorted(set(paths)):
             name = path.relative_to(staged).as_posix()
+            expected_names.append(name)
             info = zipfile.ZipInfo.from_file(path, arcname=name)
             info.create_system = 3
             mode = 0o755 if name in EXECUTABLE_INPUTS else 0o644
             info.external_attr = (stat.S_IFREG | mode) << 16
             info.compress_type = zipfile.ZIP_DEFLATED
             result.writestr(info, path.read_bytes())
+    if byte_verified:
+        verified_members = verify_archive_bytes(staged, output, expected_names)
+        receipt_path = output.with_suffix(".byte-verification.json")
+        receipt_path.write_text(
+            json.dumps(
+                {
+                    "artifact": output.name,
+                    "member_count": len(verified_members),
+                    "byte_verified": True,
+                    "members": verified_members,
+                },
+                indent=2,
+            ) + "\n",
+            encoding="utf-8",
+        )
     checksums = {
         output.name: hashlib.sha256(output.read_bytes()).hexdigest(),
         "weread/app/weread": hashlib.sha256((staged / "weread/app/weread").read_bytes()).hexdigest(),
@@ -90,8 +131,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--staged", type=Path, default=Path("dist/kindle"))
     parser.add_argument("--output", type=Path, default=Path("dist/weread-kindle-0.2.0-dev.zip"))
+    parser.add_argument(
+        "--byte-verified",
+        action="store_true",
+        help="Reopen the generated archive, verify every member byte-for-byte against staging, and emit a .byte-verification.json receipt",
+    )
     arguments = parser.parse_args()
-    checksums = archive(arguments.staged, arguments.output)
+    checksums = archive(arguments.staged, arguments.output, byte_verified=arguments.byte_verified)
     print(f"Development archive: {arguments.output}")
     for name, checksum in checksums.items():
         print(f"{checksum}  {name}")

@@ -270,40 +270,72 @@ fn record_unique_sensor(found: &mut Option<File>, file: File) -> io::Result<()> 
     Ok(())
 }
 
-fn discover_sensor() -> io::Result<Option<File>> {
-    if let Some(snapshot) = EventSnapshot::capture(MetadataKind::Name, 31) {
-        let mut found = None;
-        let mut current = true;
-        for candidate in snapshot
-            .entries()
-            .filter(|entry| entry.name().is_some_and(trusted_name))
-        {
-            let file = match candidate.open_checked() {
-                Ok(Some(file)) => file,
-                _ => {
-                    current = false;
-                    break;
-                }
-            };
-            let name = match inspect_sensor(&file) {
-                Ok(Some(name)) => name,
-                _ => {
-                    current = false;
-                    break;
-                }
-            };
-            let end = name
-                .iter()
-                .position(|byte| *byte == 0)
-                .unwrap_or(name.len());
-            if candidate.name() != Some(&name[..end]) {
+fn discover_sensor_in_snapshot<F, Open, Inspect, Current>(
+    snapshot: &EventSnapshot,
+    mut open_candidate: Open,
+    mut inspect: Inspect,
+    is_current: Current,
+) -> io::Result<Option<Option<F>>>
+where
+    Open: FnMut(&crate::input_discovery::EventCandidate) -> io::Result<Option<F>>,
+    Inspect: FnMut(&F) -> io::Result<Option<[u8; NAME_BYTES]>>,
+    Current: FnOnce(&EventSnapshot) -> bool,
+{
+    let mut found = None;
+    let mut current = true;
+    for candidate in snapshot
+        .entries()
+        .filter(|entry| entry.name().is_some_and(trusted_name))
+    {
+        let file = match open_candidate(candidate) {
+            Ok(Some(file)) => file,
+            _ => {
                 current = false;
                 break;
             }
-            record_unique_sensor(&mut found, file)?;
+        };
+        let name = match inspect(&file) {
+            Ok(Some(name)) => name,
+            _ => {
+                current = false;
+                break;
+            }
+        };
+        let end = name
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(name.len());
+        if candidate.name() != Some(&name[..end]) {
+            current = false;
+            break;
         }
-        if current && found.is_some() && snapshot.is_current() {
-            return Ok(found);
+        if found.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "multiple recognized portrait sensors are ambiguous",
+            ));
+        }
+        found = Some(file);
+    }
+    // A verified complete sysfs roster with zero trusted candidates proves no
+    // portrait accelerometer is present (e.g. KPW6). Return early instead of
+    // opening and closing every /dev/input/event* node (which triggers Linux
+    // 4.9 close() synchronize_rcu stalls).
+    if current && is_current(snapshot) {
+        return Ok(Some(found));
+    }
+    Ok(None)
+}
+
+fn discover_sensor() -> io::Result<Option<File>> {
+    if let Some(snapshot) = EventSnapshot::capture(MetadataKind::Name, 31) {
+        if let Some(result) = discover_sensor_in_snapshot(
+            &snapshot,
+            |candidate| candidate.open_checked(),
+            inspect_sensor,
+            EventSnapshot::is_current,
+        )? {
+            return Ok(result);
         }
         // Drop tentative owners before returning to authoritative descriptor scanning.
     }
@@ -633,6 +665,58 @@ mod tests {
             observer.state.current = None;
             rejected(&observer);
         }
+    }
+
+    #[test]
+    fn valid_snapshot_without_trusted_sensor_exits_early_without_opening_nodes() {
+        let kpw6 = EventSnapshot::from_test_names(&[
+            (0, b"gpio-keys"),
+            (1, b"mtk-pmic-keys"),
+            (2, b"touchscreen"),
+        ]);
+        let mut opened = 0usize;
+        let result = discover_sensor_in_snapshot(
+            &kpw6,
+            |_| {
+                opened += 1;
+                Ok(Some(()))
+            },
+            |_| unreachable!("no non-trusted node may be inspected"),
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(opened, 0);
+        assert_eq!(result, Some(None));
+
+        // A drifted snapshot must fall back to authoritative scanning.
+        let drifted = discover_sensor_in_snapshot(
+            &kpw6,
+            |_| Ok(Some(())),
+            |_| unreachable!(),
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(drifted, None);
+
+        // Multiple trusted candidates remain an ambiguity error.
+        let ambiguous = EventSnapshot::from_test_names(&[
+            (1, b"bma4xy_feature"),
+            (2, b"kx132"),
+        ]);
+        let mut names = [b"bma4xy_feature".as_slice(), b"kx132".as_slice()].into_iter();
+        let error = discover_sensor_in_snapshot(
+            &ambiguous,
+            |_| Ok(Some(())),
+            |_| {
+                let mut buf = [0u8; NAME_BYTES];
+                let raw = names.next().unwrap();
+                buf[..raw.len()].copy_from_slice(raw);
+                Ok(Some(buf))
+            },
+            |_| true,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

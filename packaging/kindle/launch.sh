@@ -283,6 +283,9 @@ APP_SLEEP_COVER=0
 COVER_SLEEP_SUPPORTED=0
 COVER_SLEEP_DEFERRED=0
 STARTUP_SNAPSHOT_EARLY=0
+NATIVE_THEME_PRESPAWNED=0
+TAKE_SNAPSHOT_DEFERRED_FINISH=0
+TAKE_SNAPSHOT_DEFERRED_STATUS=''
 WAKE_PENDING=0
 WAKE_PROBES_REMAINING=0
 PAUSED_WM_IDENTITIES=''
@@ -1175,16 +1178,11 @@ stop_native_theme_command() {
     fi
     NATIVE_THEME_COMMAND_PID=''
     NATIVE_THEME_COMMAND_BIRTH=''
+    NATIVE_THEME_PRESPAWNED=0
     return "$native_theme_stop_status"
 }
 
-owned_native_command() {
-    NATIVE_COMMAND_EXIT_STATUS=''
-    NATIVE_COMMAND_FAILURE=preparation
-    native_output_limit=$1
-    shift
-    case "$native_output_limit" in *[!0-9]*|'') return 1 ;; esac
-    [ "$native_output_limit" -gt 0 ] && [ "$native_output_limit" -le "$NATIVE_WINDOW_OUTPUT_LIMIT" ] || return 1
+spawn_native_theme_wrapper() {
     command -v setsid >/dev/null 2>&1 && command -v usleep >/dev/null 2>&1 || return 1
     # This function is also used in conditional callers, which suppress shell
     # errexit. Never launch against stale completion or permission records.
@@ -1268,6 +1266,28 @@ owned_native_command() {
     if read_process_identity "$NATIVE_THEME_COMMAND_PID"; then
         NATIVE_THEME_COMMAND_BIRTH=$PROCESS_BIRTH
     fi
+    return 0
+}
+
+owned_native_command() {
+    NATIVE_COMMAND_EXIT_STATUS=''
+    NATIVE_COMMAND_FAILURE=preparation
+    native_output_limit=$1
+    shift
+    case "$native_output_limit" in *[!0-9]*|'')
+        if [ "$NATIVE_THEME_PRESPAWNED" -eq 1 ]; then stop_native_theme_command || :; fi
+        return 1
+        ;;
+    esac
+    if [ "$native_output_limit" -le 0 ] || [ "$native_output_limit" -gt "$NATIVE_WINDOW_OUTPUT_LIMIT" ]; then
+        if [ "$NATIVE_THEME_PRESPAWNED" -eq 1 ]; then stop_native_theme_command || :; fi
+        return 1
+    fi
+    if [ "$NATIVE_THEME_PRESPAWNED" -eq 1 ]; then
+        NATIVE_THEME_PRESPAWNED=0
+    else
+        spawn_native_theme_wrapper "$@" || return 1
+    fi
     native_theme_checks=$NATIVE_THEME_TIMEOUT_TICKS
     native_theme_fast_checks=75
     native_theme_status=1
@@ -1287,6 +1307,14 @@ owned_native_command() {
                     return 1
                 fi
                 native_theme_released=1
+                if [ "$TAKE_SNAPSHOT_DEFERRED_FINISH" -eq 1 ]; then
+                    TAKE_SNAPSHOT_DEFERRED_FINISH=0
+                    if finish_startup_snapshot; then
+                        TAKE_SNAPSHOT_DEFERRED_STATUS=0
+                    else
+                        TAKE_SNAPSHOT_DEFERRED_STATUS=$?
+                    fi
+                fi
             fi
             if [ -r "$LOCK_DIR/native-theme-done" ]; then
                 native_completed_status=''
@@ -1783,21 +1811,43 @@ take_display() {
         take_snapshot_status=$?
     fi
 
+    take_has_statusbar=0
+    if command -v status >/dev/null 2>&1 && command -v stop >/dev/null 2>&1 && command -v start >/dev/null 2>&1; then
+        take_has_statusbar=1
+        # Pre-spawn the isolated setsid wrapper while awaiting frame-guard
+        # admission; no native command runs until native-theme-go is published.
+        if rm -f "$LOCK_DIR/native-statusbar-seen" 2>/dev/null &&
+            spawn_native_theme_wrapper --stop-statusbar "$LOCK_DIR/native-statusbar-seen" "$LOCK_DIR/native-theme-output"; then
+            NATIVE_THEME_PRESPAWNED=1
+        fi
+    fi
+
     if ! await_frame_guard; then
+        if [ "$NATIVE_THEME_PRESPAWNED" -eq 1 ]; then stop_native_theme_command || :; fi
         if [ "$take_snapshot_running" -eq 1 ]; then stop_startup_snapshot_command || :; fi
         return 1
     fi
 
+    TAKE_SNAPSHOT_DEFERRED_FINISH=0
+    TAKE_SNAPSHOT_DEFERRED_STATUS=''
     if [ "$take_snapshot_running" -eq 1 ] && [ -r "$LOCK_DIR/native-snapshot-done" ]; then
-        if finish_startup_snapshot; then
-            take_snapshot_status=0
+        if [ "$take_has_statusbar" -eq 1 ] && read_single_record "$LOCK_DIR/native-snapshot-done" && [ "$SINGLE_RECORD" = 0 ]; then
+            # Snapshot succeeded cleanly; defer its reap/parse into statusbar
+            # stop so both overlap instead of blocking statusbar release.
+            TAKE_SNAPSHOT_DEFERRED_FINISH=1
         else
-            take_snapshot_status=$?
+            if [ "$NATIVE_THEME_PRESPAWNED" -eq 1 ]; then stop_native_theme_command || :; fi
+            if finish_startup_snapshot; then
+                take_snapshot_status=0
+            else
+                take_snapshot_status=$?
+            fi
+            take_snapshot_running=0
         fi
-        take_snapshot_running=0
     fi
 
     if [ "$take_snapshot_running" -eq 0 ] && [ "$take_snapshot_status" -ne 0 ]; then
+        if [ "$NATIVE_THEME_PRESPAWNED" -eq 1 ]; then stop_native_theme_command || :; fi
         if [ "$take_snapshot_status" -eq 2 ]; then
             if [ "$take_is_startup" -eq 1 ]; then
                 configure_cover_sleep_fallback
@@ -1820,16 +1870,25 @@ take_display() {
         fi
     fi
 
-    if command -v status >/dev/null 2>&1 && command -v stop >/dev/null 2>&1 && command -v start >/dev/null 2>&1; then
-        if ! rm -f "$LOCK_DIR/native-statusbar-seen"; then
-            if [ "$take_snapshot_running" -eq 1 ]; then stop_startup_snapshot_command || :; fi
-            return 1
+    if [ "$take_has_statusbar" -eq 1 ]; then
+        if [ "$NATIVE_THEME_PRESPAWNED" -eq 0 ]; then
+            if ! rm -f "$LOCK_DIR/native-statusbar-seen"; then
+                TAKE_SNAPSHOT_DEFERRED_FINISH=0
+                if [ "$take_snapshot_running" -eq 1 ]; then stop_startup_snapshot_command || :; fi
+                return 1
+            fi
         fi
         take_sb_status=0
         if owned_native_command "$NATIVE_QUERY_OUTPUT_LIMIT" --stop-statusbar "$LOCK_DIR/native-statusbar-seen" "$LOCK_DIR/native-theme-output"; then
             take_sb_status=0
         else
             take_sb_status=$?
+        fi
+        TAKE_SNAPSHOT_DEFERRED_FINISH=0
+        if [ -n "$TAKE_SNAPSHOT_DEFERRED_STATUS" ]; then
+            take_snapshot_status=$TAKE_SNAPSHOT_DEFERRED_STATUS
+            TAKE_SNAPSHOT_DEFERRED_STATUS=''
+            take_snapshot_running=0
         fi
         if single_record_matches "$LOCK_DIR/native-statusbar-seen" running; then
             STATUSBAR_RESTORE_REQUIRED=1

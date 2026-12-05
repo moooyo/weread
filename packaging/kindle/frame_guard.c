@@ -1,8 +1,213 @@
 /* Retain an application frame in a native window across a display handoff. */
 #define _GNU_SOURCE
+#if defined(__has_include) && __has_include(<X11/Xlib.h>) && __has_include(<X11/Xatom.h>) && __has_include(<X11/Xutil.h>)
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
+#else
+/* Self-contained X11R6 C ABI declarations for dynamic dlopen("libX11.so.6")
+   builds on toolchains without libx11-dev headers. */
+typedef unsigned long XID;
+typedef XID Window;
+typedef XID Drawable;
+typedef XID Pixmap;
+typedef XID Colormap;
+typedef XID Cursor;
+typedef unsigned long Atom;
+typedef unsigned long VisualID;
+typedef int Bool;
+typedef int Status;
+typedef struct _XDisplay Display;
+typedef struct _XGC *GC;
+
+#define None 0L
+#define False 0
+#define True 1
+#define StaticGray 0
+#define TrueColor 4
+#define InputOutput 1
+#define IsViewable 2
+#define ZPixmap 2
+#define LSBFirst 0
+#define WhenMapped 1
+#define NormalState 1
+#define PropModeReplace 0
+#define XA_CARDINAL ((Atom)6)
+#define CWBackPixel (1L << 1)
+#define CWBackingStore (1L << 6)
+#define CWEventMask (1L << 11)
+#define KeyPressMask (1L << 0)
+#define ButtonPressMask (1L << 2)
+#define ExposureMask (1L << 15)
+#define StructureNotifyMask (1L << 17)
+#define DestroyNotify 17
+#define MapNotify 19
+#define ConfigureNotify 22
+#define InputHint (1L << 0)
+#define StateHint (1L << 1)
+
+typedef struct {
+    void *ext_data;
+    VisualID visualid;
+    int class;
+    unsigned long red_mask, green_mask, blue_mask;
+    int bits_per_rgb;
+    int map_entries;
+} Visual;
+
+typedef struct {
+    Pixmap background_pixmap;
+    unsigned long background_pixel;
+    Pixmap border_pixmap;
+    unsigned long border_pixel;
+    int bit_gravity;
+    int win_gravity;
+    int backing_store;
+    unsigned long backing_planes;
+    unsigned long backing_pixel;
+    Bool save_under;
+    long event_mask;
+    long do_not_propagate_mask;
+    Bool override_redirect;
+    Colormap colormap;
+    Cursor cursor;
+} XSetWindowAttributes;
+
+typedef struct {
+    int x, y;
+    int width, height;
+    int border_width;
+    int depth;
+    Visual *visual;
+    Window root;
+    int class;
+    int bit_gravity;
+    int win_gravity;
+    int backing_store;
+    unsigned long backing_planes;
+    unsigned long backing_pixel;
+    Bool save_under;
+    Colormap colormap;
+    Bool map_installed;
+    int map_state;
+    long all_event_masks;
+    long your_event_mask;
+    long do_not_propagate_mask;
+    Bool override_redirect;
+    void *screen;
+} XWindowAttributes;
+
+typedef struct {
+    unsigned long pixel;
+    unsigned short red, green, blue;
+    char flags;
+    char pad;
+} XColor;
+
+typedef struct {
+    char *res_name;
+    char *res_class;
+} XClassHint;
+
+typedef struct {
+    long flags;
+    Bool input;
+    int initial_state;
+    Pixmap icon_pixmap;
+    Window icon_window;
+    int icon_x, icon_y;
+    Pixmap icon_mask;
+    XID window_group;
+} XWMHints;
+
+typedef struct _XImage {
+    int width, height;
+    int xoffset;
+    int format;
+    char *data;
+    int byte_order;
+    int bitmap_unit;
+    int bitmap_bit_order;
+    int bitmap_pad;
+    int depth;
+    int bytes_per_line;
+    int bits_per_pixel;
+    unsigned long red_mask;
+    unsigned long green_mask;
+    unsigned long blue_mask;
+    char *obdata;
+    struct funcs {
+        struct _XImage *(*create_image)(Display *, Visual *, unsigned int, int, int, char *, unsigned int, unsigned int, int, int);
+        int (*destroy_image)(struct _XImage *);
+        unsigned long (*get_pixel)(struct _XImage *, int, int);
+        int (*put_pixel)(struct _XImage *, int, int, unsigned long);
+        struct _XImage *(*sub_image)(struct _XImage *, int, int, unsigned int, unsigned int);
+        int (*add_pixel)(struct _XImage *, long);
+    } f;
+} XImage;
+
+#define XDestroyImage(ximage) ((*((ximage)->f.destroy_image))((ximage)))
+
+typedef struct {
+    int type;
+    Display *display;
+    XID resourceid;
+    unsigned long serial;
+    unsigned char error_code;
+    unsigned char request_code;
+    unsigned char minor_code;
+} XErrorEvent;
+
+typedef struct {
+    int type;
+    unsigned long serial;
+    Bool send_event;
+    Display *display;
+    Window event;
+    Window window;
+} XDestroyWindowEvent;
+
+typedef union _XEvent {
+    int type;
+    XDestroyWindowEvent xdestroywindow;
+    long pad[24];
+} XEvent;
+
+typedef int (*XErrorHandler)(Display *, XErrorEvent *);
+typedef int (*XIOErrorHandler)(Display *);
+
+extern Display *XOpenDisplay(const char *);
+extern int XCloseDisplay(Display *);
+extern Window XDefaultRootWindow(Display *);
+extern Status XGetWindowAttributes(Display *, Window, XWindowAttributes *);
+extern Window XCreateWindow(Display *, Window, int, int, unsigned int, unsigned int, unsigned int, int, unsigned int, Visual *, unsigned long, XSetWindowAttributes *);
+extern int XDestroyWindow(Display *, Window);
+extern Pixmap XCreatePixmap(Display *, Drawable, unsigned int, unsigned int, unsigned int);
+extern int XFreePixmap(Display *, Pixmap);
+extern GC XCreateGC(Display *, Drawable, unsigned long, void *);
+extern int XFreeGC(Display *, GC);
+extern XImage *XCreateImage(Display *, Visual *, unsigned int, int, int, char *, unsigned int, unsigned int, int, int);
+extern int XPutImage(Display *, Drawable, GC, XImage *, int, int, int, int, unsigned int, unsigned int);
+extern int XSetWindowBackgroundPixmap(Display *, Window, Pixmap);
+extern int XClearWindow(Display *, Window);
+extern int XStoreName(Display *, Window, const char *);
+extern Status XInternAtoms(Display *, char **, int, Bool, Atom *);
+extern int XChangeProperty(Display *, Window, Atom, Atom, int, int, const unsigned char *, int);
+extern int XSetClassHint(Display *, Window, XClassHint *);
+extern int XSetWMHints(Display *, Window, XWMHints *);
+extern int XMapWindow(Display *, Window);
+extern int XSync(Display *, Bool);
+extern Bool XTranslateCoordinates(Display *, Window, Window, int, int, int *, int *, Window *);
+extern Status XQueryTree(Display *, Window, Window *, Window *, Window **, unsigned int *);
+extern int XFree(void *);
+extern int XQueryColors(Display *, Colormap, XColor *, int);
+extern int XPending(Display *);
+extern int XNextEvent(Display *, XEvent *);
+extern int XConnectionNumber(Display *);
+extern long XMaxRequestSize(Display *);
+extern XErrorHandler XSetErrorHandler(XErrorHandler);
+extern XIOErrorHandler XSetIOErrorHandler(XIOErrorHandler);
+#endif
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -357,7 +562,7 @@ static int read_frame(struct guard *guard, int capture, uint32_t *rotation) {
     return 0;
 }
 static int load_xlib(struct guard *guard) {
-    guard->library = dlopen("libX11.so.6", RTLD_NOW | RTLD_LOCAL);
+    guard->library = dlopen("libX11.so.6", RTLD_LAZY | RTLD_LOCAL);
     if (!guard->library) { return report("X11 runtime unavailable"); }
 #define LOAD_X(name) do { \
     void *symbol = dlsym(guard->library, #name); \
@@ -657,7 +862,7 @@ static int create_window(struct guard *guard) {
             }
             clock_gettime(CLOCK_MONOTONIC, &now);
             now_ms = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
-            next_probe_ms = now_ms + 10;
+            next_probe_ms = now_ms + 2;
         }
         int64_t remaining_ms = deadline_ms - now_ms;
         if (remaining_ms <= 0) { break; }
@@ -697,12 +902,21 @@ static int parse_request(struct guard *guard, char *record, struct request *requ
     request->parent = (pid_t)parent;
     return 0;
 }
+static int ensure_snapshot_buffer(struct guard *guard, int fill_white) {
+    if (guard->snapshot) { return 0; }
+    size_t bytes = (size_t)guard->width * guard->height;
+    guard->snapshot = malloc(bytes);
+    if (!guard->snapshot) { return report("snapshot allocation failed"); }
+    if (fill_white) { memset(guard->snapshot, 255, bytes); }
+    return 0;
+}
 static int perform_request(struct guard *guard, char *record) {
     struct request request = {0};
     uint32_t rotation;
     if (parse_request(guard, record, &request) || !application_frozen(guard, &request)) {
         return report("frame request identity was not current and frozen");
     }
+    if (ensure_snapshot_buffer(guard, request.align)) { return -1; }
     if (read_frame(guard, !request.align, &rotation)) { return -1; }
     if (!request.align) { guard->source_rotation = rotation; }
     if (!application_frozen(guard, &request) || publish_snapshot(guard, rotation) ||
@@ -757,7 +971,8 @@ static void notify_process_exit(struct guard *guard, pid_t helper, uint64_t birt
         int bytes = snprintf(record, sizeof(record), "_weread_frame_guard_exit %s %ld %" PRIu64 " %d\n",
             guard->token, (long)helper, birth, status);
         /* One bounded PIPE_BUF record, never a blocking event-channel write. */
-        (void)write(descriptor, record, (size_t)bytes);
+        ssize_t ignored = write(descriptor, record, (size_t)bytes);
+        (void)ignored;
     }
     close(descriptor);
 }
@@ -890,10 +1105,8 @@ int main(int argc, char **argv) {
         channel.st_uid != getuid() || process_identity(getpid(), &self)) { return 1; }
     guard.self_birth = self.birth;
     if (protect_owner(&guard)) { return 1; }
-    guard.snapshot = malloc((size_t)guard.width * guard.height);
-    if (!guard.snapshot) { return 1; }
-    /* Bootstrap contains no stock pixels. The App replaces it before handoff. */
-    memset(guard.snapshot, 255, (size_t)guard.width * guard.height);
+    /* Defer the 4.6 MiB snapshot buffer until the first capture/align request
+       so startup does not fault and memset ~1,126 anonymous pages. */
     alarm(OPERATION_SECONDS);
     int result = read_frame(&guard, 0, &guard.source_rotation) || load_xlib(&guard) ||
         create_window(&guard) || publish_owned_window(&guard) || publish_ready(&guard, 0, 0);
