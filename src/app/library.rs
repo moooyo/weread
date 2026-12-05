@@ -526,23 +526,22 @@ pub(super) fn qr_image(value: &str) -> Result<slint::Image> {
     #[cfg(test)]
     observe_qr_input_work(|work| work.encodes += 1);
     let qr = qrcode::QrCode::new(value.as_bytes())?;
-    let quiet = 4;
-    let edge = qr.width() + quiet * 2;
-    let mut buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(edge as u32, edge as u32);
-    for (index, pixel) in buffer.make_mut_slice().iter_mut().enumerate() {
-        let x = index % edge;
-        let y = index / edge;
-        let ink = x >= quiet
-            && y >= quiet
-            && x < edge - quiet
-            && y < edge - quiet
-            && qr[(x - quiet, y - quiet)] == qrcode::Color::Dark;
+    let side = qr.width();
+    let mut modules = Vec::with_capacity(side * side);
+    for y in 0..side {
+        for x in 0..side {
+            modules.push(qr[(x, y)] == qrcode::Color::Dark);
+        }
+    }
+    let (gray, edge) = kindle_imaging::render_qr_matrix_gray8(&modules, side as u32, 1, 4)?;
+    let mut buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(edge, edge);
+    for (pixel, luma) in buffer.make_mut_slice().iter_mut().zip(gray.into_iter()) {
         // The UI supplies ink and paper colors; only module coverage is baked in.
         *pixel = slint::Rgba8Pixel {
             r: 0,
             g: 0,
             b: 0,
-            a: if ink { 255 } else { 0 },
+            a: if luma == 0 { 255 } else { 0 },
         };
     }
     Ok(slint::Image::from_rgba8(buffer))

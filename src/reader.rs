@@ -1733,63 +1733,11 @@ fn legal_break(
 }
 
 fn is_closing(character: char) -> bool {
-    matches!(
-        character,
-        '\u{3001}'
-            | '\u{3002}'
-            | '\u{ff0c}'
-            | '\u{ff0e}'
-            | '\u{ff01}'
-            | '\u{ff1f}'
-            | '\u{ff1b}'
-            | '\u{ff1a}'
-            | '\u{ff09}'
-            | '\u{3011}'
-            | '\u{3009}'
-            | '\u{300b}'
-            | '\u{300d}'
-            | '\u{300f}'
-            | '\u{3015}'
-            | '\u{3017}'
-            | '\u{3019}'
-            | '\u{301b}'
-            | '\u{2019}'
-            | '\u{201d}'
-            | '\u{2026}'
-            | '\u{2030}'
-            | '\u{ff05}'
-            | ')'
-            | ']'
-            | '}'
-            | ','
-            | '.'
-            | '!'
-            | '?'
-            | ';'
-            | ':'
-            | '%'
-    )
+    kindle_text_layout::kinsoku::is_no_line_start(character)
 }
 
 fn is_opening(character: char) -> bool {
-    matches!(
-        character,
-        '\u{ff08}'
-            | '\u{3010}'
-            | '\u{3008}'
-            | '\u{300a}'
-            | '\u{300c}'
-            | '\u{300e}'
-            | '\u{3014}'
-            | '\u{3016}'
-            | '\u{3018}'
-            | '\u{301a}'
-            | '\u{2018}'
-            | '\u{201c}'
-            | '('
-            | '['
-            | '{'
-    )
+    kindle_text_layout::kinsoku::is_no_line_end(character)
 }
 
 pub fn text_range(text: &str, start: u32, end: u32) -> String {

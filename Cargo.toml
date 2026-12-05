@@ -40,6 +40,7 @@ kindle-hot-pages = { path = "third_party/kindle-dev-kit/crates/kindle-hot-pages"
 kindle-hw = { path = "third_party/kindle-dev-kit/crates/kindle-hw" }
 kindle-imaging = { path = "third_party/kindle-dev-kit/crates/kindle-imaging" }
 kindle-ime = { path = "third_party/kindle-dev-kit/crates/kindle-ime" }
+kindle-text-layout = { path = "third_party/kindle-dev-kit/crates/kindle-text-layout" }
 libc = "0.2"
 md5 = "0.7"
 qrcode = { version = "0.14", default-features = false }
@@ -97,6 +98,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.kindle-imaging]
+opt-level = 3
+
+[profile.release.package.kindle-text-layout]
 opt-level = 3
 
 [profile.release.package.image]

@@ -1,5 +1,6 @@
 import { KindleTheme } from "@kindle-ui/base/theme.slint";
 import { KindleActionButton, KindleIconButton, KindleProgressTrack, KindleToggleRow, KindleSegmentedOption } from "@kindle-ui/base/widgets.slint";
+import { KindleQrCard } from "@kindle-ui/shell/index.slint";
 import { KindleReaderHeader, KindleReaderToolbar, KindleReaderBottomSheet, KindleReaderToolItem } from "@kindle-ui/reader/common/chrome.slint";
 import { KindleSettingRow } from "@kindle-ui/reader/common/settings-primitives.slint";
 import { KindleFrontlightPanel } from "@kindle-ui/reader/common/panels.slint";
@@ -873,28 +874,16 @@ component ArticleList inherits Rectangle {
 
 component ArticleQr inherits Rectangle {
     TouchArea { clicked => { ArticleModel.event("article.qr", "false"); } }
-    Rectangle {
+    KindleQrCard {
         x: Theme.scribe ? (root.width - 480px) / 2 : 40px;
-        y: Theme.scribe ? 300px : 150px;
+        y: (root.height - self.preferred-height) / 2;
         width: Theme.scribe ? 480px : root.width - 80px;
-        height: qr-content.preferred-height;
-        background: Theme.paper;
-        border-width: 2px;
-        border-color: Theme.ink;
-        border-radius: 0px;
-        TouchArea { }
-        qr-content := VerticalLayout {
-            padding: Theme.scribe ? 28px : 24px; spacing: Theme.scribe ? 16px : 14px;
-            Text { text: Strings.phone-qr-title; font-family: Theme.serif-font; font-size: Theme.scribe ? 26px : 23px; font-weight: 700; horizontal-alignment: center; }
-            Rectangle {
-                height: Theme.scribe ? 300px : 260px;
-                // One pixel per module: scale with nearest-neighbour so module edges stay
-                // solid black on e-ink instead of a blurred grey fringe.
-                Image { x: (parent.width - self.width) / 2; y: 0px; source: ArticleModel.qr; width: Theme.scribe ? 300px : 260px; height: parent.height; image-fit: contain; colorize: Theme.ink; image-rendering: pixelated; accessible-label: Strings.phone-qr-title; }
-            }
-            Text { text: Strings.phone-qr-hint; font-family: Theme.ui-font; font-size: Theme.scribe ? 17px : 16px; color: Theme.secondary; wrap: word-wrap; horizontal-alignment: center; }
-            ActionButton { text: Strings.close; height: Theme.scribe ? 52px : 48px; clicked => { ArticleModel.event("article.qr", "false"); } }
-        }
+        title: Strings.phone-qr-title;
+        message: Strings.phone-qr-hint;
+        qr-image: ArticleModel.qr;
+        qr-size: Theme.scribe ? 300px : 260px;
+        primary-label: Strings.close;
+        primary-clicked => { ArticleModel.event("article.qr", "false"); }
     }
 }
 

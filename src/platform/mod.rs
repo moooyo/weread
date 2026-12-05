@@ -765,116 +765,36 @@ fn spawn_wake_guard(
     reset_on_start: bool,
     join_on_drop: bool,
 ) -> Result<WakeGuard, PlatformError> {
-    let (stop, receiver) = std::sync::mpsc::channel();
-    let error = Arc::new(Mutex::new(None));
-    let worker_error = error.clone();
-    let worker = std::thread::Builder::new()
-        .name("weread-wake-guard".into())
-        .spawn(move || {
-            run_wake_worker(control, receiver, worker_error, reset_on_start);
-        })?;
-    Ok(WakeGuard {
-        stop: Some(stop),
-        worker: Some(worker),
-        error,
+    let config = kindle_hw::wake_guard::WakeGuardConfig {
+        thread_name: "weread-wake-guard".into(),
+        interval: Duration::from_secs(60),
+        reset_on_start,
         join_on_drop,
-        shutdown_error: None,
-    })
-}
-
-fn run_wake_worker(
-    control: Arc<dyn DeviceControl>,
-    receiver: std::sync::mpsc::Receiver<()>,
-    error: Arc<Mutex<Option<String>>>,
-    reset_on_start: bool,
-) {
-    let reset = || {
-        if let Err(failure) = control.reset_idle_timer() {
-            if let Ok(mut slot) = error.lock() {
-                *slot = Some(failure.to_string());
-            }
-            false
-        } else {
-            true
-        }
     };
-    if reset_on_start {
-        match receiver.try_recv() {
-            Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
-        }
-        if !reset() {
-            return;
-        }
-    }
-    loop {
-        match receiver.recv_timeout(Duration::from_secs(60)) {
-            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if !reset() {
-                    return;
-                }
-            }
-        }
-    }
+    let inner = kindle_hw::wake_guard::WakeGuard::spawn(config, move || {
+        control.reset_idle_timer().map_err(|err| err.to_string())
+    })?;
+    Ok(WakeGuard { inner })
 }
 
 pub struct WakeGuard {
-    stop: Option<std::sync::mpsc::Sender<()>>,
-    worker: Option<std::thread::JoinHandle<()>>,
-    error: Arc<Mutex<Option<String>>>,
-    join_on_drop: bool,
-    shutdown_error: Option<&'static str>,
+    inner: kindle_hw::wake_guard::WakeGuard,
 }
 
 impl WakeGuard {
     pub fn failure(&self) -> Option<String> {
-        self.error.lock().ok()?.clone()
+        self.inner.failure()
     }
 
     /// Stop and join maintenance before native power ownership is acknowledged.
     /// A timeout retains the handle so a later call can confirm termination.
     pub fn shutdown(&mut self, timeout: Duration) -> Result<(), PlatformError> {
-        if let Some(error) = self.shutdown_error {
-            return Err(PlatformError::Operation(error.into()));
-        }
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-        let started = Instant::now();
-        while let Some(worker) = self.worker.as_ref() {
-            if worker.is_finished() {
-                if self.worker.take().unwrap().join().is_err() {
-                    let error = "the wake-maintenance worker panicked during shutdown";
-                    self.shutdown_error = Some(error);
-                    if let Ok(mut failure) = self.error.lock() {
-                        *failure = Some(error.into());
-                    }
-                    return Err(PlatformError::Operation(error.into()));
-                }
-                return Ok(());
-            }
-            let elapsed = started.elapsed();
-            if elapsed >= timeout {
-                return Err(PlatformError::Operation(
-                    "the wake-maintenance worker did not stop before its deadline".into(),
-                ));
-            }
-            std::thread::sleep((timeout - elapsed).min(Duration::from_millis(10)));
-        }
-        Ok(())
-    }
-}
-
-impl Drop for WakeGuard {
-    fn drop(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-        if let Some(worker) = self.worker.take() {
-            if self.join_on_drop {
-                let _ = worker.join();
-            }
+        if self.inner.shutdown(timeout) {
+            Ok(())
+        } else {
+            Err(PlatformError::Operation(
+                "the wake-maintenance worker did not stop before its deadline".into(),
+            ))
         }
     }
 }
@@ -1668,22 +1588,6 @@ mod tests {
     }
 
     #[test]
-    fn cancellation_before_worker_start_skips_the_initial_device_command() {
-        for explicit_stop in [true, false] {
-            let control = Arc::new(FakeControl::default());
-            let (stop, receiver) = std::sync::mpsc::channel();
-            if explicit_stop {
-                stop.send(()).unwrap();
-            }
-            drop(stop);
-            let error = Arc::new(Mutex::new(None));
-            run_wake_worker(control.clone(), receiver, error.clone(), true);
-            assert_eq!(control.resets.load(Ordering::SeqCst), 0);
-            assert!(error.lock().unwrap().is_none());
-        }
-    }
-
-    #[test]
     fn explicit_wake_guard_shutdown_retains_a_timed_out_worker_until_joined() {
         let gate = Arc::new(ResetGate::default());
         let control = Arc::new(FakeControl {
@@ -1700,33 +1604,10 @@ mod tests {
         let timed_out = guard.shutdown(Duration::from_millis(30));
         assert!(matches!(timed_out, Err(PlatformError::Operation(_))));
         assert!(started.elapsed() < Duration::from_secs(1));
-        assert!(guard.worker.is_some());
         gate.release();
         guard.shutdown(Duration::from_secs(2)).unwrap();
-        assert!(guard.worker.is_none());
         guard.shutdown(Duration::ZERO).unwrap();
         assert_eq!(control.resets.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn a_panicking_wake_guard_cannot_be_acknowledged_as_a_successful_shutdown() {
-        let mut guard = WakeGuard {
-            stop: None,
-            worker: Some(std::thread::spawn(|| panic!("synthetic wake worker panic"))),
-            error: Arc::new(Mutex::new(None)),
-            join_on_drop: false,
-            shutdown_error: None,
-        };
-        assert!(matches!(
-            guard.shutdown(Duration::from_secs(2)),
-            Err(PlatformError::Operation(_))
-        ));
-        assert!(guard.worker.is_none());
-        assert!(guard.failure().is_some());
-        assert!(matches!(
-            guard.shutdown(Duration::ZERO),
-            Err(PlatformError::Operation(_))
-        ));
     }
 
     #[test]
@@ -1737,10 +1618,13 @@ mod tests {
         });
         let platform = Platform::with_control(DeviceProfile::Paperwhite6, true, control.clone());
         let mut guard = platform.hold_awake_deferred().unwrap();
-        guard.worker.take().unwrap().join().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while guard.failure().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(guard.failure().unwrap().contains("fixture reset failed"));
+        guard.shutdown(Duration::from_secs(2)).unwrap();
         assert_eq!(control.resets.load(Ordering::SeqCst), 1);
-        assert!(!guard.join_on_drop);
     }
 
     #[test]
