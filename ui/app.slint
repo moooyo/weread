@@ -1,3 +1,5 @@
+import { KindleTheme } from "@kindle-ui/base/theme.slint";
+import { KindleSleepScreen, KindleSleepModel } from "@kindle-ui/base/sleep-screen.slint";
 import { Theme } from "theme.slint";
 import { Strings } from "strings.slint";
 import { ActionButton, IconButton, Icon, RadioChoiceRow, ProgressTrack, PressArea, Toast } from "widgets.slint";
@@ -5,15 +7,15 @@ import { LibraryScreen, LibraryModel, DetailScreen, DetailModel } from "bookstor
 import { LoginScreen, LoginModel, SearchScreen, SearchModel } from "auth.slint";
 import { ReaderScreen, ReaderModel, ReaderLine, ReaderImage, DashedUnderline, ArticleScreen, ArticleModel } from "reader.slint";
 import { PublicationScreen, StatisticsScreen, SettingsScreen, AuxiliaryModel } from "auxiliary.slint";
-import { SleepScreen, SleepScreenModel } from "sleep-screen.slint";
 
+export { KindleTheme }
 export { Theme } from "theme.slint";
 export { SegmentedOption } from "widgets.slint";
 export { LibraryModel, DetailModel, BookTile, DetailChapter, DetailReview, IntroductionLine } from "bookstore.slint";
 export { LoginModel, SearchModel, SearchResult, RecentSearchChip } from "auth.slint";
-export { ReaderModel, ArticleModel, ReaderLine, ReaderMark, ReaderImage, ReaderChapter, ThoughtEntry, ReaderEntry, ReaderFont, ArticleBlock } from "reader.slint";
+export { ReaderModel, ArticleModel, ReaderLine, ReaderMark, ReaderImage, ReaderChapter, TextNoteEntry, ThoughtEntry, ReaderEntry, ReaderFont, ArticleBlock } from "reader.slint";
 export { AuxiliaryModel, PublicationRow, StatisticMetric, StatisticBar, RankingEntry, PreferenceEntry, SettingEntry } from "auxiliary.slint";
-export { SleepScreenModel } from "sleep-screen.slint";
+export { KindleSleepModel as SleepScreenModel }
 
 export global ShellModel {
     in-out property <string> route: "login";
@@ -117,6 +119,18 @@ export component AppWindow inherits Window {
     background: Theme.paper;
     default-font-family: Theme.ui-font;
     default-font-size: 18px;
+    property <bool> sync-scribe: Theme.scribe;
+    property <string> sync-ui-font: Theme.ui-font;
+    property <string> sync-serif-font: Theme.serif-font;
+    init => {
+        KindleTheme.scribe = Theme.scribe;
+        KindleTheme.dark-surface = false;
+        KindleTheme.sans-font = Theme.ui-font;
+        KindleTheme.serif-font = Theme.serif-font;
+    }
+    changed sync-scribe => { KindleTheme.scribe = root.sync-scribe; }
+    changed sync-ui-font => { KindleTheme.sans-font = root.sync-ui-font; }
+    changed sync-serif-font => { KindleTheme.serif-font = root.sync-serif-font; }
     property <bool> reading: ShellModel.route == "reader" || ShellModel.route == "article";
     property <bool> show-navigation: ShellModel.route == "library" || ShellModel.route == "mp" || ShellModel.route == "stats" || ShellModel.route == "settings";
     property <length> toast-bottom: ShellModel.route == "settings" ? Theme.nav-height + Theme.settings-footer-height + 16px :
@@ -229,7 +243,7 @@ export component AppWindow inherits Window {
             }
         }
     }
-    if SleepScreenModel.active: SleepScreen {
+    if KindleSleepModel.active: KindleSleepScreen {
         width: parent.width;
         height: parent.height;
     }

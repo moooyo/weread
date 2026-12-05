@@ -2932,6 +2932,13 @@ impl App {
                 .map(|font| ReaderFont {
                     id: font.id.clone().into(),
                     label: font.label.clone().into(),
+                    short_label: match font.id.as_str() {
+                        "song" => tr("song_font_short"),
+                        "kai" => tr("kai_font_short"),
+                        "hei" => tr("hei_font_short"),
+                        _ => font.label.clone(),
+                    }
+                    .into(),
                     family: font.family.clone().into(),
                     available: font.available,
                 })

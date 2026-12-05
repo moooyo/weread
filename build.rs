@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     env,
     fmt::Write,
     fs,
@@ -407,8 +408,10 @@ fn main() {
     } else {
         1.0
     };
+    let ui_kit = PathBuf::from("third_party/kindle-dev-kit/ui");
     let configuration = slint_build::CompilerConfiguration::new()
         .with_include_paths(vec![output.clone()])
+        .with_library_paths(HashMap::from([("kindle-ui".into(), ui_kit)]))
         .with_style("fluent".into())
         .embed_resources(slint_build::EmbedResourcesKind::EmbedForSoftwareRenderer)
         .with_scale_factor(scale_factor);

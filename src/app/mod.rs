@@ -1112,6 +1112,8 @@ impl App {
             let state = state.borrow();
             (state.platform.clone(), state.closing.clone())
         };
+        let kindle_platform = platform.clone();
+        let kindle_closing = closing.clone();
         ui.global::<Theme>().on_refresh(move |kind| {
             if closing.get() {
                 return;
@@ -1123,6 +1125,25 @@ impl App {
                     kind: RefreshKind::Ui,
                     rect: None,
                 })
+            };
+            if let Err(error) = result {
+                crate::diagnostic!("Display feedback failed: {error}");
+            }
+        });
+        ui.global::<KindleTheme>().on_refresh(move |kind| {
+            if kindle_closing.get() {
+                return;
+            }
+            let result = match kind.as_str() {
+                "press" => kindle_platform.request_refresh(RefreshReason::Press).map(|_| ()),
+                "full" => kindle_platform.submit_refresh(RefreshPlan {
+                    kind: RefreshKind::Full,
+                    rect: None,
+                }),
+                _ => kindle_platform.submit_refresh(RefreshPlan {
+                    kind: RefreshKind::Ui,
+                    rect: None,
+                }),
             };
             if let Err(error) = result {
                 crate::diagnostic!("Display feedback failed: {error}");
@@ -2051,6 +2072,8 @@ impl App {
             return Ok(());
         };
         ui.global::<Theme>().set_scribe(self.profile.is_scribe());
+        ui.global::<KindleTheme>().set_scribe(self.profile.is_scribe());
+        ui.global::<KindleTheme>().set_dark_surface(false);
         let shell = ui.global::<ShellModel>();
         self.render_download_notice();
         shell.set_route(self.route.name().into());

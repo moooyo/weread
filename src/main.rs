@@ -20,7 +20,7 @@ use weread::{
     i18n,
     platform::{self, DeviceProfile, Platform},
     reader::TextMetrics,
-    ui::{AppWindow, ShellModel, Theme},
+    ui::{AppWindow, KindleTheme, ShellModel, Theme},
 };
 
 #[path = "main_font_budget.rs"]
@@ -1356,6 +1356,10 @@ fn initialize_startup_fonts(
     let startup_blob_ids = [sans.blob_id, sans_bold.blob_id, serif_bold.blob_id];
     ui.global::<Theme>().set_ui_font(sans.family.clone().into());
     ui.global::<Theme>()
+        .set_serif_font(serif_bold.family.clone().into());
+    ui.global::<KindleTheme>()
+        .set_sans_font(sans.family.clone().into());
+    ui.global::<KindleTheme>()
         .set_serif_font(serif_bold.family.clone().into());
     let records = vec![
         FontRecord {

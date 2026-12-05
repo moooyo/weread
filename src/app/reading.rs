@@ -2408,6 +2408,13 @@ impl App {
                 .map(|font| ReaderFont {
                     id: font.id.clone().into(),
                     label: font.label.clone().into(),
+                    short_label: match font.id.as_str() {
+                        "song" => tr("song_font_short"),
+                        "kai" => tr("kai_font_short"),
+                        "hei" => tr("hei_font_short"),
+                        _ => font.label.clone(),
+                    }
+                    .into(),
                     family: font.family.clone().into(),
                     available: font.available,
                 })
@@ -3747,6 +3754,7 @@ impl App {
                             chapter.index == self.reader.chapter_index,
                         )
                         .into(),
+                        badge: String::new().into(),
                         cached: status == ContentStatus::Full,
                         current: chapter.index == self.reader.chapter_index,
                     }
@@ -3793,7 +3801,7 @@ impl App {
         } else {
             Vec::new()
         };
-        let entries: Vec<ReaderEntry> = match self.reader.toc_tab.as_str() {
+        let entries: Vec<TextNoteEntry> = match self.reader.toc_tab.as_str() {
             "marks" => bookmarks
                 .iter()
                 .map(|(mark, label)| {
@@ -3814,28 +3822,23 @@ impl App {
                             )
                         })
                         .unwrap_or_default();
-                    ReaderEntry {
+                    TextNoteEntry {
                         id: if chapter.is_none() {
                             String::new()
                         } else {
                             format!("bookmark:{}", mark.key.id)
                         }
                         .into(),
+                        kind: "bookmark".into(),
                         title: chapter
                             .map_or_else(|| label.clone(), |chapter| chapter.title.clone())
                             .into(),
-                        subtitle: if chapter.is_none() {
-                            tr("chapter_removed")
-                        } else {
-                            stamp(mark.created_at)
-                        }
-                        .into(),
-                        kind: "bookmark".into(),
+                        quote: String::new().into(),
                         chapter: chapter
                             .map_or_else(|| tr("chapter_removed"), |chapter| chapter.title.clone())
                             .into(),
-                        date: stamp(mark.created_at).into(),
                         page_label: page_label.into(),
+                        date: stamp(mark.created_at).into(),
                         body: String::new().into(),
                         cached: chapter.is_some_and(|chapter| chapter.cached),
                     }
@@ -3848,26 +3851,21 @@ impl App {
                         .iter()
                         .find(|entry| entry.chapter.index == note.chapter_index)
                         .map(|entry| &entry.chapter);
-                    ReaderEntry {
+                    TextNoteEntry {
                         id: if chapter.is_none() {
                             String::new()
                         } else {
                             format!("annotation:{}", note.id)
                         }
                         .into(),
-                        title: note.quote.clone().into(),
-                        subtitle: if chapter.is_none() {
-                            tr("chapter_removed")
-                        } else {
-                            stamp(note.created_at)
-                        }
-                        .into(),
                         kind: "note".into(),
+                        title: note.quote.clone().into(),
+                        quote: note.quote.clone().into(),
                         chapter: chapter
                             .map_or_else(|| tr("chapter_removed"), |chapter| chapter.title.clone())
                             .into(),
-                        date: stamp(note.created_at).into(),
                         page_label: String::new().into(),
+                        date: stamp(note.created_at).into(),
                         body: note.note.clone().into(),
                         cached: chapter.is_some_and(|chapter| chapter.cached),
                     }
