@@ -7,6 +7,7 @@ pub mod diagnostics;
 pub mod domain;
 mod download_diagnostics;
 pub mod glyph_cache;
+pub mod hot_pages;
 pub mod i18n;
 #[path = "import.rs"]
 pub mod importer;

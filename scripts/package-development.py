@@ -23,10 +23,15 @@ REQUIRED = (
     "weread/app/manifest.draft.json",
 )
 
+OPTIONAL_EXECUTABLES = (
+    "weread/app/weread-launcher",
+)
+
 EXECUTABLE_INPUTS = frozenset((
     "documents/weread.sh",
     "weread/launch.sh",
     "weread/app/weread",
+    "weread/app/weread-launcher",
     "weread/app/weread-frame-guard",
     "weread/app/weread-native-query",
 ))
@@ -40,6 +45,11 @@ def archive(staged: Path, output: Path) -> dict[str, str]:
         if not path.is_file():
             name = path.relative_to(staged).as_posix()
             raise ValueError(f"Missing required staged build input: {name}")
+    for name in OPTIONAL_EXECUTABLES:
+        opt = staged / name
+        if opt.is_file():
+            paths.append(opt)
+            required_paths.add(opt)
     notices = staged / "weread/app/licenses"
     if not notices.is_dir():
         raise ValueError("The staged dependency notices are missing")
@@ -65,6 +75,10 @@ def archive(staged: Path, output: Path) -> dict[str, str]:
         "weread/app/weread-frame-guard": hashlib.sha256((staged / "weread/app/weread-frame-guard").read_bytes()).hexdigest(),
         "weread/app/weread-native-query": hashlib.sha256((staged / "weread/app/weread-native-query").read_bytes()).hexdigest(),
     }
+    if (staged / "weread/app/weread-launcher").is_file():
+        checksums["weread/app/weread-launcher"] = hashlib.sha256(
+            (staged / "weread/app/weread-launcher").read_bytes()
+        ).hexdigest()
     output.with_suffix(".sha256").write_text(
         "".join(f"{checksum}  {name}\n" for name, checksum in checksums.items()),
         encoding="utf-8",

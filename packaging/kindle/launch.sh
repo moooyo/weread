@@ -11,6 +11,8 @@ DISPLAY=${DISPLAY:-:0.0}
 export DISPLAY
 APP_DIR=$WEREAD_HOME/app
 DATA_DIR=$WEREAD_HOME/data
+APP_CACHE_DIR=${WEREAD_CACHE_DIR:-/var/local/weread-app-cache}
+APP_CACHED_EXE=$APP_CACHE_DIR/weread
 PROFILE_FILE=$DATA_DIR/device-profile
 ALLOWLIST_FILE=$DATA_DIR/device-allowlist
 EXPERIMENTAL_DISPLAY_FILE=$DATA_DIR/experimental-display
@@ -390,7 +392,11 @@ process_matches() {
 
 application_command_matches() {
     # Native ELF identity is independent of the process's argv spelling.
-    if [ "$APP_DIR/weread" -ef "/proc/$1/exe" ] 2>/dev/null; then return 0; fi
+    if [ "$APP_DIR/weread" -ef "/proc/$1/exe" ] 2>/dev/null ||
+        [ "$APP_CACHED_EXE" -ef "/proc/$1/exe" ] 2>/dev/null ||
+        [ "$APP_DIR/weread-launcher" -ef "/proc/$1/exe" ] 2>/dev/null; then
+        return 0
+    fi
     [ -r "/proc/$1/cmdline" ] &&
         tr '\000' '\n' <"/proc/$1/cmdline" |
         grep -F -x -- "$APP_DIR/weread" >/dev/null
@@ -1972,7 +1978,11 @@ run_application() {
     capture_wrapper_identity || exit 1
     # Do not let an inherited resume variable turn an ordinary start into a
     # recovery. Only this supervisor's completed sleep cycle can request one.
-    WEREAD_LAUNCH_CONTEXT_DIR=$LOCK_DIR WEREAD_LAUNCH_GENERATION=$1 WEREAD_LAUNCH_TOKEN=$LAUNCH_TOKEN WEREAD_RESUME_SESSION=$2 WEREAD_NATIVE_RETURN=$3 WEREAD_NATIVE_RETURN_RESULT=$4 WEREAD_DISPLAY_READY_WAIT=${5:-0} "$APP_DIR/weread" --kindle --device "$PROFILE" --data-dir "$DATA_DIR" >"$DATA_DIR/logs/application-bootstrap.log" 2>&1 3>&- 6>&- 8>&- &
+    if [ -x "$APP_DIR/weread-launcher" ]; then
+        WEREAD_LAUNCH_CONTEXT_DIR=$LOCK_DIR WEREAD_LAUNCH_GENERATION=$1 WEREAD_LAUNCH_TOKEN=$LAUNCH_TOKEN WEREAD_RESUME_SESSION=$2 WEREAD_NATIVE_RETURN=$3 WEREAD_NATIVE_RETURN_RESULT=$4 WEREAD_DISPLAY_READY_WAIT=${5:-0} "$APP_DIR/weread-launcher" --cache-dir "$APP_CACHE_DIR" --data-dir "$DATA_DIR" -- "$APP_DIR/weread" --kindle --device "$PROFILE" --data-dir "$DATA_DIR" >"$DATA_DIR/logs/application-bootstrap.log" 2>&1 3>&- 6>&- 8>&- &
+    else
+        WEREAD_LAUNCH_CONTEXT_DIR=$LOCK_DIR WEREAD_LAUNCH_GENERATION=$1 WEREAD_LAUNCH_TOKEN=$LAUNCH_TOKEN WEREAD_RESUME_SESSION=$2 WEREAD_NATIVE_RETURN=$3 WEREAD_NATIVE_RETURN_RESULT=$4 WEREAD_DISPLAY_READY_WAIT=${5:-0} "$APP_DIR/weread" --kindle --device "$PROFILE" --data-dir "$DATA_DIR" >"$DATA_DIR/logs/application-bootstrap.log" 2>&1 3>&- 6>&- 8>&- &
+    fi
     runner_child=$!
     runner_child_parent=$WRAPPER_PID
     if capture_wrapper_child_birth "$runner_child" 2>/dev/null; then

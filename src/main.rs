@@ -597,6 +597,8 @@ fn run(arguments: Arguments) -> Result<()> {
         initialize_startup_fonts(&ui, fonts, data_dir.clone(), arguments.kindle)?;
     let glyph_cache_active = arguments.kindle && !arguments.demo && initial_screen.is_empty();
     let glyph_cache_path = data_dir.join("glyph-cache.bin");
+    #[cfg_attr(not(all(feature = "kindle", target_os = "linux")), allow(unused_variables))]
+    let hot_pages_path = data_dir.join("hot-pages.v1");
     let glyph_cache_fingerprint = weread::glyph_cache::compute_fingerprint(
         BUNDLED_STARTUP_FONT_DIGESTS,
         &format!("{:?}", arguments.device),
@@ -696,16 +698,20 @@ fn run(arguments: Arguments) -> Result<()> {
     if let Some(backend) = _kindle_backend.as_ref() {
         let deferred_app = Rc::downgrade(&application);
         let save_glyph_cache_path = glyph_cache_path.clone();
+        let save_hot_pages_path = hot_pages_path.clone();
         backend.on_first_frame_completed(move || {
-            if glyph_cache_active
-                && let Err(error) = weread::glyph_cache::save_from_renderer_if_needed(
+            if glyph_cache_active {
+                if let Err(error) = weread::hot_pages::record_self_if_needed(&save_hot_pages_path) {
+                    weread::diagnostic!("Record startup hot pages failed: {error:#}");
+                }
+                if let Err(error) = weread::glyph_cache::save_from_renderer_if_needed(
                     &save_glyph_cache_path,
                     &glyph_cache_fingerprint,
                     &startup_font_blob_ids,
                     glyph_cache_loaded,
-                )
-            {
-                weread::diagnostic!("Save startup glyph cache failed: {error:#}");
+                ) {
+                    weread::diagnostic!("Save startup glyph cache failed: {error:#}");
+                }
             }
             if let Some(app) = deferred_app.upgrade()
                 && let Err(error) = app.borrow_mut().run_deferred_startup_work()

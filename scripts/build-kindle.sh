@@ -31,11 +31,16 @@ zig cc -target arm-linux-gnueabihf.2.4 -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-a
     -std=c11 -O2 -Wall -Wextra -Werror -fstack-protector-strong -fPIE -pie \
     -Wl,-z,relro,-z,now -s "$REPO_ROOT/packaging/kindle/native_query.c" -ldl \
     -o "$CARGO_TARGET_DIR/$TARGET/release/weread-native-query"
+zig cc -target arm-linux-musleabihf -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-abi=hard \
+    -static -Os -std=c11 -Wall -Wextra -Werror -pthread -s \
+    "$REPO_ROOT/packaging/kindle/weread_launcher.c" \
+    -o "$CARGO_TARGET_DIR/$TARGET/release/weread-launcher"
 
 mkdir -p "$STAGED_APP/config" "$STAGED_APP/licenses/fonts" "$STAGED_APP/licenses/pinyin" "$STAGED_APP/licenses/backend" "$STAGED_APP/licenses/zip" "$STAGED_APP/licenses/core" "$STAGED_APP/licenses/renderer" "$STAGED_APP/licenses/swash" "$STAGED_APP/licenses/zeno" "$STAGING_ROOT/documents"
 # Remove the retired helper if this build reuses an older staging directory.
 rm -f -- "$STAGED_APP/weread-wifi-helper"
 install -m 755 "$CARGO_TARGET_DIR/$TARGET/release/weread" "$STAGED_APP/weread"
+install -m 755 "$CARGO_TARGET_DIR/$TARGET/release/weread-launcher" "$STAGED_APP/weread-launcher"
 install -m 755 "$CARGO_TARGET_DIR/$TARGET/release/weread-frame-guard" "$STAGED_APP/weread-frame-guard"
 install -m 755 "$CARGO_TARGET_DIR/$TARGET/release/weread-native-query" "$STAGED_APP/weread-native-query"
 install -m 755 "$REPO_ROOT/packaging/kindle/launch.sh" "$STAGING_ROOT/weread/launch.sh"

@@ -46,3 +46,8 @@ touch "${WORK_DIR}/src/main.rs"
 cargo zigbuild --offline --locked --release \
     --no-default-features --features "${FEATURES}" \
     --target "${TARGET}"
+
+zig cc -target arm-linux-musleabihf -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-abi=hard \
+    -static -Os -std=c11 -Wall -Wextra -Werror -pthread -s \
+    "${WORK_DIR}/packaging/kindle/weread_launcher.c" \
+    -o "${WORK_DIR}/target/${TARGET}/release/weread-launcher"
