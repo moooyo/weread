@@ -69,7 +69,7 @@ for notice in "$REPO_ROOT/assets/pinyin/"*; do
     esac
 done
 for notice in LICENSE-MIT LICENSE-APACHE UPSTREAM_REVISION PATCHES.md; do
-    install -m 644 "$REPO_ROOT/vendor/slint-backend-kindle/$notice" "$STAGED_APP/licenses/backend/$notice"
+    install -m 644 "$REPO_ROOT/third_party/kindle-dev-kit/crates/slint-backend-kindle/$notice" "$STAGED_APP/licenses/backend/$notice"
 done
 for notice in LICENSE UPSTREAM_REVISION PATCHES.md; do
     install -m 644 "$REPO_ROOT/vendor/zip/$notice" "$STAGED_APP/licenses/zip/$notice"

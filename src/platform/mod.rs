@@ -1060,10 +1060,13 @@ impl RenderSink for KindleRenderSink {
             .lock()
             .map_err(|_| PlatformError::Operation("portrait anchor lock was poisoned".into()))?;
         let Some(anchor) = anchor else { return Ok(()) };
-        let Ok((true, raw_rotation)) = slint_backend_kindle::probe_native_portrait_framebuffer()
-        else {
+        let Ok(true) = slint_backend_kindle::native_accelerometer_available() else {
             return Ok(());
         };
+        let Ok(framebuffer) = slint_backend_kindle::probe_native_framebuffer() else {
+            return Ok(());
+        };
+        let raw_rotation = framebuffer.rotation;
         if raw_rotation != observation.framebuffer_rotation {
             return Ok(());
         }
@@ -1073,11 +1076,10 @@ impl RenderSink for KindleRenderSink {
         let Ok(Some(holding)) = slint_backend_kindle::probe_native_portrait_pose() else {
             return Ok(());
         };
-        let Ok((true, confirmed_rotation)) =
-            slint_backend_kindle::probe_native_portrait_framebuffer()
-        else {
+        let Ok(confirmed_framebuffer) = slint_backend_kindle::probe_native_framebuffer() else {
             return Ok(());
         };
+        let confirmed_rotation = confirmed_framebuffer.rotation;
         if confirmed_rotation != raw_rotation {
             return Ok(());
         }
