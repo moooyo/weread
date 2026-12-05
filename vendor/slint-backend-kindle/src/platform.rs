@@ -114,12 +114,12 @@ fn apply_gray_mode_in_place(pixels: &mut [u8], invert: bool, black_and_white: bo
         }
         (false, true) => {
             for px in pixels {
-                *px = if *px < 128 { 0 } else { 255 };
+                *px = ((*px as i8) >> 7) as u8;
             }
         }
         (true, true) => {
             for px in pixels {
-                *px = if *px < 128 { 255 } else { 0 };
+                *px = !(((*px as i8) >> 7) as u8);
             }
         }
     }
@@ -753,8 +753,15 @@ impl Platform for KindlePlatform {
                     callback();
                 }
             }
-            // Control and managed-sleep timers precede both direction and touch.
+            // Control and managed-sleep timers precede both direction and touch,
+            // while exposing readable touch state so optional periodic maintenance
+            // can yield to queued user input on the same loop iteration.
+            self.touch_pending.store(
+                (file_descriptors[0].revents & libc::POLLIN) != 0,
+                Ordering::Relaxed,
+            );
             slint::platform::update_timers_and_animations();
+            self.touch_pending.store(false, Ordering::Relaxed);
             if self.quit_flag.load(Ordering::SeqCst) {
                 break;
             }
@@ -2833,6 +2840,7 @@ mod managed_sleep_tests {
             dithering: Arc::new(crate::dithering::DitheringControl::default()),
             frame_spec: Arc::new(std::sync::Mutex::new(None)),
             prerendered_frame: Arc::new(std::sync::Mutex::new(None)),
+            touch_pending: Arc::new(AtomicBool::new(false)),
             wake: wake.write,
             quit: Arc::new(AtomicBool::new(false)),
         };

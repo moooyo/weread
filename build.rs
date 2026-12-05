@@ -334,6 +334,19 @@ fn prepare_bundled_fonts(output: &Path) {
         }
         // A named array has one storage identity even through const tables in
         // other codegen units; a promoted include_bytes! slice need not.
+        // Place deferred bundled weights in `.rodata.cold_deferred` on Linux so
+        // cold-start mmap readahead stays isolated from unused font payloads.
+        let cold_deferred = matches!(
+            symbol,
+            "SANS_MEDIUM" | "SERIF_LIGHT" | "SERIF_REGULAR" | "SERIF_MEDIUM"
+        );
+        if cold_deferred {
+            writeln!(
+                declarations,
+                "#[cfg_attr(target_os = \"linux\", unsafe(link_section = \".cold_deferred_rodata\"))]"
+            )
+            .unwrap();
+        }
         writeln!(declarations, "static {symbol}_BYTES: [u8; {}] = *include_bytes!(concat!(env!(\"OUT_DIR\"), \"/fonts/{name}\"));\nconst {symbol}: &[u8] = &{symbol}_BYTES;", bytes.len()).unwrap();
         #[cfg(feature = "bundled-font-preflight")]
         {

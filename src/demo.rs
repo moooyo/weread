@@ -7,12 +7,20 @@ use crate::{
     store::Store,
 };
 
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".cold_deferred_rodata"))]
+static DEMO_CATALOG_BYTES: [u8; include_bytes!("../assets/demo/catalog.json").len()] =
+    *include_bytes!("../assets/demo/catalog.json");
+
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".cold_deferred_rodata"))]
+static DEMO_CHAPTERS_BYTES: [u8; include_bytes!("../assets/demo/chapters.json").len()] =
+    *include_bytes!("../assets/demo/chapters.json");
+
 /// Explicit interface fixtures. These records never enter a real account store.
 pub fn seed(store: &Store) -> Result<()> {
     if store.setting::<bool>("demo.seeded")?.unwrap_or(false) {
         return seed_feeds(store);
     }
-    let rows: Vec<DemoBook> = serde_json::from_str(include_str!("../assets/demo/catalog.json"))?;
+    let rows: Vec<DemoBook> = serde_json::from_slice(&DEMO_CATALOG_BYTES)?;
     for (index, row) in rows.into_iter().enumerate() {
         store.upsert_book(&Book {
             id: format!("demo-{index}"),
@@ -28,8 +36,7 @@ pub fn seed(store: &Store) -> Result<()> {
             ..Default::default()
         })?;
     }
-    let chapters: Vec<DemoChapter> =
-        serde_json::from_str(include_str!("../assets/demo/chapters.json"))?;
+    let chapters: Vec<DemoChapter> = serde_json::from_slice(&DEMO_CHAPTERS_BYTES)?;
     for (index, chapter) in chapters.into_iter().enumerate() {
         store.upsert_chapter(&Chapter {
             id: format!("demo-chapter-{index}"),

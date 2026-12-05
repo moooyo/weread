@@ -23,7 +23,8 @@ if [ ! -f "${STUB_DIR}/libdl.a" ]; then
 fi
 : > "${ORDER_FILE}"
 
-export RUSTFLAGS="-C linker=rust-lld -C linker-flavor=ld.lld -C link-arg=-L${STUB_DIR} -C link-arg=--symbol-ordering-file=${ORDER_FILE} -C link-arg=--no-warn-symbol-ordering -C link-arg=--Map=${MAP_FILE}"
+RODATA_SCRIPT="${WORK_DIR}/packaging/kindle/kindle-rodata-order.ld"
+export RUSTFLAGS="-C linker=rust-lld -C linker-flavor=ld.lld -C link-arg=-L${STUB_DIR} -C link-arg=-T${RODATA_SCRIPT} -C link-arg=--symbol-ordering-file=${ORDER_FILE} -C link-arg=--no-warn-symbol-ordering -C link-arg=--Map=${MAP_FILE}"
 
 cd "${WORK_DIR}"
 cargo zigbuild --offline --locked --release \

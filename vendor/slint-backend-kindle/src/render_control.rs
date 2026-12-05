@@ -362,11 +362,11 @@ impl GrayMode {
     #[inline]
     pub(crate) fn grayscale(self, value: u8) -> u8 {
         let value = if self.black_and_white {
-            if value < 128 { 0 } else { 255 }
+            ((value as i8) >> 7) as u8
         } else {
             value
         };
-        if self.dark_mode { 255 - value } else { value }
+        if self.dark_mode { !value } else { value }
     }
 }
 
@@ -1246,6 +1246,7 @@ mod tests {
             dithering: Arc::new(DitheringControl::default()),
             frame_spec: Arc::new(Mutex::new(None)),
             prerendered_frame: Arc::new(Mutex::new(None)),
+            touch_pending: Arc::new(AtomicBool::new(false)),
             wake: wakeup.write.clone(),
             quit: Arc::new(AtomicBool::new(false)),
         };
@@ -1347,6 +1348,7 @@ mod tests {
             dithering: Arc::new(DitheringControl::default()),
             frame_spec: Arc::new(Mutex::new(None)),
             prerendered_frame: Arc::new(Mutex::new(None)),
+            touch_pending: Arc::new(AtomicBool::new(false)),
             wake: wakeup.write.clone(),
             quit: Arc::new(AtomicBool::new(false)),
         };
@@ -1392,6 +1394,7 @@ mod tests {
             dithering: Arc::new(DitheringControl::default()),
             frame_spec: Arc::new(Mutex::new(None)),
             prerendered_frame: Arc::new(Mutex::new(None)),
+            touch_pending: Arc::new(AtomicBool::new(false)),
             wake: wakeup.write.clone(),
             quit: Arc::new(AtomicBool::new(false)),
         };
@@ -1449,6 +1452,7 @@ mod tests {
             dithering: Arc::new(DitheringControl::new(true)),
             frame_spec: Arc::new(Mutex::new(None)),
             prerendered_frame: Arc::new(Mutex::new(None)),
+            touch_pending: Arc::new(AtomicBool::new(false)),
             wake: wake.write,
             quit: Arc::new(AtomicBool::new(false)),
         };

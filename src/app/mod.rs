@@ -1330,12 +1330,15 @@ impl App {
         self.flush_pending_fast_turn_commit()?;
         self.persist_session_updates()?;
         self.poll_task_wake_guard();
-        self.poll_next_chapter_preload();
-        self.poll_prev_chapter_preload();
-        if !self.poll_reader_prerender_next_page() {
-            let _ = self.poll_reader_prerender_prev_page();
+        let touch_pending = self.platform.has_pending_touch();
+        if !touch_pending {
+            self.poll_next_chapter_preload();
+            self.poll_prev_chapter_preload();
+            if !self.poll_reader_prerender_next_page() {
+                let _ = self.poll_reader_prerender_prev_page();
+            }
+            self.poll_reader_glyph_prewarm();
         }
-        self.poll_reader_glyph_prewarm();
         if self
             .toast_until
             .is_some_and(|until| Instant::now() >= until)
@@ -1345,7 +1348,7 @@ impl App {
             }
             self.toast_until = None;
         }
-        if self.last_tick.elapsed() >= Duration::from_secs(1) {
+        if !touch_pending && self.last_tick.elapsed() >= Duration::from_secs(1) {
             self.last_tick = Instant::now();
             if self.reader_is_active_page()
                 && self.reader.session_started.is_some()
@@ -1363,7 +1366,11 @@ impl App {
             self.render_clock();
         }
         let pending_article_images = self.pending_article_images.len();
-        let loaded_article_images = self.continue_article_image_work()?;
+        let loaded_article_images = if touch_pending {
+            false
+        } else {
+            self.continue_article_image_work()?
+        };
         if loaded_article_images {
             self.reflow_article()?;
         }
@@ -1382,14 +1389,16 @@ impl App {
             } else {
                 self.render()?;
             }
-        } else {
+        } else if !touch_pending {
             self.flush_download_ui(Instant::now())?;
             self.refill_deferred_visible_covers();
         }
         // Current job results and Reader requests take priority over optional
         // cover admission. A hidden cover completion never rebuilds the Reader.
-        self.poll_cover_preparation()?;
-        self.flush_cover_ui();
+        if !touch_pending {
+            self.poll_cover_preparation()?;
+            self.flush_cover_ui();
+        }
         self.sync_presented_image_processing()
     }
 
