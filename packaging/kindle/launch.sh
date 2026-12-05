@@ -282,6 +282,7 @@ MANAGED_FROZEN=0
 APP_SLEEP_COVER=0
 COVER_SLEEP_SUPPORTED=0
 COVER_SLEEP_DEFERRED=0
+STARTUP_SNAPSHOT_EARLY=0
 WAKE_PENDING=0
 WAKE_PROBES_REMAINING=0
 PAUSED_WM_IDENTITIES=''
@@ -393,7 +394,7 @@ process_matches() {
 application_command_matches() {
     # Native ELF identity is independent of the process's argv spelling.
     if [ "$APP_DIR/weread" -ef "/proc/$1/exe" ] 2>/dev/null ||
-        [ "$APP_CACHED_EXE" -ef "/proc/$1/exe" ] 2>/dev/null ||
+        { [ -n "${APP_CACHED_EXE:-}" ] && [ "$APP_CACHED_EXE" -ef "/proc/$1/exe" ] 2>/dev/null; } ||
         [ "$APP_DIR/weread-launcher" -ef "/proc/$1/exe" ] 2>/dev/null; then
         return 0
     fi
@@ -787,6 +788,10 @@ register_frame_guard_processes() {
 
 launch_frame_guard() {
     if [ -n "$FRAME_GUARD_PID" ]; then
+        if [ "$FRAME_GUARD_NEEDS_AWAIT" -eq 1 ]; then
+            owned_child_is_running "$FRAME_GUARD_PID" "$FRAME_GUARD_BIRTH" "$$"
+            return $?
+        fi
         FRAME_GUARD_NEEDS_AWAIT=0
         frame_guard_is_current
         return $?
@@ -1769,7 +1774,10 @@ take_display() {
     take_wm_pids=''
     take_snapshot_status=0
     take_snapshot_running=0
-    if start_startup_snapshot "$take_is_startup"; then
+    if [ "$STARTUP_SNAPSHOT_EARLY" -eq 1 ]; then
+        STARTUP_SNAPSHOT_EARLY=0
+        take_snapshot_running=1
+    elif start_startup_snapshot "$take_is_startup"; then
         take_snapshot_running=1
     else
         take_snapshot_status=$?
@@ -2311,6 +2319,7 @@ observe_power() {
     fi
     managed_wait_budget 5
     observer_stream_checks=$MANAGED_WAIT_BUDGET
+    observer_stream_fast=25
     observer_stream_permission="$LAUNCH_TOKEN:$observer_owner:$observer_owner_birth:$WRAPPER_PID:$WRAPPER_BIRTH:$observer_child:$observer_child_birth"
     observer_stream_ready=0
     while [ "$observer_stream_checks" -gt 0 ] && [ "$observer_stopping" -eq 0 ]; do
@@ -2321,8 +2330,13 @@ observe_power() {
             observer_stream_ready=1
             break
         fi
-        managed_wait_tick || exit 1
-        observer_stream_checks=$((observer_stream_checks - 1))
+        if [ "$observer_stream_fast" -gt 0 ]; then
+            observer_stream_fast=$((observer_stream_fast - 1))
+            managed_wait_fast_tick || exit 1
+        else
+            managed_wait_tick || exit 1
+            observer_stream_checks=$((observer_stream_checks - 1))
+        fi
     done
     [ "$observer_stopping" -eq 0 ] || exit 0
     [ "$observer_stream_ready" -eq 1 ] || exit 1
@@ -2411,6 +2425,25 @@ start_power_observer() {
                         power_stream_checks=$MANAGED_WAIT_BUDGET
                         power_stream_fast=25
                         power_stream_permission="$LAUNCH_TOKEN:$$:$POWER_OWNER_BIRTH:$EVENT_SOURCE_PID:$EVENT_SOURCE_BIRTH:$EVENT_SOURCE_CHILD_PID:$EVENT_SOURCE_CHILD_BIRTH"
+                        # Now that observer-go has released power_subscriber,
+                        # start frame guard and the read-only startup snapshot
+                        # so X11 admission and D-Bus queries overlap stream-ready.
+                        if [ "$LAUNCH_STARTUP_SIGNAL" -eq 0 ] && [ -z "$FRAME_GUARD_PID" ] &&
+                            [ -x "$APP_DIR/weread-frame-guard" ]; then
+                            if register_frame_guard_processes; then
+                                FRAME_GUARD_NEEDS_AWAIT=1
+                            else
+                                FRAME_GUARD_NEEDS_AWAIT=0
+                            fi
+                        fi
+                        if [ "$LAUNCH_STARTUP_SIGNAL" -eq 0 ] && [ -z "$NATIVE_SNAPSHOT_COMMAND_PID" ] &&
+                            [ -x "$APP_DIR/weread-native-query" ]; then
+                            if start_startup_snapshot 1; then
+                                STARTUP_SNAPSHOT_EARLY=1
+                            else
+                                STARTUP_SNAPSHOT_EARLY=0
+                            fi
+                        fi
                         while [ "$power_stream_checks" -gt 0 ] && [ "$LAUNCH_STARTUP_SIGNAL" -eq 0 ]; do
                             process_matches "$EVENT_SOURCE_PID" "$EVENT_SOURCE_BIRTH" "$$" &&
                                 process_matches "$EVENT_SOURCE_CHILD_PID" "$EVENT_SOURCE_CHILD_BIRTH" "$EVENT_SOURCE_PID" || break

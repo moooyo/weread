@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -13,9 +14,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/types.h>
+#include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #define MAX_EVENTS 32
@@ -134,6 +138,483 @@ static int write_all(const void *data, size_t remaining) {
     return 0;
 }
 
+#define DBUS_SYSTEM_SOCKET "/var/run/dbus/system_bus_socket"
+#define DBUS_DEADLINE_MS 4000
+#define DBUS_MAX_FRAME_BYTES 65536U
+#define DBUS_BUF_BYTES 8192U
+#define DBUS_MAX_BATCH 4
+
+struct DbusClient {
+    int fd;
+    uint32_t next_serial;
+    int begin_sent;
+    int hello_done;
+};
+
+struct DbusQuery {
+    const char *service;
+    const char *property;
+    char *out;
+    size_t max_len;
+    uint32_t serial;
+    int done;
+    int ok;
+};
+
+struct LipcSession {
+    int use_dbus;
+    struct DbusClient dbus;
+    struct LipcApi api;
+    void *library;
+    Connection *connection;
+};
+
+static int64_t monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static int poll_fd_until(int fd, short events, int64_t deadline_ms) {
+    for (;;) {
+        int64_t remaining = deadline_ms - monotonic_ms();
+        if (remaining <= 0) return -1;
+        struct pollfd pfd = { .fd = fd, .events = events };
+        int rc = poll(&pfd, 1, (int)(remaining > INT_MAX ? INT_MAX : remaining));
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (rc == 0) return -1;
+        if (pfd.revents & (POLLERR | POLLNVAL)) return -1;
+        return 0;
+    }
+}
+
+static int sock_write_all(int fd, const void *data, size_t len, int64_t deadline_ms) {
+    const unsigned char *p = data;
+    while (len > 0) {
+        if (poll_fd_until(fd, POLLOUT, deadline_ms) != 0) return -1;
+        ssize_t n = send(fd, p, len, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        p += (size_t)n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
+static int sock_read_exact(int fd, void *data, size_t len, int64_t deadline_ms) {
+    unsigned char *p = data;
+    while (len > 0) {
+        if (poll_fd_until(fd, POLLIN, deadline_ms) != 0) return -1;
+        ssize_t n = recv(fd, p, len, 0);
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        p += (size_t)n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
+static int sock_skip_exact(int fd, size_t len, int64_t deadline_ms) {
+    unsigned char scratch[512];
+    while (len > 0) {
+        size_t chunk = len < sizeof(scratch) ? len : sizeof(scratch);
+        if (sock_read_exact(fd, scratch, chunk, deadline_ms) != 0) return -1;
+        len -= chunk;
+    }
+    return 0;
+}
+
+static void put_u32_le(unsigned char *dst, uint32_t value) {
+    dst[0] = (unsigned char)(value & 0xffU);
+    dst[1] = (unsigned char)((value >> 8) & 0xffU);
+    dst[2] = (unsigned char)((value >> 16) & 0xffU);
+    dst[3] = (unsigned char)((value >> 24) & 0xffU);
+}
+
+static uint32_t get_u32(const unsigned char *src, char endian) {
+    if (endian == 'B') {
+        return ((uint32_t)src[0] << 24) | ((uint32_t)src[1] << 16) |
+               ((uint32_t)src[2] << 8) | (uint32_t)src[3];
+    }
+    return (uint32_t)src[0] | ((uint32_t)src[1] << 8) |
+           ((uint32_t)src[2] << 16) | ((uint32_t)src[3] << 24);
+}
+
+static int buf_align(unsigned char *buf, size_t cap, size_t *pos, size_t align) {
+    size_t next = (*pos + align - 1U) & ~(align - 1U);
+    if (next > cap) return -1;
+    if (next > *pos) {
+        memset(buf + *pos, 0, next - *pos);
+        *pos = next;
+    }
+    return 0;
+}
+
+static int append_dbus_str_field(unsigned char *buf, size_t cap, size_t *pos,
+                                 unsigned char code, char sig_char, const char *value) {
+    size_t vlen = strlen(value);
+    if (buf_align(buf, cap, pos, 8U) != 0) return -1;
+    if (*pos + 4U > cap) return -1;
+    buf[(*pos)++] = code;
+    buf[(*pos)++] = 1U;
+    buf[(*pos)++] = (unsigned char)sig_char;
+    buf[(*pos)++] = 0U;
+    if (buf_align(buf, cap, pos, 4U) != 0) return -1;
+    if (*pos + 4U + vlen + 1U > cap) return -1;
+    put_u32_le(buf + *pos, (uint32_t)vlen);
+    *pos += 4U;
+    memcpy(buf + *pos, value, vlen);
+    *pos += vlen;
+    buf[(*pos)++] = '\0';
+    return 0;
+}
+
+static int encode_dbus_method_call(unsigned char *buf, size_t cap, size_t *out_len,
+                                   uint32_t serial, const char *path, const char *iface,
+                                   const char *member, const char *dest) {
+    size_t pos = 0;
+    if (cap < 16U) return -1;
+    buf[0] = (unsigned char)'l';
+    buf[1] = 1U; /* METHOD_CALL */
+    buf[2] = 0U; /* flags */
+    buf[3] = 1U; /* protocol version 1 */
+    put_u32_le(buf + 4, 0U);      /* body length = 0 */
+    put_u32_le(buf + 8, serial);
+    put_u32_le(buf + 12, 0U);     /* fields length placeholder */
+    pos = 16U;
+
+    if (append_dbus_str_field(buf, cap, &pos, 1U, 'o', path) != 0 ||
+        append_dbus_str_field(buf, cap, &pos, 2U, 's', iface) != 0 ||
+        append_dbus_str_field(buf, cap, &pos, 3U, 's', member) != 0 ||
+        append_dbus_str_field(buf, cap, &pos, 6U, 's', dest) != 0) {
+        return -1;
+    }
+    put_u32_le(buf + 12, (uint32_t)(pos - 16U));
+    if (buf_align(buf, cap, &pos, 8U) != 0) return -1;
+    *out_len = pos;
+    return 0;
+}
+
+static int skip_dbus_variant_value(const unsigned char *buf, size_t end,
+                                   size_t *pos, char endian, const char *sig) {
+    if (!sig[0] || sig[1] != '\0') return -1;
+    switch (sig[0]) {
+        case 'y':
+            if (*pos + 1U > end) return -1;
+            *pos += 1U;
+            return 0;
+        case 'n':
+        case 'q':
+            *pos = (*pos + 1U) & ~1U;
+            if (*pos + 2U > end) return -1;
+            *pos += 2U;
+            return 0;
+        case 'b':
+        case 'i':
+        case 'u':
+        case 'h':
+            *pos = (*pos + 3U) & ~3U;
+            if (*pos + 4U > end) return -1;
+            *pos += 4U;
+            return 0;
+        case 'x':
+        case 't':
+        case 'd':
+            *pos = (*pos + 7U) & ~7U;
+            if (*pos + 8U > end) return -1;
+            *pos += 8U;
+            return 0;
+        case 's':
+        case 'o': {
+            *pos = (*pos + 3U) & ~3U;
+            if (*pos + 4U > end) return -1;
+            uint32_t slen = get_u32(buf + *pos, endian);
+            *pos += 4U;
+            if (slen > end - *pos || *pos + slen + 1U > end) return -1;
+            *pos += (size_t)slen + 1U;
+            return 0;
+        }
+        case 'g': {
+            if (*pos + 1U > end) return -1;
+            unsigned char glen = buf[*pos];
+            *pos += 1U;
+            if ((size_t)glen + 1U > end - *pos) return -1;
+            *pos += (size_t)glen + 1U;
+            return 0;
+        }
+        default:
+            return -1;
+    }
+}
+
+static int parse_dbus_reply_header(const unsigned char *fields, size_t fields_len,
+                                   char endian, int *has_reply_serial,
+                                   uint32_t *reply_serial) {
+    *has_reply_serial = 0;
+    *reply_serial = 0;
+    size_t pos = 0;
+    while (pos < fields_len) {
+        pos = (pos + 7U) & ~7U;
+        if (pos >= fields_len) break;
+        if (pos + 2U > fields_len) return -1;
+        unsigned char code = fields[pos++];
+        unsigned char sig_len = fields[pos++];
+        if (sig_len == 0 || (size_t)sig_len + 1U > fields_len - pos || sig_len >= 16U) {
+            return -1;
+        }
+        char sig[16];
+        memcpy(sig, fields + pos, sig_len);
+        sig[sig_len] = '\0';
+        if (fields[pos + sig_len] != '\0') return -1;
+        pos += (size_t)sig_len + 1U;
+
+        if (code == 5U && sig_len == 1U && sig[0] == 'u') {
+            pos = (pos + 3U) & ~3U;
+            if (pos + 4U > fields_len) return -1;
+            *reply_serial = get_u32(fields + pos, endian);
+            *has_reply_serial = 1;
+            pos += 4U;
+        } else {
+            if (skip_dbus_variant_value(fields, fields_len, &pos, endian, sig) != 0) {
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int dbus_open(struct DbusClient *client, const char *socket_path) {
+    memset(client, 0, sizeof(*client));
+    client->fd = -1;
+    client->next_serial = 1U;
+
+    size_t path_len = strlen(socket_path);
+    struct sockaddr_un addr;
+    if (path_len == 0 || path_len >= sizeof(addr.sun_path)) return -1;
+
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, socket_path, path_len + 1U);
+
+    int64_t deadline = monotonic_ms() + DBUS_DEADLINE_MS;
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        if (errno != EINPROGRESS) {
+            close(fd);
+            return -1;
+        }
+        if (poll_fd_until(fd, POLLOUT, deadline) != 0) {
+            close(fd);
+            return -1;
+        }
+        int err = 0;
+        socklen_t err_len = sizeof(err);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &err_len) != 0 || err != 0) {
+            close(fd);
+            return -1;
+        }
+    }
+
+    char uid_dec[32];
+    int uid_len = snprintf(uid_dec, sizeof(uid_dec), "%lu", (unsigned long)geteuid());
+    if (uid_len <= 0 || (size_t)uid_len >= sizeof(uid_dec)) {
+        close(fd);
+        return -1;
+    }
+    static const char hex[] = "0123456789abcdef";
+    char auth[128];
+    size_t auth_pos = 0;
+    auth[auth_pos++] = '\0';
+    static const char prefix[] = "AUTH EXTERNAL ";
+    memcpy(auth + auth_pos, prefix, sizeof(prefix) - 1U);
+    auth_pos += sizeof(prefix) - 1U;
+    for (int i = 0; i < uid_len; ++i) {
+        unsigned char c = (unsigned char)uid_dec[i];
+        auth[auth_pos++] = hex[c >> 4];
+        auth[auth_pos++] = hex[c & 0x0fU];
+    }
+    auth[auth_pos++] = '\r';
+    auth[auth_pos++] = '\n';
+
+    if (sock_write_all(fd, auth, auth_pos, deadline) != 0) {
+        close(fd);
+        return -1;
+    }
+
+    char line[256];
+    size_t line_len = 0;
+    int got_line = 0;
+    while (line_len < sizeof(line) - 1U) {
+        unsigned char ch = 0;
+        if (sock_read_exact(fd, &ch, 1U, deadline) != 0) {
+            close(fd);
+            return -1;
+        }
+        line[line_len++] = (char)ch;
+        if (line_len >= 2U && line[line_len - 2U] == '\r' && line[line_len - 1U] == '\n') {
+            got_line = 1;
+            break;
+        }
+    }
+    if (!got_line || line_len < 5U || memcmp(line, "OK ", 3U) != 0) {
+        close(fd);
+        return -1;
+    }
+
+    client->fd = fd;
+    return 0;
+}
+
+static void dbus_close(struct DbusClient *client) {
+    if (client->fd >= 0) {
+        close(client->fd);
+        client->fd = -1;
+    }
+}
+
+static int dbus_query_batch(struct DbusClient *client, struct DbusQuery *queries, size_t count) {
+    if (client->fd < 0 || count > DBUS_MAX_BATCH) return -1;
+    unsigned char wire[2048];
+    size_t wire_len = 0;
+    uint32_t hello_serial = 0;
+
+    if (!client->begin_sent) {
+        static const char begin_cmd[] = "BEGIN\r\n";
+        memcpy(wire, begin_cmd, sizeof(begin_cmd) - 1U);
+        wire_len += sizeof(begin_cmd) - 1U;
+
+        hello_serial = client->next_serial++;
+        size_t msg_len = 0;
+        if (encode_dbus_method_call(wire + wire_len, sizeof(wire) - wire_len, &msg_len,
+                                    hello_serial, "/org/freedesktop/DBus",
+                                    "org.freedesktop.DBus", "Hello",
+                                    "org.freedesktop.DBus") != 0) {
+            return -1;
+        }
+        wire_len += msg_len;
+        client->begin_sent = 1;
+    }
+
+    for (size_t i = 0; i < count; ++i) {
+        queries[i].done = 0;
+        queries[i].ok = 0;
+        queries[i].serial = client->next_serial++;
+        char member[160];
+        int mlen = snprintf(member, sizeof(member), "get%sStr", queries[i].property);
+        if (mlen <= 0 || (size_t)mlen >= sizeof(member)) return -1;
+        size_t msg_len = 0;
+        if (encode_dbus_method_call(wire + wire_len, sizeof(wire) - wire_len, &msg_len,
+                                    queries[i].serial, "/default", queries[i].service,
+                                    member, queries[i].service) != 0) {
+            return -1;
+        }
+        wire_len += msg_len;
+    }
+
+    if (wire_len == 0) return 0;
+
+    int64_t deadline = monotonic_ms() + DBUS_DEADLINE_MS;
+    if (sock_write_all(client->fd, wire, wire_len, deadline) != 0) {
+        return -1;
+    }
+
+    size_t pending = count + (hello_serial != 0 ? 1U : 0U);
+    unsigned char frame[DBUS_BUF_BYTES];
+
+    while (pending > 0) {
+        unsigned char hdr[16];
+        if (sock_read_exact(client->fd, hdr, sizeof(hdr), deadline) != 0) {
+            return -1;
+        }
+        char endian = (char)hdr[0];
+        unsigned char msg_type = hdr[1];
+        unsigned char version = hdr[3];
+        if ((endian != 'l' && endian != 'B') || version != 1U) {
+            return -1;
+        }
+        uint32_t body_len = get_u32(hdr + 4, endian);
+        uint32_t fields_len = get_u32(hdr + 12, endian);
+        if (fields_len > DBUS_MAX_FRAME_BYTES || body_len > DBUS_MAX_FRAME_BYTES) {
+            return -1;
+        }
+        size_t padded_fields = ((size_t)fields_len + 7U) & ~7U;
+        size_t payload_len = padded_fields + (size_t)body_len;
+
+        if (padded_fields > sizeof(frame)) {
+            if (sock_skip_exact(client->fd, payload_len, deadline) != 0) {
+                return -1;
+            }
+            continue;
+        }
+        int body_oversized = ((size_t)body_len > sizeof(frame) - padded_fields);
+        if (body_oversized) {
+            if (padded_fields > 0 && sock_read_exact(client->fd, frame, padded_fields, deadline) != 0) {
+                return -1;
+            }
+            if (body_len > 0 && sock_skip_exact(client->fd, body_len, deadline) != 0) {
+                return -1;
+            }
+        } else if (payload_len > 0 && sock_read_exact(client->fd, frame, payload_len, deadline) != 0) {
+            return -1;
+        }
+
+        if (msg_type != 2U && msg_type != 3U) {
+            /* Ignore signals (e.g. NameAcquired) and method calls. */
+            continue;
+        }
+
+        int has_reply = 0;
+        uint32_t reply_serial = 0;
+        if (parse_dbus_reply_header(frame, fields_len, endian, &has_reply, &reply_serial) != 0) {
+            return -1;
+        }
+        if (!has_reply) continue;
+
+        if (hello_serial != 0 && reply_serial == hello_serial) {
+            if (msg_type != 2U) return -1;
+            client->hello_done = 1;
+            hello_serial = 0;
+            --pending;
+            continue;
+        }
+
+        for (size_t i = 0; i < count; ++i) {
+            if (!queries[i].done && queries[i].serial == reply_serial) {
+                queries[i].done = 1;
+                --pending;
+                if (!body_oversized && msg_type == 2U && body_len >= 8U) {
+                    const unsigned char *body = frame + padded_fields;
+                    uint32_t lipc_status = get_u32(body, endian);
+                    uint32_t str_len = get_u32(body + 4U, endian);
+                    if (lipc_status == 0U && str_len > 0U && str_len <= queries[i].max_len &&
+                        (size_t)str_len + 9U <= (size_t)body_len &&
+                        body[8U + str_len] == '\0' &&
+                        memchr(body + 8U, '\0', str_len) == NULL) {
+                        memcpy(queries[i].out, body + 8U, str_len);
+                        queries[i].out[str_len] = '\0';
+                        queries[i].ok = 1;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    return 0;
+}
+
 static void *load_lipc(struct LipcApi *api) {
 #ifdef WEREAD_QUERY_TEST_LIBRARY
     void *library = dlopen(WEREAD_QUERY_TEST_LIBRARY, RTLD_NOW | RTLD_LOCAL);
@@ -151,25 +632,80 @@ static void *load_lipc(struct LipcApi *api) {
     return NULL;
 }
 
-static int query_lipc_bounded(const struct LipcApi *api, Connection *connection,
+static int open_lipc_session(struct LipcSession *session) {
+    memset(session, 0, sizeof(*session));
+    session->dbus.fd = -1;
+#ifdef WEREAD_QUERY_TEST_FIXTURE
+    const char *test_dbus = getenv("WEREAD_TEST_DBUS_SOCKET");
+    if (test_dbus && *test_dbus) {
+        if (dbus_open(&session->dbus, test_dbus) == 0) {
+            session->use_dbus = 1;
+            return 0;
+        }
+        return -1;
+    }
+#endif
+#ifndef WEREAD_QUERY_TEST_LIBRARY
+    if (dbus_open(&session->dbus, DBUS_SYSTEM_SOCKET) == 0) {
+        session->use_dbus = 1;
+        return 0;
+    }
+#endif
+    session->library = load_lipc(&session->api);
+    if (!session->library) return -1;
+    session->connection = session->api.open();
+    if (!session->connection) {
+        dlclose(session->library);
+        session->library = NULL;
+        return -1;
+    }
+    return 0;
+}
+
+static void close_lipc_session(struct LipcSession *session) {
+    if (session->use_dbus) {
+        dbus_close(&session->dbus);
+        session->use_dbus = 0;
+    }
+    if (session->connection) {
+        session->api.close(session->connection);
+        session->connection = NULL;
+    }
+    if (session->library) {
+        dlclose(session->library);
+        session->library = NULL;
+    }
+}
+
+static int query_lipc_bounded(struct LipcSession *session,
                               const char *service, const char *property,
                               char *out, size_t max_len) {
+    if (session->use_dbus) {
+        struct DbusQuery q = {
+            .service = service,
+            .property = property,
+            .out = out,
+            .max_len = max_len,
+        };
+        if (dbus_query_batch(&session->dbus, &q, 1U) != 0) return -1;
+        return q.ok ? 0 : -1;
+    }
     char *value = NULL;
-    int status = api->get(connection, service, property, &value);
+    int status = session->api.get(session->connection, service, property, &value);
     size_t length = value ? strnlen(value, max_len + 1) : 0;
     int ok = (status == 0 && value != NULL && length > 0 && length <= max_len);
     if (ok) {
         memcpy(out, value, length);
         out[length] = '\0';
     }
-    if (value) api->free_value(value);
+    if (value) session->api.free_value(value);
     return ok ? 0 : -1;
 }
 
-static int query_lipc(const struct LipcApi *api, Connection *connection,
+static int query_lipc(struct LipcSession *session,
                       const char *service, const char *property,
                       char out[MAX_LIPC_REPLY + 1]) {
-    return query_lipc_bounded(api, connection, service, property, out, MAX_LIPC_REPLY);
+    return query_lipc_bounded(session, service, property, out, MAX_LIPC_REPLY);
 }
 
 static int read_bounded_file(const char *path, char *buffer, size_t max_bytes, size_t *out_len) {
@@ -694,6 +1230,7 @@ static int scan_awesome_processes(struct WmSnapshot *out) {
     const char *root = proc_root();
     DIR *dir = opendir(root);
     if (!dir) return -1;
+    int proc_fd = dirfd(dir);
 
     struct dirent *entry;
     while ((entry = readdir(dir)) != NULL) {
@@ -703,16 +1240,22 @@ static int scan_awesome_processes(struct WmSnapshot *out) {
         if (parse_u64_strict(name, strlen(name), &pid_val) != 0 || pid_val > ULONG_MAX) {
             continue;
         }
-        char path[256];
-        if (snprintf(path, sizeof(path), "%s/%s/stat", root, name) >= (int)sizeof(path)) {
+        char rel[64];
+        if (snprintf(rel, sizeof(rel), "%s/stat", name) >= (int)sizeof(rel)) {
             continue;
         }
-        char buf[4096];
-        size_t len = 0;
-        if (read_bounded_file(path, buf, sizeof(buf) - 1, &len) != 0 || len == 0) {
+        int fd = openat(proc_fd, rel, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0) continue;
+        char buf[1024];
+        ssize_t count = -1;
+        do {
+            count = read(fd, buf, sizeof(buf) - 1);
+        } while (count < 0 && errno == EINTR);
+        close(fd);
+        if (count <= 0 || (size_t)count >= sizeof(buf) - 1) {
             continue;
         }
-        buf[len] = '\0';
+        buf[count] = '\0';
         char *open_paren = strchr(buf, '(');
         char *close_paren = strrchr(buf, ')');
         if (!open_paren || !close_paren || close_paren <= open_paren + 1) continue;
@@ -735,11 +1278,7 @@ static int scan_awesome_processes(struct WmSnapshot *out) {
     return 0;
 }
 
-static int query_cover_sleep(const struct LipcApi *api, Connection *connection) {
-    char reply[MAX_BLANKET_REPLY + 1];
-    if (query_lipc_bounded(api, connection, "com.lab126.blanket", "load", reply, MAX_BLANKET_REPLY) != 0) {
-        return 0;
-    }
+static int parse_cover_sleep_reply(const char *reply) {
     if (strstr(reply, "ad_screensaver") != NULL) {
         return 0;
     }
@@ -751,20 +1290,33 @@ static int query_cover_sleep(const struct LipcApi *api, Connection *connection) 
     return 0;
 }
 
-static const char *query_epdc_mode(const struct LipcApi *api, Connection *connection) {
-    char reply[MAX_LIPC_REPLY + 1];
-    if (query_lipc(api, connection, "com.lab126.winmgr", "epdcMode", reply) != 0) {
-        return "unavailable";
-    }
+static const char *parse_epdc_mode_reply(const char *reply) {
     if (strcmp(reply, "Y8") == 0) return "Y8";
     if (strcmp(reply, "Y8INV") == 0) return "Y8INV";
     return "unknown";
 }
 
-static int calibrate_portrait_with_connection(const struct LipcApi *api,
-                                              Connection *connection,
-                                              int is_scribe,
-                                              char out[16]) {
+static int query_cover_sleep(struct LipcSession *session) {
+    char reply[MAX_BLANKET_REPLY + 1];
+    if (query_lipc_bounded(session, "com.lab126.blanket", "load", reply, MAX_BLANKET_REPLY) != 0) {
+        return 0;
+    }
+    return parse_cover_sleep_reply(reply);
+}
+
+static const char *query_epdc_mode(struct LipcSession *session) {
+    char reply[MAX_LIPC_REPLY + 1];
+    if (query_lipc(session, "com.lab126.winmgr", "epdcMode", reply) != 0) {
+        return "unavailable";
+    }
+    return parse_epdc_mode_reply(reply);
+}
+
+static int calibrate_portrait_with_session(struct LipcSession *session,
+                                           int is_scribe,
+                                           int has_prefetched_power,
+                                           const char *prefetched_power,
+                                           char out[16]) {
     int ok = 0;
     struct SensorHandle sensor;
     memset(&sensor, 0, sizeof(sensor));
@@ -776,8 +1328,12 @@ static int calibrate_portrait_with_connection(const struct LipcApi *api,
     const char *second_dir = NULL;
 
     /* 1. Require active power before sampling. */
-    if (query_lipc(api, connection, "com.lab126.powerd", "state", reply) != 0 ||
-        strcmp(reply, "active") != 0) {
+    if (has_prefetched_power) {
+        if (!prefetched_power || strcmp(prefetched_power, "active") != 0) {
+            goto cleanup;
+        }
+    } else if (query_lipc(session, "com.lab126.powerd", "state", reply) != 0 ||
+               strcmp(reply, "active") != 0) {
         goto cleanup;
     }
 
@@ -788,7 +1344,7 @@ static int calibrate_portrait_with_connection(const struct LipcApi *api,
 
     /* 3. First native direction read when a trusted sensor exists. */
     if (sensor.has_sensor) {
-        if (query_lipc(api, connection, "com.lab126.winmgr", "accelerometer", reply) != 0) {
+        if (query_lipc(session, "com.lab126.winmgr", "accelerometer", reply) != 0) {
             goto cleanup;
         }
         first_dir = map_direction(reply, is_scribe);
@@ -806,7 +1362,7 @@ static int calibrate_portrait_with_connection(const struct LipcApi *api,
 
     /* 5. Second native direction read when applicable. */
     if (sensor.has_sensor) {
-        if (query_lipc(api, connection, "com.lab126.winmgr", "accelerometer", reply) != 0) {
+        if (query_lipc(session, "com.lab126.winmgr", "accelerometer", reply) != 0) {
             goto cleanup;
         }
         second_dir = map_direction(reply, is_scribe);
@@ -814,7 +1370,7 @@ static int calibrate_portrait_with_connection(const struct LipcApi *api,
     }
 
     /* 6. Require active power after sampling. */
-    if (query_lipc(api, connection, "com.lab126.powerd", "state", reply) != 0 ||
+    if (query_lipc(session, "com.lab126.powerd", "state", reply) != 0 ||
         strcmp(reply, "active") != 0) {
         goto cleanup;
     }
@@ -829,7 +1385,7 @@ cleanup:
     return ok ? 0 : -1;
 }
 
-static int run_startup_snapshot(const struct LipcApi *api, Connection *connection,
+static int run_startup_snapshot(struct LipcSession *session,
                                 int is_scribe, int with_cover_sleep, int with_native_theme) {
     struct WmSnapshot wm;
     if (scan_awesome_processes(&wm) != 0) {
@@ -851,17 +1407,70 @@ static int run_startup_snapshot(const struct LipcApi *api, Connection *connectio
     }
 
     const char *cover_sleep = "skipped";
-    if (with_cover_sleep) {
-        cover_sleep = query_cover_sleep(api, connection) ? "1" : "0";
-    }
-
     const char *epdc = "skipped";
     char portrait[16];
     strcpy(portrait, "skipped");
-    if (with_native_theme && strcmp(wm_state, "running") == 0) {
-        epdc = query_epdc_mode(api, connection);
-        if (calibrate_portrait_with_connection(api, connection, is_scribe, portrait) != 0) {
-            strcpy(portrait, "unavailable");
+    int need_theme = (with_native_theme && strcmp(wm_state, "running") == 0);
+
+    if (session->use_dbus && (with_cover_sleep || need_theme)) {
+        char cover_reply[MAX_BLANKET_REPLY + 1] = {0};
+        char epdc_reply[MAX_LIPC_REPLY + 1] = {0};
+        char power_reply[MAX_LIPC_REPLY + 1] = {0};
+        struct DbusQuery batch[DBUS_MAX_BATCH];
+        size_t batch_count = 0;
+        int idx_cover = -1, idx_epdc = -1, idx_power = -1;
+
+        if (with_cover_sleep) {
+            idx_cover = (int)batch_count;
+            batch[batch_count++] = (struct DbusQuery){
+                .service = "com.lab126.blanket",
+                .property = "load",
+                .out = cover_reply,
+                .max_len = MAX_BLANKET_REPLY,
+            };
+        }
+        if (need_theme) {
+            idx_epdc = (int)batch_count;
+            batch[batch_count++] = (struct DbusQuery){
+                .service = "com.lab126.winmgr",
+                .property = "epdcMode",
+                .out = epdc_reply,
+                .max_len = MAX_LIPC_REPLY,
+            };
+            idx_power = (int)batch_count;
+            batch[batch_count++] = (struct DbusQuery){
+                .service = "com.lab126.powerd",
+                .property = "state",
+                .out = power_reply,
+                .max_len = MAX_LIPC_REPLY,
+            };
+        }
+
+        int batch_ok = (dbus_query_batch(&session->dbus, batch, batch_count) == 0);
+        if (with_cover_sleep) {
+            cover_sleep = (batch_ok && idx_cover >= 0 && batch[idx_cover].ok &&
+                           parse_cover_sleep_reply(cover_reply)) ? "1" : "0";
+        }
+        if (need_theme) {
+            epdc = (batch_ok && idx_epdc >= 0 && batch[idx_epdc].ok)
+                       ? parse_epdc_mode_reply(epdc_reply)
+                       : "unavailable";
+            const char *prefetched_power = (batch_ok && idx_power >= 0 && batch[idx_power].ok)
+                                               ? power_reply
+                                               : NULL;
+            if (calibrate_portrait_with_session(session, is_scribe, 1, prefetched_power, portrait) != 0) {
+                strcpy(portrait, "unavailable");
+            }
+        }
+    } else {
+        if (with_cover_sleep) {
+            cover_sleep = query_cover_sleep(session) ? "1" : "0";
+        }
+        if (need_theme) {
+            epdc = query_epdc_mode(session);
+            if (calibrate_portrait_with_session(session, is_scribe, 0, NULL, portrait) != 0) {
+                strcpy(portrait, "unavailable");
+            }
         }
     }
 
@@ -906,19 +1515,13 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     alarm(5);
 
-    struct LipcApi api = {0};
-    void *library = load_lipc(&api);
-    if (!library) return 69;
-    Connection *connection = api.open();
-    if (!connection) {
-        dlclose(library);
-        return 69;
-    }
+    struct LipcSession session;
+    if (open_lipc_session(&session) != 0) return 69;
 
     int exit_code = 1;
     if (mode_calibrate) {
         char portrait[16];
-        if (calibrate_portrait_with_connection(&api, connection, is_scribe, portrait) == 0) {
+        if (calibrate_portrait_with_session(&session, is_scribe, 0, NULL, portrait) == 0) {
             char output[20];
             int n = snprintf(output, sizeof(output), "%s\n", portrait);
             if (n > 0 && (size_t)n < sizeof(output) && write_all(output, (size_t)n) == 0) {
@@ -928,10 +1531,9 @@ int main(int argc, char **argv) {
             }
         }
     } else if (mode_snapshot) {
-        exit_code = run_startup_snapshot(&api, connection, is_scribe, with_cover_sleep, with_native_theme);
+        exit_code = run_startup_snapshot(&session, is_scribe, with_cover_sleep, with_native_theme);
     }
 
-    api.close(connection);
-    dlclose(library);
+    close_lipc_session(&session);
     return exit_code;
 }

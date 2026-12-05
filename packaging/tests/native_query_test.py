@@ -4,8 +4,11 @@
 from pathlib import Path
 import os
 import shutil
+import socket
+import struct
 import subprocess
 import tempfile
+import threading
 import unittest
 
 SOURCE = Path(__file__).resolve().parents[1] / "kindle/native_query.c"
@@ -365,6 +368,221 @@ class NativeQueryTests(unittest.TestCase):
             [row for row in self.lipc_records() if row.startswith("com.")],
             ["com.lab126.blanket:load"],
         )
+
+    @staticmethod
+    def _dbus_pad(buf: bytearray, align: int) -> None:
+        rem = len(buf) % align
+        if rem:
+            buf.extend(b"\x00" * (align - rem))
+
+    @classmethod
+    def _dbus_encode_reply(cls, msg_type: int, serial: int, reply_serial: int, body: bytes, signature: str = "") -> bytes:
+        fields = bytearray()
+        # REPLY_SERIAL (code 5, 'u')
+        fields.extend(bytes([5, 1, ord("u"), 0]))
+        cls._dbus_pad(fields, 4)
+        fields.extend(struct.pack("<I", reply_serial))
+        if signature:
+            cls._dbus_pad(fields, 8)
+            sig_bytes = signature.encode("ascii")
+            fields.extend(bytes([8, 1, ord("g"), 0, len(sig_bytes)]) + sig_bytes + b"\x00")
+        header = bytearray(struct.pack("<BBBBIII", ord("l"), msg_type, 0, 1, len(body), serial, len(fields)))
+        header.extend(fields)
+        cls._dbus_pad(header, 8)
+        header.extend(body)
+        return bytes(header)
+
+    @classmethod
+    def _dbus_encode_signal(cls, serial: int) -> bytes:
+        fields = bytearray()
+        path = b"/org/freedesktop/DBus"
+        fields.extend(bytes([1, 1, ord("o"), 0]))
+        cls._dbus_pad(fields, 4)
+        fields.extend(struct.pack("<I", len(path)) + path + b"\x00")
+        cls._dbus_pad(fields, 8)
+        member = b"NameAcquired"
+        fields.extend(bytes([3, 1, ord("s"), 0]))
+        cls._dbus_pad(fields, 4)
+        fields.extend(struct.pack("<I", len(member)) + member + b"\x00")
+        body = struct.pack("<I", 4) + b":1.9\x00"
+        header = bytearray(struct.pack("<BBBBIII", ord("l"), 4, 0, 1, len(body), serial, len(fields)))
+        header.extend(fields)
+        cls._dbus_pad(header, 8)
+        header.extend(body)
+        return bytes(header)
+
+    @staticmethod
+    def _dbus_lipc_body(status: int, value: str) -> bytes:
+        raw = value.encode("utf-8")
+        return struct.pack("<II", status, len(raw)) + raw + b"\x00"
+
+    @staticmethod
+    def _dbus_recv_exact(conn: socket.socket, n: int) -> bytes:
+        chunks = bytearray()
+        while len(chunks) < n:
+            part = conn.recv(n - len(chunks))
+            if not part:
+                raise EOFError
+            chunks.extend(part)
+        return bytes(chunks)
+
+    @classmethod
+    def _dbus_parse_call(cls, conn: socket.socket):
+        hdr = cls._dbus_recv_exact(conn, 16)
+        endian, msg_type, _flags, version, body_len, serial, fields_len = struct.unpack("<BBBBIII", hdr)
+        assert endian == ord("l") and msg_type == 1 and version == 1
+        padded_fields = (fields_len + 7) & ~7
+        payload = cls._dbus_recv_exact(conn, padded_fields + body_len)
+        fields = payload[:fields_len]
+        pos = 0
+        parsed = {}
+        while pos < fields_len:
+            pos = (pos + 7) & ~7
+            if pos >= fields_len:
+                break
+            code = fields[pos]
+            sig_len = fields[pos + 1]
+            sig = fields[pos + 2 : pos + 2 + sig_len].decode("ascii")
+            pos += 3 + sig_len
+            if sig in ("s", "o"):
+                pos = (pos + 3) & ~3
+                slen = struct.unpack_from("<I", fields, pos)[0]
+                pos += 4
+                parsed[code] = fields[pos : pos + slen].decode("utf-8")
+                pos += slen + 1
+            else:
+                raise AssertionError(f"Unexpected header field signature: {sig}")
+        return serial, parsed.get(6, ""), parsed.get(3, "")
+
+    def start_mock_dbus_server(self, handler):
+        sock_dir = Path(tempfile.mkdtemp(prefix="wrdbus-", dir="/tmp"))
+        self.addCleanup(shutil.rmtree, sock_dir, True)
+        sock_path = sock_dir / "bus"
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(sock_path))
+        srv.listen(4)
+        srv.settimeout(5.0)
+        received = []
+        errors = []
+
+        def worker():
+            try:
+                conn, _ = srv.accept()
+                conn.settimeout(5.0)
+                with conn:
+                    # Read SASL NUL + AUTH EXTERNAL <hex>\r\n
+                    nul = self._dbus_recv_exact(conn, 1)
+                    assert nul == b"\x00"
+                    line = bytearray()
+                    while not line.endswith(b"\r\n"):
+                        line.extend(self._dbus_recv_exact(conn, 1))
+                    expected_hex = str(os.geteuid()).encode("ascii").hex().encode("ascii")
+                    assert line == b"AUTH EXTERNAL " + expected_hex + b"\r\n", line
+                    conn.sendall(b"OK 0123456789abcdef\r\n")
+                    begin = bytearray()
+                    while not begin.endswith(b"\r\n"):
+                        begin.extend(self._dbus_recv_exact(conn, 1))
+                    assert begin == b"BEGIN\r\n", begin
+                    handler(conn, received)
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                srv.close()
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        return sock_path, received, errors, thread
+
+    def test_direct_dbus_pipelined_startup_snapshot_handles_signals_and_reordered_replies(self):
+        proc_dir = self.case_dir / "proc"
+        proc_dir.mkdir()
+        self.add_proc(proc_dir, 4201, "awesome", "S")
+        self.add_event(0, "3", "0", "gpio-keys")
+        self.add_event(2, "8", "1000000", "bma4xy_feature")
+        self.fb_seq.write_text("3\n3\n")
+
+        def handle(conn, received):
+            # Batch 1: Hello + blanket:load + winmgr:epdcMode + powerd:state pipelined together
+            batch1 = [self._dbus_parse_call(conn) for _ in range(4)]
+            received.append([(d, m) for _s, d, m in batch1])
+            s_hello, s_blanket, s_epdc, s_power = [item[0] for item in batch1]
+            # Interleave a NameAcquired signal and return Batch 1 replies out of order
+            out = bytearray()
+            out.extend(self._dbus_encode_signal(100))
+            out.extend(self._dbus_encode_reply(2, 101, s_power, self._dbus_lipc_body(0, "active"), "us"))
+            out.extend(self._dbus_encode_reply(2, 102, s_hello, struct.pack("<I", 4) + b":1.9\x00", "s"))
+            out.extend(self._dbus_encode_reply(2, 103, s_epdc, self._dbus_lipc_body(0, "Y8INV"), "us"))
+            out.extend(self._dbus_encode_reply(2, 104, s_blanket, self._dbus_lipc_body(0, "screensaver usb"), "us"))
+            conn.sendall(out)
+
+            # Accelerometer #1, Accelerometer #2, Power #2
+            for idx, reply_val in enumerate(["U", "U", "active"], start=200):
+                serial, dest, member = self._dbus_parse_call(conn)
+                received.append((dest, member))
+                conn.sendall(self._dbus_encode_reply(2, idx, serial, self._dbus_lipc_body(0, reply_val), "us"))
+
+        sock_path, received, errors, thread = self.start_mock_dbus_server(handle)
+        result = self.run_calibrator(
+            args=["--startup-snapshot", "--device", "scribe", "--with-cover-sleep", "--with-native-theme"],
+            WEREAD_TEST_DBUS_SOCKET=str(sock_path),
+            WEREAD_TEST_PROC_ROOT=str(proc_dir),
+        )
+        thread.join(timeout=5.0)
+        self.assertEqual(errors, [])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout.decode(),
+            "wm_state=running\nwm_pids=4201\ncover_sleep=1\nepdc=Y8INV\nportrait=U:3\n",
+        )
+        # Mock liblipc must not have been touched at all on the direct D-Bus fast path.
+        self.assertEqual(self.lipc_records(), [])
+        self.assertEqual(
+            received,
+            [
+                [
+                    ("org.freedesktop.DBus", "Hello"),
+                    ("com.lab126.blanket", "getloadStr"),
+                    ("com.lab126.winmgr", "getepdcModeStr"),
+                    ("com.lab126.powerd", "getstateStr"),
+                ],
+                ("com.lab126.winmgr", "getaccelerometerStr"),
+                ("com.lab126.winmgr", "getaccelerometerStr"),
+                ("com.lab126.powerd", "getstateStr"),
+            ],
+        )
+
+    def test_direct_dbus_rejects_oversized_and_error_replies_without_hanging(self):
+        proc_dir = self.case_dir / "proc"
+        proc_dir.mkdir()
+        self.add_proc(proc_dir, 4201, "awesome", "S")
+
+        def handle(conn, _received):
+            batch1 = [self._dbus_parse_call(conn) for _ in range(4)]
+            s_hello, s_blanket, s_epdc, s_power = [item[0] for item in batch1]
+            out = bytearray()
+            out.extend(self._dbus_encode_reply(2, 100, s_hello, struct.pack("<I", 4) + b":1.9\x00", "s"))
+            # Oversized (>8 KiB) reply for blanket:load must be drained and rejected cleanly.
+            out.extend(self._dbus_encode_reply(2, 101, s_blanket, self._dbus_lipc_body(0, "x" * 10000), "us"))
+            # D-Bus ERROR reply for epdcMode
+            out.extend(self._dbus_encode_reply(3, 102, s_epdc, struct.pack("<I", 4) + b"fail\x00", "s"))
+            # Non-zero LIPC status (2 = no such property) for powerd:state
+            out.extend(self._dbus_encode_reply(2, 103, s_power, self._dbus_lipc_body(2, ""), "us"))
+            conn.sendall(out)
+
+        sock_path, _received, errors, thread = self.start_mock_dbus_server(handle)
+        result = self.run_calibrator(
+            args=["--startup-snapshot", "--device", "scribe", "--with-cover-sleep", "--with-native-theme"],
+            WEREAD_TEST_DBUS_SOCKET=str(sock_path),
+            WEREAD_TEST_PROC_ROOT=str(proc_dir),
+        )
+        thread.join(timeout=5.0)
+        self.assertEqual(errors, [])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout.decode(),
+            "wm_state=running\nwm_pids=4201\ncover_sleep=0\nepdc=unavailable\nportrait=unavailable\n",
+        )
+        self.assertEqual(self.lipc_records(), [])
 
 
 if __name__ == "__main__":
