@@ -270,15 +270,44 @@ pub(super) fn draw_texture_line(
                 }
             }
             TexturePixelFormat::AlphaMap => {
-                for pix in line_buffer {
-                    let pos = pos(1).0;
-                    let c = PremultipliedRgbaColor::premultiply(Color::from_argb_u8(
-                        ((data[pos] as u16 * alpha as u16) / 255) as u8,
-                        color.red(),
-                        color.green(),
-                        color.blue(),
-                    ));
-                    pix.blend(c);
+                let r = color.red();
+                let g = color.green();
+                let b = color.blue();
+                if alpha == 0xff {
+                    let opaque = TargetPixel::from_rgb(r, g, b);
+                    for pix in line_buffer {
+                        let pos = pos(1).0;
+                        let cov = data[pos];
+                        if cov == 0 {
+                            continue;
+                        }
+                        if cov == 0xff {
+                            *pix = opaque;
+                        } else {
+                            let c = PremultipliedRgbaColor::premultiply(Color::from_argb_u8(
+                                cov, r, g, b,
+                            ));
+                            pix.blend(c);
+                        }
+                    }
+                } else if alpha != 0 {
+                    let a_u32 = alpha as u32;
+                    for pix in line_buffer {
+                        let pos = pos(1).0;
+                        let cov = data[pos];
+                        if cov == 0 {
+                            continue;
+                        }
+                        let t = cov as u32 * a_u32;
+                        let eff_a = ((t + 1 + (t >> 8)) >> 8) as u8;
+                        if eff_a == 0 {
+                            continue;
+                        }
+                        let c = PremultipliedRgbaColor::premultiply(Color::from_argb_u8(
+                            eff_a, r, g, b,
+                        ));
+                        pix.blend(c);
+                    }
                 }
             }
             TexturePixelFormat::SignedDistanceField => {
@@ -824,13 +853,17 @@ impl From<Color> for PremultipliedRgbaColor {
 
 impl PremultipliedRgbaColor {
     /// Convert a non premultiplied color to a premultiplied one
+    #[inline(always)]
     fn premultiply(col: Color) -> Self {
-        let a = col.alpha() as u16;
+        let a = col.alpha() as u32;
+        let tr = col.red() as u32 * a;
+        let tg = col.green() as u32 * a;
+        let tb = col.blue() as u32 * a;
         Self {
             alpha: col.alpha(),
-            red: (col.red() as u16 * a / 255) as u8,
-            green: (col.green() as u16 * a / 255) as u8,
-            blue: (col.blue() as u16 * a / 255) as u8,
+            red: ((tr + 1 + (tr >> 8)) >> 8) as u8,
+            green: ((tg + 1 + (tg >> 8)) >> 8) as u8,
+            blue: ((tb + 1 + (tb >> 8)) >> 8) as u8,
         }
     }
 }

@@ -21,3 +21,8 @@ choice or dependency upgrade is made.
 4. **Bounded incremental glyph pre-warming (`fonts/vectorfont.rs`, `lib.rs`)**:
    Exposes `SoftwareRenderer::prewarm_text_glyphs` so the reader can rasterize a
    bounded number of uncached glyphs for the upcoming page during idle ticks.
+5. **Division-free premultiply and AlphaMap glyph fast path (`draw_functions.rs`)**:
+   Replaces `/ 255` integer division in `PremultipliedRgbaColor::premultiply`
+   with the bit-exact `(t + 1 + (t >> 8)) >> 8` identity, skips zero-coverage
+   pixels in `TexturePixelFormat::AlphaMap`, and stores solid `0xff` glyph
+   interior pixels directly when `alpha == 0xff`.

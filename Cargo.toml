@@ -25,6 +25,7 @@ trial-library-frame = []
 bundled-font-preflight = ["dep:anyhow", "dep:owned_ttf_parser", "dep:sha2"]
 startup-orientation-reuse = ["slint-backend-kindle?/startup-orientation-reuse"]
 startup-orientation-reconcile = ["startup-orientation-reuse", "slint-backend-kindle?/startup-orientation-reconcile"]
+startup-draw-diagnostics = ["slint-backend-kindle?/startup-draw-diagnostics"]
 
 [dependencies]
 anyhow = "1"
@@ -76,7 +77,7 @@ skrifa = { version = "=0.42.1", default-features = false }
 
 [profile.release]
 opt-level = "z"
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = true
 
@@ -113,6 +114,24 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.read-fonts]
+opt-level = 3
+
+[profile.release.package.fontique]
+opt-level = 3
+
+[profile.release.package.icu_properties]
+opt-level = 3
+
+[profile.release.package.icu_normalizer]
+opt-level = 3
+
+[profile.release.package.icu_segmenter]
+opt-level = 3
+
+[profile.release.package.libsqlite3-sys]
+opt-level = 3
+
+[profile.release.package.serde_json]
 opt-level = 3
 
 [profile.release.package.kindle-text-layout]

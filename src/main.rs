@@ -738,6 +738,45 @@ fn run(arguments: Arguments) -> Result<()> {
                 weread::diagnostic!("Frame post-present failed: {error:#}");
             }
         });
+        if std::env::var("WEREAD_PERF_OBSERVER").ok().as_deref() == Some("1") {
+            struct StderrPerfObserver;
+            impl slint_backend_kindle::FrameObserver for StderrPerfObserver {
+                fn wants_completion_wait(&self) -> bool {
+                    true
+                }
+                fn on_frame_submitted(&mut self, ev: slint_backend_kindle::FrameSubmissionEvent) {
+                    let mut ru = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+                    let (minflt, majflt, nvcsw, nivcsw) =
+                        if unsafe { libc::getrusage(libc::RUSAGE_THREAD, ru.as_mut_ptr()) } == 0 {
+                            let ru = unsafe { ru.assume_init() };
+                            (ru.ru_minflt, ru.ru_majflt, ru.ru_nvcsw, ru.ru_nivcsw)
+                        } else {
+                            (0, 0, 0, 0)
+                        };
+                    eprintln!(
+                        "WEREAD_FRAME_SUBMIT seq={} direct={} full={} flash={} wave={:?} render_ns={} submit_ns={} minflt={} majflt={} nvcsw={} nivcsw={}",
+                        ev.sequence,
+                        ev.is_direct_gray,
+                        ev.is_full_refresh,
+                        ev.flashing,
+                        ev.waveform,
+                        ev.rendered_monotonic_ns,
+                        ev.submitted_monotonic_ns,
+                        minflt,
+                        majflt,
+                        nvcsw,
+                        nivcsw,
+                    );
+                }
+                fn on_frame_completed(&mut self, ev: slint_backend_kindle::FrameCompletionEvent) {
+                    eprintln!(
+                        "WEREAD_FRAME_COMPLETE seq={} complete_ns={}",
+                        ev.sequence, ev.completed_monotonic_ns,
+                    );
+                }
+            }
+            backend.set_unified_frame_observer(StderrPerfObserver);
+        }
     }
     #[cfg(all(feature = "kindle", target_os = "linux"))]
     if let (Some(backend), Some(request)) = (_kindle_backend.as_ref(), frame_request) {
@@ -831,10 +870,35 @@ fn run(arguments: Arguments) -> Result<()> {
                 }
             }
             let elapsed = started.elapsed();
+            let perf_observer_on =
+                std::env::var("WEREAD_PERF_OBSERVER").ok().as_deref() == Some("1");
             while let Some(action) = actions.get(next_action) {
                 if elapsed < Duration::from_millis(action.at_ms) {
                     break;
                 }
+                #[cfg(all(feature = "kindle", target_os = "linux"))]
+                if perf_observer_on {
+                    let mut ts = std::mem::MaybeUninit::<libc::timespec>::zeroed();
+                    let ns = if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, ts.as_mut_ptr()) }
+                        == 0
+                    {
+                        let ts = unsafe { ts.assume_init() };
+                        (ts.tv_sec as u64)
+                            .saturating_mul(1_000_000_000)
+                            .saturating_add(ts.tv_nsec as u64)
+                    } else {
+                        0
+                    };
+                    eprintln!(
+                        "WEREAD_ACTION_BEGIN ns={} section={} action={} value={}",
+                        ns,
+                        action.section,
+                        action.action,
+                        action.value,
+                    );
+                }
+                #[cfg(not(all(feature = "kindle", target_os = "linux")))]
+                let _ = perf_observer_on;
                 let result = if action.section == "pointer" {
                     // Pointer dispatch can synchronously invoke application callbacks.
                     dispatch_pointer(ui.window(), &action.action, &action.value)
