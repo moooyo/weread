@@ -27,7 +27,7 @@ fn bundled_dictionary() -> &'static kindle_ime::Dictionary {
     static DICTIONARY: OnceLock<kindle_ime::Dictionary> = OnceLock::new();
     DICTIONARY.get_or_init(|| {
         let raw = std::str::from_utf8(kindle_fonts::cold_deferred_bytes!(
-            "../assets/pinyin/dictionary.tsv"
+            "../third_party/kindle-dev-kit/assets/pinyin/dictionary.tsv"
         ))
         .expect("Bundled pinyin dictionary is valid UTF-8");
         kindle_ime::Dictionary::from_tsv(raw)
