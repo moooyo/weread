@@ -5,31 +5,36 @@ set -eu
 
 SCRIPT_DIR=$(CDPATH= cd "$(dirname "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd "$SCRIPT_DIR/.." && pwd)
-TARGET=armv7-unknown-linux-musleabihf
+# shellcheck source=third_party/kindle-dev-kit/sh/kindle-cross-build-lib.sh
+. "$REPO_ROOT/third_party/kindle-dev-kit/sh/kindle-cross-build-lib.sh"
+
+TARGET=$KINDLE_RUST_TARGET
 CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$REPO_ROOT/target}
-CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-12}
+CARGO_BUILD_JOBS=$(kindle_cargo_build_jobs)
 X11_HEADER_ROOT=${X11_HEADER_ROOT:-/usr/include}
 STAGING_ROOT=$REPO_ROOT/dist/kindle
 STAGED_APP=$STAGING_ROOT/weread/app
 
-command -v cargo >/dev/null 2>&1 || { printf '%s\n' 'Rust Cargo is required.' >&2; exit 1; }
-command -v zig >/dev/null 2>&1 || { printf '%s\n' 'Zig is required by cargo-zigbuild.' >&2; exit 1; }
+kindle_require_cmd cargo 'Rust Cargo is required'
+ZIG_BIN=$(kindle_find_zig)
 
 export CARGO_TARGET_DIR CARGO_BUILD_JOBS
 cd "$REPO_ROOT"
-cargo zigbuild --locked --release --no-default-features --features kindle,bundled-font-preflight,startup-orientation-reconcile --target "$TARGET"
+RODATA_BUCKETS_LD=$REPO_ROOT/third_party/kindle-dev-kit/linker/kindle-rodata-buckets.ld
+RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-Wl,-T,$RODATA_BUCKETS_LD" \
+    cargo zigbuild --locked --release --no-default-features --features kindle,bundled-font-preflight,startup-orientation-reconcile --target "$TARGET"
 # The existing Kindle X11 runtime stays in an independent glibc process.
 # The main application remains a static musl executable.
 if [ -r "$X11_HEADER_ROOT/X11/Xlib.h" ] && [ -r "$X11_HEADER_ROOT/X11/Xutil.h" ]; then
-    zig cc -target arm-linux-gnueabihf.2.17 -std=c11 -Wall -Wextra -Werror -O2 -s \
+    "$ZIG_BIN" cc -target arm-linux-gnueabihf.2.17 -std=c11 -Wall -Wextra -Werror -O2 -s \
         -idirafter "$X11_HEADER_ROOT" "$REPO_ROOT/packaging/kindle/frame_guard.c" -ldl \
         -o "$CARGO_TARGET_DIR/$TARGET/release/weread-frame-guard"
 else
-    zig cc -target arm-linux-gnueabihf.2.17 -std=c11 -Wall -Wextra -Werror -O2 -s \
+    "$ZIG_BIN" cc -target arm-linux-gnueabihf.2.17 -std=c11 -Wall -Wextra -Werror -O2 -s \
         "$REPO_ROOT/packaging/kindle/frame_guard.c" -ldl \
         -o "$CARGO_TARGET_DIR/$TARGET/release/weread-frame-guard"
 fi
-zig cc -target arm-linux-gnueabihf.2.4 -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-abi=hard \
+"$ZIG_BIN" cc -target arm-linux-gnueabihf.2.4 -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-abi=hard \
     -std=c11 -O2 -Wall -Wextra -Werror -fstack-protector-strong -fPIE -pie \
     -Wl,-z,relro,-z,now -s \
     -I "$REPO_ROOT/third_party/kindle-dev-kit/c/dbus_lipc" \
@@ -39,7 +44,7 @@ zig cc -target arm-linux-gnueabihf.2.4 -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-a
     "$REPO_ROOT/third_party/kindle-dev-kit/c/native_query/kindle_native_query.c" \
     "$REPO_ROOT/third_party/kindle-dev-kit/c/native_query/kindle_evdev_probe.c" -ldl \
     -o "$CARGO_TARGET_DIR/$TARGET/release/weread-native-query"
-zig cc -target arm-linux-musleabihf -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-abi=hard \
+"$ZIG_BIN" cc -target arm-linux-musleabihf -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-abi=hard \
     -static -Os -std=c11 -Wall -Wextra -Werror -pthread -s \
     -I "$REPO_ROOT/third_party/kindle-dev-kit/c/hot_pages" \
     "$REPO_ROOT/packaging/kindle/weread_launcher.c" \
@@ -49,10 +54,10 @@ zig cc -target arm-linux-musleabihf -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-abi=
 mkdir -p "$STAGED_APP/config" "$STAGED_APP/licenses/fonts" "$STAGED_APP/licenses/pinyin" "$STAGED_APP/licenses/backend" "$STAGED_APP/licenses/zip" "$STAGED_APP/licenses/core" "$STAGED_APP/licenses/renderer" "$STAGED_APP/licenses/swash" "$STAGED_APP/licenses/zeno" "$STAGED_APP/licenses/kindle-dev-kit" "$STAGING_ROOT/documents"
 # Remove the retired helper if this build reuses an older staging directory.
 rm -f -- "$STAGED_APP/weread-wifi-helper"
-install -m 755 "$CARGO_TARGET_DIR/$TARGET/release/weread" "$STAGED_APP/weread"
-install -m 755 "$CARGO_TARGET_DIR/$TARGET/release/weread-launcher" "$STAGED_APP/weread-launcher"
-install -m 755 "$CARGO_TARGET_DIR/$TARGET/release/weread-frame-guard" "$STAGED_APP/weread-frame-guard"
-install -m 755 "$CARGO_TARGET_DIR/$TARGET/release/weread-native-query" "$STAGED_APP/weread-native-query"
+kindle_stage_binary "$CARGO_TARGET_DIR/$TARGET/release/weread" "$STAGED_APP/weread"
+kindle_stage_binary "$CARGO_TARGET_DIR/$TARGET/release/weread-launcher" "$STAGED_APP/weread-launcher"
+kindle_stage_binary "$CARGO_TARGET_DIR/$TARGET/release/weread-frame-guard" "$STAGED_APP/weread-frame-guard"
+kindle_stage_binary "$CARGO_TARGET_DIR/$TARGET/release/weread-native-query" "$STAGED_APP/weread-native-query"
 install -m 755 "$REPO_ROOT/packaging/kindle/launch.sh" "$STAGING_ROOT/weread/launch.sh"
 install -m 755 "$REPO_ROOT/packaging/kindle/document-launcher.sh" "$STAGING_ROOT/documents/weread.sh"
 install -m 644 "$REPO_ROOT/packaging/kindle/device-profile.example" "$STAGED_APP/config/device-profile.example"
