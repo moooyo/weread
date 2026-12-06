@@ -61,9 +61,13 @@ install -m 644 "$REPO_ROOT/packaging/kindle/manifest.draft.json" "$STAGED_APP/ma
 
 install -m 644 "$REPO_ROOT/THIRD_PARTY_NOTICES.md" "$STAGED_APP/THIRD_PARTY_NOTICES.md"
 install -m 644 "$REPO_ROOT/packaging/kindle/README.md" "$STAGED_APP/README.md"
-for notice in OFL.txt NotoSansCJK-LICENSE.txt NotoSerifCJK-LICENSE.txt NOTICES.txt manifest.json; do
+for notice in OFL.txt NOTICES.txt manifest.json; do
     install -m 644 "$REPO_ROOT/assets/fonts/$notice" "$STAGED_APP/licenses/fonts/$notice"
 done
+for notice in NotoSansCJK-LICENSE.txt NotoSerifCJK-LICENSE.txt; do
+    install -m 644 "$REPO_ROOT/third_party/kindle-dev-kit/assets/fonts/$notice" "$STAGED_APP/licenses/fonts/$notice"
+done
+install -m 644 "$REPO_ROOT/third_party/kindle-dev-kit/assets/pinyin/LICENSE-AOSP.txt" "$STAGED_APP/licenses/pinyin/LICENSE-AOSP.txt"
 for notice in "$REPO_ROOT/assets/pinyin/"*; do
     case "$notice" in
         *.txt|*.md|*/NOTICE|*/LICENSE|*/COPYING)

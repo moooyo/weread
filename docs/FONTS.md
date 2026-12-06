@@ -24,8 +24,8 @@ The original upstream license files are also preserved without modification:
 
 | Resource | Original file at the reviewed revision | Local copy | SHA-256 |
 | --- | --- | --- | --- |
-| Sans 2.004 | [Repository-root LICENSE](https://github.com/notofonts/noto-cjk/blob/523d033d6cb47f4a80c58a35753646f5c3608a78/LICENSE) | [NotoSansCJK-LICENSE.txt](../assets/fonts/NotoSansCJK-LICENSE.txt) | `6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2` |
-| Serif 2.003 | [Serif/LICENSE](https://github.com/notofonts/noto-cjk/blob/9b0f1436e455d902de067a2501422e5dc71ad16b/Serif/LICENSE) | [NotoSerifCJK-LICENSE.txt](../assets/fonts/NotoSerifCJK-LICENSE.txt) | `6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2` |
+| Sans 2.004 | [Repository-root LICENSE](https://github.com/notofonts/noto-cjk/blob/523d033d6cb47f4a80c58a35753646f5c3608a78/LICENSE) | [NotoSansCJK-LICENSE.txt](../third_party/kindle-dev-kit/assets/fonts/NotoSansCJK-LICENSE.txt) | `6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2` |
+| Serif 2.003 | [Serif/LICENSE](https://github.com/notofonts/noto-cjk/blob/9b0f1436e455d902de067a2501422e5dc71ad16b/Serif/LICENSE) | [NotoSerifCJK-LICENSE.txt](../third_party/kindle-dev-kit/assets/fonts/NotoSerifCJK-LICENSE.txt) | `6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2` |
 
 Both pinned files contain OFL's general Reserved Font Name definition and condition 3. Neither file declares a specific Reserved Font Name. Remote inspection of all seven original SC faces' name-table copyright, trademark, and license entries and CFF Notice fields found Adobe copyright notices and the statement `Noto is a trademark of Google Inc.`, with no additional Reserved Font Name declaration in those inspected locations. The original, exact font notices are reproduced in [NOTICES.txt](../assets/fonts/NOTICES.txt), including the missing space in the upstream Sans Medium CFF Notice. The original four compressed resources and all three existing license files retain their recorded bytes.
 

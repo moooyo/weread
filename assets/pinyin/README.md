@@ -1,9 +1,11 @@
 # Offline Pinyin Dictionary
 
-`dictionary.tsv` is a normalized derivative of the Android Open Source Project
-PinyinIME dictionary. It contains all 65,105 source character readings and phrases for
-offline candidate lookup. This is input-method data, not a book archive or an
-upstream WeRead API response.
+`third_party/kindle-dev-kit/assets/pinyin/dictionary.tsv` is a normalized
+derivative of the Android Open Source Project PinyinIME dictionary. It contains
+all 65,105 source character readings and phrases for offline candidate lookup.
+This directory retains the local packaging documentation bundled into packages.
+This is input-method data, not a book archive or an upstream WeRead API
+response.
 
 The generated set contains 17,037 single-character readings and 48,068 phrase
 readings. Its UTF-8 data occupies 1,327,401 bytes. Uncommon phrases may require
@@ -16,7 +18,9 @@ choosing their component characters rather than a whole-phrase candidate.
 - Source file: [`jni/data/rawdict_utf16_65105_freq.txt`](https://android.googlesource.com/platform/packages/inputmethods/PinyinIME/+/49aebad1c1cfbbcaa9288ffed5161e79e57c3679/jni/data/rawdict_utf16_65105_freq.txt).
 - Copyright: 2009, The Android Open Source Project.
 - License: Apache License, Version 2.0. The complete upstream NOTICE, including
-  its license text, is retained verbatim in `LICENSE-AOSP.txt`.
+  its license text, is retained verbatim in
+  `third_party/kindle-dev-kit/assets/pinyin/LICENSE-AOSP.txt` (bundled alongside
+  this file in `weread/app/licenses/pinyin/LICENSE-AOSP.txt`).
 
 The dictionary license applies to this bundled data. It does not choose the
 application's project license.
@@ -59,9 +63,9 @@ After obtaining the exact source revision above, run the following in the
 designated remote development environment:
 
 ```sh
-python3 assets/pinyin/generate_dictionary.py \
+python3 third_party/kindle-dev-kit/assets/pinyin/generate_dictionary.py \
   /path/to/PinyinIME/jni/data/rawdict_utf16_65105_freq.txt \
-  assets/pinyin/dictionary.tsv
+  third_party/kindle-dev-kit/assets/pinyin/dictionary.tsv
 ```
 
 Only the transformed dictionary and required notice are bundled. Android's

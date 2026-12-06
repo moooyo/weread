@@ -192,7 +192,7 @@ position remain pending physical acceptance together.
 ## Offline pinyin
 
 The dictionary contains all 65,105 AOSP PinyinIME source character readings and
-phrases, normalized into `assets/pinyin/dictionary.tsv`. Its precise upstream
+phrases, normalized into `third_party/kindle-dev-kit/assets/pinyin/dictionary.tsv`. Its precise upstream
 revision, data transformation, SHA-256 values, and Apache-2.0 notice are recorded
 in [the dictionary readme](../assets/pinyin/README.md). The dictionary's license
 does not select this application's project license.
