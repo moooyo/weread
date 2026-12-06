@@ -20,7 +20,7 @@ resolver = "3"
 [features]
 default = ["desktop"]
 desktop = ["slint/backend-winit", "slint/renderer-software"]
-kindle = ["dep:slint-backend-kindle", "slint-backend-kindle?/static-default-font"]
+kindle = ["dep:slint-backend-kindle", "slint-backend-kindle?/static-default-font", "kindle-imaging/c-neon"]
 trial-library-frame = []
 bundled-font-preflight = ["dep:anyhow", "dep:owned_ttf_parser", "dep:sha2"]
 startup-orientation-reuse = ["slint-backend-kindle?/startup-orientation-reuse"]
@@ -98,6 +98,21 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.kindle-imaging]
+opt-level = 3
+
+[profile.release.package.i-slint-core]
+opt-level = 2
+
+[profile.release.package.parley]
+opt-level = 3
+
+[profile.release.package.harfrust]
+opt-level = 3
+
+[profile.release.package.skrifa]
+opt-level = 3
+
+[profile.release.package.read-fonts]
 opt-level = 3
 
 [profile.release.package.kindle-text-layout]

@@ -525,6 +525,9 @@ fn run(arguments: Arguments) -> Result<()> {
     #[cfg(all(feature = "kindle", target_os = "linux"))]
     if let Some(backend) = _kindle_backend.as_ref() {
         let render_handle = backend.render_handle();
+        if let Some((vw, vh)) = platform.native_viewport_size() {
+            render_handle.preallocate_scene((vw as usize).saturating_mul(vh as usize), true);
+        }
         render_handle.configure_night_mode(if platform.allows_framebuffer_night_mode() {
             slint_backend_kindle::NightModeConfig::HardwareIfSupported
         } else {
