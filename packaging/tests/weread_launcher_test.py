@@ -15,8 +15,13 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 LAUNCHER_C = ROOT / "packaging/kindle/weread_launcher.c"
+SUPERVISOR_C = ROOT / "packaging/kindle/weread_supervisor.c"
 HOT_PAGES_DIR = ROOT / "third_party/kindle-dev-kit/c/hot_pages"
 HOT_PAGES_C = HOT_PAGES_DIR / "kindle_hot_pages.c"
+KIT_LAUNCHER_DIR = ROOT / "third_party/kindle-dev-kit/c/launcher"
+KIT_LAUNCHER_C = KIT_LAUNCHER_DIR / "kindle_launcher.c"
+KIT_DBUS_DIR = ROOT / "third_party/kindle-dev-kit/c/dbus_lipc"
+KIT_DBUS_C = KIT_DBUS_DIR / "kindle_dbus.c"
 
 
 def build_hot_pages(exe_path: Path, extents: list[tuple[int, int]], *, mtime_delta_sec: int = 0) -> bytes:
@@ -51,8 +56,15 @@ class WereadLauncherTests(unittest.TestCase):
                 "-pthread",
                 "-I",
                 str(HOT_PAGES_DIR),
+                "-I",
+                str(KIT_LAUNCHER_DIR),
+                "-I",
+                str(KIT_DBUS_DIR),
                 str(LAUNCHER_C),
+                str(SUPERVISOR_C),
                 str(HOT_PAGES_C),
+                str(KIT_LAUNCHER_C),
+                str(KIT_DBUS_C),
                 "-o",
                 str(cls.bin),
             ],

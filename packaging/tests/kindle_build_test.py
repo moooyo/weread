@@ -21,6 +21,9 @@ class KindleBuildTests(unittest.TestCase):
             build_script = fixture / "scripts/build-kindle.sh"
             build_script.parent.mkdir()
             shutil.copyfile(ROOT / "scripts/build-kindle.sh", build_script)
+            kit_lib = fixture / "third_party/kindle-dev-kit/sh/kindle-cross-build-lib.sh"
+            kit_lib.parent.mkdir(parents=True)
+            shutil.copyfile(ROOT / "third_party/kindle-dev-kit/sh/kindle-cross-build-lib.sh", kit_lib)
             headers = fixture / "X11"
             headers.mkdir()
             for header in ("Xlib.h", "Xutil.h"):

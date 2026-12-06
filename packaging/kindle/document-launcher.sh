@@ -10,4 +10,11 @@ export WEREAD_HOME
 # Explicit diagnostic arguments retain the supervisor's existing behavior.
 # Ordinary Library activation waits for its independent recovery worker.
 if [ "$#" -eq 0 ]; then set -- --library; fi
+if [ "${WEREAD_LAUNCHER_MODE:-native}" != "shell" ] && [ -x "$WEREAD_HOME/app/weread-launcher" ]; then
+    case "${1:-}" in
+        --library|--library-catalog-worker|--detached)
+            exec "$WEREAD_HOME/app/weread-launcher" "$@"
+            ;;
+    esac
+fi
 exec sh "$WEREAD_HOME/launch.sh" "$@"

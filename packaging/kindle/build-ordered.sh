@@ -63,6 +63,11 @@ zig cc -target arm-linux-gnueabihf.2.4 -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-a
 zig cc -target arm-linux-musleabihf -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-abi=hard \
     -static -Os -std=c11 -Wall -Wextra -Werror -pthread -s \
     -I "${WORK_DIR}/third_party/kindle-dev-kit/c/hot_pages" \
+    -I "${WORK_DIR}/third_party/kindle-dev-kit/c/launcher" \
+    -I "${WORK_DIR}/third_party/kindle-dev-kit/c/dbus_lipc" \
     "${WORK_DIR}/packaging/kindle/weread_launcher.c" \
+    "${WORK_DIR}/packaging/kindle/weread_supervisor.c" \
     "${WORK_DIR}/third_party/kindle-dev-kit/c/hot_pages/kindle_hot_pages.c" \
+    "${WORK_DIR}/third_party/kindle-dev-kit/c/launcher/kindle_launcher.c" \
+    "${WORK_DIR}/third_party/kindle-dev-kit/c/dbus_lipc/kindle_dbus.c" \
     -o "${WORK_DIR}/target/${TARGET}/release/weread-launcher"

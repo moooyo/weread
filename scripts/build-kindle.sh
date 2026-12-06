@@ -47,8 +47,13 @@ fi
 "$ZIG_BIN" cc -target arm-linux-musleabihf -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-abi=hard \
     -static -Os -std=c11 -Wall -Wextra -Werror -pthread -s \
     -I "$REPO_ROOT/third_party/kindle-dev-kit/c/hot_pages" \
+    -I "$REPO_ROOT/third_party/kindle-dev-kit/c/launcher" \
+    -I "$REPO_ROOT/third_party/kindle-dev-kit/c/dbus_lipc" \
     "$REPO_ROOT/packaging/kindle/weread_launcher.c" \
+    "$REPO_ROOT/packaging/kindle/weread_supervisor.c" \
     "$REPO_ROOT/third_party/kindle-dev-kit/c/hot_pages/kindle_hot_pages.c" \
+    "$REPO_ROOT/third_party/kindle-dev-kit/c/launcher/kindle_launcher.c" \
+    "$REPO_ROOT/third_party/kindle-dev-kit/c/dbus_lipc/kindle_dbus.c" \
     -o "$CARGO_TARGET_DIR/$TARGET/release/weread-launcher"
 
 mkdir -p "$STAGED_APP/config" "$STAGED_APP/licenses/fonts" "$STAGED_APP/licenses/pinyin" "$STAGED_APP/licenses/backend" "$STAGED_APP/licenses/zip" "$STAGED_APP/licenses/core" "$STAGED_APP/licenses/renderer" "$STAGED_APP/licenses/swash" "$STAGED_APP/licenses/zeno" "$STAGED_APP/licenses/kindle-dev-kit" "$STAGING_ROOT/documents"
