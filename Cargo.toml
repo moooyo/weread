@@ -39,7 +39,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 kindle-fonts = { path = "third_party/kindle-dev-kit/crates/kindle-fonts" }
 kindle-hot-pages = { path = "third_party/kindle-dev-kit/crates/kindle-hot-pages" }
 kindle-hw = { path = "third_party/kindle-dev-kit/crates/kindle-hw" }
-kindle-imaging = { path = "third_party/kindle-dev-kit/crates/kindle-imaging" }
+kindle-imaging = { path = "third_party/kindle-dev-kit/crates/kindle-imaging", features = ["jpeg-luma"] }
 kindle-ime = { path = "third_party/kindle-dev-kit/crates/kindle-ime" }
 kindle-text-layout = { path = "third_party/kindle-dev-kit/crates/kindle-text-layout" }
 libc = "0.2"
@@ -146,6 +146,9 @@ opt-level = 3
 [profile.release.package.zune-jpeg]
 opt-level = 3
 
+[profile.release.package.zune-core]
+opt-level = 3
+
 [profile.release.package.gif]
 opt-level = 3
 
@@ -170,3 +173,4 @@ i-slint-core = { path = "vendor/i-slint-core" }
 i-slint-renderer-software = { path = "third_party/kindle-dev-kit/vendor/i-slint-renderer-software" }
 swash = { path = "vendor/swash" }
 zeno = { path = "vendor/zeno" }
+zune-jpeg = { path = "third_party/kindle-dev-kit/vendor/zune-jpeg" }

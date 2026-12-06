@@ -21,7 +21,7 @@ ZIG_BIN=$(kindle_find_zig)
 export CARGO_TARGET_DIR CARGO_BUILD_JOBS
 cd "$REPO_ROOT"
 RODATA_BUCKETS_LD=$REPO_ROOT/third_party/kindle-dev-kit/linker/kindle-rodata-buckets.ld
-RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-Wl,-T,$RODATA_BUCKETS_LD" \
+RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-feature=+neon -C link-arg=-Wl,-T,$RODATA_BUCKETS_LD" \
     cargo zigbuild --locked --release --no-default-features --features kindle,bundled-font-preflight,startup-orientation-reconcile --target "$TARGET"
 # The existing Kindle X11 runtime stays in an independent glibc process.
 # The main application remains a static musl executable.

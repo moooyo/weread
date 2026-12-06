@@ -2630,19 +2630,27 @@ impl FileCache {
             "cover download exceeds size limit"
         );
         check_preparation_cancelled(cancelled)?;
-        let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(8192);
-        limits.max_image_height = Some(8192);
-        limits.max_alloc = Some(64 * 1024 * 1024);
-        reader.limits(limits);
-        let decoded = reader.decode().context("decode upstream cover")?;
+        let decoded = if let Some((w, h, pixels)) =
+            kindle_imaging::decode_jpeg_direct_luma(bytes, 8192, 8192, 64 * 1024 * 1024)
+                .context("decode upstream cover")?
+        {
+            let gray = image::GrayImage::from_raw(w, h, pixels)
+                .context("build direct-luma cover image")?;
+            image::DynamicImage::ImageLuma8(gray)
+        } else {
+            let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(8192);
+            limits.max_image_height = Some(8192);
+            limits.max_alloc = Some(64 * 1024 * 1024);
+            reader.limits(limits);
+            reader.decode().context("decode upstream cover")?
+        };
         check_preparation_cancelled(cancelled)?;
         let thumbnail = decoded.thumbnail(width, height);
         drop(decoded);
         check_preparation_cancelled(cancelled)?;
-        let mut grayscale = thumbnail.to_luma8();
-        drop(thumbnail);
+        let mut grayscale = thumbnail.into_luma8();
         for row in grayscale.rows_mut() {
             check_preparation_cancelled(cancelled)?;
             for pixel in row {
@@ -2711,31 +2719,43 @@ impl FileCache {
             "canonical image download exceeds size limit"
         );
         check_preparation_cancelled(cancelled)?;
-        let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(8192);
-        limits.max_image_height = Some(8192);
-        limits.max_alloc = Some(64 * 1024 * 1024);
-        reader.limits(limits);
-        let decoded = reader.decode().context("decode canonical image")?;
-        check_preparation_cancelled(cancelled)?;
-        let thumbnail = decoded.thumbnail(width, height);
-        drop(decoded);
-        check_preparation_cancelled(cancelled)?;
-        let mut rgba = thumbnail.into_rgba8();
-        for row in rgba.rows_mut() {
+        let grayscale = if let Some((w, h, pixels)) =
+            kindle_imaging::decode_jpeg_direct_luma(bytes, 8192, 8192, 64 * 1024 * 1024)
+                .context("decode canonical image")?
+        {
             check_preparation_cancelled(cancelled)?;
-            for pixel in row {
-                let alpha = u32::from(pixel[3]);
-                for channel in &mut pixel.0[..3] {
-                    *channel =
-                        ((u32::from(*channel) * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
+            let gray = image::GrayImage::from_raw(w, h, pixels)
+                .context("build direct-luma canonical image")?;
+            image::DynamicImage::ImageLuma8(gray)
+                .thumbnail(width, height)
+                .into_luma8()
+        } else {
+            let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(8192);
+            limits.max_image_height = Some(8192);
+            limits.max_alloc = Some(64 * 1024 * 1024);
+            reader.limits(limits);
+            let decoded = reader.decode().context("decode canonical image")?;
+            check_preparation_cancelled(cancelled)?;
+            let thumbnail = decoded.thumbnail(width, height);
+            drop(decoded);
+            check_preparation_cancelled(cancelled)?;
+            let mut rgba = thumbnail.into_rgba8();
+            for row in rgba.rows_mut() {
+                check_preparation_cancelled(cancelled)?;
+                for pixel in row {
+                    let alpha = u32::from(pixel[3]);
+                    for channel in &mut pixel.0[..3] {
+                        *channel =
+                            ((u32::from(*channel) * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
+                    }
+                    pixel[3] = 255;
                 }
-                pixel[3] = 255;
             }
-        }
-        check_preparation_cancelled(cancelled)?;
-        let grayscale = image::DynamicImage::ImageRgba8(rgba).into_luma8();
+            check_preparation_cancelled(cancelled)?;
+            image::DynamicImage::ImageRgba8(rgba).into_luma8()
+        };
         encode_prepared_png(grayscale, cancelled)
     }
 

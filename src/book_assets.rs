@@ -3138,29 +3138,44 @@ fn prepare_asset(asset: &ImageAsset) -> Result<PreparedAsset> {
         width > 0 && height > 0 && u64::from(width) * u64::from(height) <= MAX_IMAGE_PIXELS,
         "chapter image exceeds the 16 megapixel limit"
     );
-    let mut reader = image::ImageReader::new(Cursor::new(&asset.bytes)).with_guessed_format()?;
-    reader.limits(limits);
-    let decoded = reader.decode().context("decode chapter image")?;
-    let rendered = if width <= OUTPUT_WIDTH && height <= OUTPUT_HEIGHT {
-        decoded
-    } else {
-        decoded.thumbnail(OUTPUT_WIDTH, OUTPUT_HEIGHT)
-    };
-    let mut rgba = rendered.into_rgba8();
-    for pixel in rgba.pixels_mut() {
-        let alpha = u32::from(pixel[3]);
-        for channel in &mut pixel.0[..3] {
-            *channel = ((u32::from(*channel) * alpha
-                + u32::from(OUTPUT_ALPHA_BACKGROUND) * (255 - alpha)
-                + 127)
-                / 255) as u8;
-        }
-        pixel[3] = 255;
-    }
     // Display processing belongs to a later, geometry-bound presentation.
     // Keeping Gray8 here prevents a software or Off choice from destroying
     // source luminance needed by a subsequent hardware-Y4 presentation.
-    let grayscale = image::DynamicImage::ImageRgba8(rgba).into_luma8();
+    let grayscale = if let Some((jw, jh, pixels)) =
+        kindle_imaging::decode_jpeg_direct_luma(&asset.bytes, 8192, 8192, 64 * 1024 * 1024)
+            .context("decode chapter image")?
+    {
+        let gray = image::GrayImage::from_raw(jw, jh, pixels)
+            .context("build direct-luma chapter image")?;
+        if jw <= OUTPUT_WIDTH && jh <= OUTPUT_HEIGHT {
+            gray
+        } else {
+            image::DynamicImage::ImageLuma8(gray)
+                .thumbnail(OUTPUT_WIDTH, OUTPUT_HEIGHT)
+                .into_luma8()
+        }
+    } else {
+        let mut reader = image::ImageReader::new(Cursor::new(&asset.bytes)).with_guessed_format()?;
+        reader.limits(limits);
+        let decoded = reader.decode().context("decode chapter image")?;
+        let rendered = if width <= OUTPUT_WIDTH && height <= OUTPUT_HEIGHT {
+            decoded
+        } else {
+            decoded.thumbnail(OUTPUT_WIDTH, OUTPUT_HEIGHT)
+        };
+        let mut rgba = rendered.into_rgba8();
+        for pixel in rgba.pixels_mut() {
+            let alpha = u32::from(pixel[3]);
+            for channel in &mut pixel.0[..3] {
+                *channel = ((u32::from(*channel) * alpha
+                    + u32::from(OUTPUT_ALPHA_BACKGROUND) * (255 - alpha)
+                    + 127)
+                    / 255) as u8;
+            }
+            pixel[3] = 255;
+        }
+        image::DynamicImage::ImageRgba8(rgba).into_luma8()
+    };
     let (width, height) = grayscale.dimensions();
     validate_output_dimensions(width, height)?;
     let mut encoded = Cursor::new(Vec::new());
