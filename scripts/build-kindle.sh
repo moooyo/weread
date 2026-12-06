@@ -11,9 +11,40 @@ REPO_ROOT=$(CDPATH= cd "$SCRIPT_DIR/.." && pwd)
 TARGET=$KINDLE_RUST_TARGET
 CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$REPO_ROOT/target}
 CARGO_BUILD_JOBS=$(kindle_cargo_build_jobs)
+CARGO_PROFILE=${KINDLE_CARGO_PROFILE:-release}
 X11_HEADER_ROOT=${X11_HEADER_ROOT:-/usr/include}
 STAGING_ROOT=$REPO_ROOT/dist/kindle
 STAGED_APP=$STAGING_ROOT/weread/app
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --release-fast)
+            CARGO_PROFILE=release-fast
+            shift
+            ;;
+        --profile)
+            [ $# -ge 2 ] || { printf 'Usage: %s [--release-fast | --profile release|release-fast]\n' "$0" >&2; exit 64; }
+            CARGO_PROFILE=$2
+            shift 2
+            ;;
+        *)
+            printf 'Usage: %s [--release-fast | --profile release|release-fast]\n' "$0" >&2
+            exit 64
+            ;;
+    esac
+done
+case "$CARGO_PROFILE" in
+    release) ;;
+    release-fast)
+        ulimit -n 65536 2>/dev/null || true
+        printf 'note: building with Cargo profile %s (fast ThinLTO iteration; use release for cold-start benchmarks and official bundles)\n' "$CARGO_PROFILE" >&2
+        ;;
+    *)
+        printf 'error: unsupported Cargo profile: %s (expected release or release-fast)\n' "$CARGO_PROFILE" >&2
+        exit 64
+        ;;
+esac
+PROFILE_DIR=$CARGO_TARGET_DIR/$TARGET/$CARGO_PROFILE
 
 kindle_require_cmd cargo 'Rust Cargo is required'
 ZIG_BIN=$(kindle_find_zig)
@@ -22,7 +53,13 @@ export CARGO_TARGET_DIR CARGO_BUILD_JOBS
 cd "$REPO_ROOT"
 RODATA_BUCKETS_LD=$REPO_ROOT/third_party/kindle-dev-kit/linker/kindle-rodata-buckets.ld
 WEREAD_KINDLE_FEATURES=${WEREAD_KINDLE_FEATURES:-kindle,bundled-font-preflight,startup-orientation-reconcile}
-WEREAD_SYMBOL_ORDERING=${WEREAD_SYMBOL_ORDERING:-1}
+if [ -z "${WEREAD_SYMBOL_ORDERING+x}" ]; then
+    if [ "$CARGO_PROFILE" = "release-fast" ]; then
+        WEREAD_SYMBOL_ORDERING=0
+    else
+        WEREAD_SYMBOL_ORDERING=1
+    fi
+fi
 RUST_SYSROOT=$(rustc --print sysroot)
 HAS_RUST_LLD=0
 if command -v rust-lld >/dev/null 2>&1 || [ -n "$(find "$RUST_SYSROOT/lib/rustlib" -name rust-lld 2>/dev/null | head -n 1)" ]; then
@@ -32,8 +69,8 @@ if [ "$WEREAD_SYMBOL_ORDERING" = "1" ] && [ "$HAS_RUST_LLD" = "1" ] && command -
     # Two-pass ARMv7l link using rust-lld --symbol-ordering-file so cold-startup
     # functions pack contiguously at the front of `.text` alongside +neon.
     STUB_DIR=$CARGO_TARGET_DIR/$TARGET/musl-stubs
-    MAP_FILE=$CARGO_TARGET_DIR/$TARGET/release/weread-lld.map
-    ORDER_FILE=$CARGO_TARGET_DIR/$TARGET/release/startup-symbol-order.txt
+    MAP_FILE=$PROFILE_DIR/weread-lld.map
+    ORDER_FILE=$PROFILE_DIR/startup-symbol-order.txt
     mkdir -p "$STUB_DIR" "$(dirname "$ORDER_FILE")"
     if [ ! -f "$STUB_DIR/libdl.a" ]; then
         "$ZIG_BIN" ar rcs "$STUB_DIR/libdl.a"
@@ -41,8 +78,8 @@ if [ "$WEREAD_SYMBOL_ORDERING" = "1" ] && [ "$HAS_RUST_LLD" = "1" ] && command -
     : > "$ORDER_FILE"
     ORDERED_RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-feature=+neon -C linker=rust-lld -C linker-flavor=ld.lld -C link-arg=-L$STUB_DIR -C link-arg=-T$RODATA_BUCKETS_LD -C link-arg=--symbol-ordering-file=$ORDER_FILE -C link-arg=--no-warn-symbol-ordering -C link-arg=--Map=$MAP_FILE"
     RUSTFLAGS="$ORDERED_RUSTFLAGS" \
-        cargo zigbuild --locked --release --no-default-features --features "$WEREAD_KINDLE_FEATURES" --target "$TARGET"
-    APP_RS=$(find "$CARGO_TARGET_DIR/$TARGET/release/build" -path '*/out/app.rs' | head -n 1)
+        cargo zigbuild --locked --profile "$CARGO_PROFILE" --no-default-features --features "$WEREAD_KINDLE_FEATURES" --target "$TARGET"
+    APP_RS=$(find "$PROFILE_DIR/build" -path '*/out/app.rs' | head -n 1)
     if [ -z "$APP_RS" ]; then
         printf '%s\n' 'error: could not locate generated app.rs for symbol ordering' >&2
         exit 1
@@ -53,21 +90,21 @@ if [ "$WEREAD_SYMBOL_ORDERING" = "1" ] && [ "$HAS_RUST_LLD" = "1" ] && command -
         --output "$ORDER_FILE"
     touch "$REPO_ROOT/src/main.rs"
     RUSTFLAGS="$ORDERED_RUSTFLAGS" \
-        cargo zigbuild --locked --release --no-default-features --features "$WEREAD_KINDLE_FEATURES" --target "$TARGET"
+        cargo zigbuild --locked --profile "$CARGO_PROFILE" --no-default-features --features "$WEREAD_KINDLE_FEATURES" --target "$TARGET"
 else
     RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-feature=+neon -C link-arg=-Wl,-T,$RODATA_BUCKETS_LD" \
-        cargo zigbuild --locked --release --no-default-features --features "$WEREAD_KINDLE_FEATURES" --target "$TARGET"
+        cargo zigbuild --locked --profile "$CARGO_PROFILE" --no-default-features --features "$WEREAD_KINDLE_FEATURES" --target "$TARGET"
 fi
 # The existing Kindle X11 runtime stays in an independent glibc process.
 # The main application remains a static musl executable.
 if [ -r "$X11_HEADER_ROOT/X11/Xlib.h" ] && [ -r "$X11_HEADER_ROOT/X11/Xutil.h" ]; then
     "$ZIG_BIN" cc -target arm-linux-gnueabihf.2.17 -std=c11 -Wall -Wextra -Werror -O2 -s \
         -idirafter "$X11_HEADER_ROOT" "$REPO_ROOT/packaging/kindle/frame_guard.c" -ldl \
-        -o "$CARGO_TARGET_DIR/$TARGET/release/weread-frame-guard"
+        -o "$PROFILE_DIR/weread-frame-guard"
 else
     "$ZIG_BIN" cc -target arm-linux-gnueabihf.2.17 -std=c11 -Wall -Wextra -Werror -O2 -s \
         "$REPO_ROOT/packaging/kindle/frame_guard.c" -ldl \
-        -o "$CARGO_TARGET_DIR/$TARGET/release/weread-frame-guard"
+        -o "$PROFILE_DIR/weread-frame-guard"
 fi
 "$ZIG_BIN" cc -target arm-linux-gnueabihf.2.4 -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-abi=hard \
     -std=c11 -O2 -Wall -Wextra -Werror -fstack-protector-strong -fPIE -pie \
@@ -78,7 +115,7 @@ fi
     "$REPO_ROOT/third_party/kindle-dev-kit/c/dbus_lipc/kindle_dbus.c" \
     "$REPO_ROOT/third_party/kindle-dev-kit/c/native_query/kindle_native_query.c" \
     "$REPO_ROOT/third_party/kindle-dev-kit/c/native_query/kindle_evdev_probe.c" -ldl \
-    -o "$CARGO_TARGET_DIR/$TARGET/release/weread-native-query"
+    -o "$PROFILE_DIR/weread-native-query"
 "$ZIG_BIN" cc -target arm-linux-musleabihf -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-abi=hard \
     -static -Os -std=c11 -Wall -Wextra -Werror -pthread -s \
     -I "$REPO_ROOT/third_party/kindle-dev-kit/c/hot_pages" \
@@ -93,15 +130,15 @@ fi
     "$REPO_ROOT/third_party/kindle-dev-kit/c/native_query/kindle_native_query.c" \
     "$REPO_ROOT/third_party/kindle-dev-kit/c/native_query/kindle_evdev_probe.c" \
     "$REPO_ROOT/third_party/kindle-dev-kit/c/native_query/kindle_startup_snapshot.c" \
-    -o "$CARGO_TARGET_DIR/$TARGET/release/weread-launcher"
+    -o "$PROFILE_DIR/weread-launcher"
 
 mkdir -p "$STAGED_APP/config" "$STAGED_APP/licenses/fonts" "$STAGED_APP/licenses/pinyin" "$STAGED_APP/licenses/backend" "$STAGED_APP/licenses/zip" "$STAGED_APP/licenses/core" "$STAGED_APP/licenses/renderer" "$STAGED_APP/licenses/swash" "$STAGED_APP/licenses/zeno" "$STAGED_APP/licenses/kindle-dev-kit" "$STAGING_ROOT/documents"
 # Remove the retired helper if this build reuses an older staging directory.
 rm -f -- "$STAGED_APP/weread-wifi-helper"
-kindle_stage_binary "$CARGO_TARGET_DIR/$TARGET/release/weread" "$STAGED_APP/weread"
-kindle_stage_binary "$CARGO_TARGET_DIR/$TARGET/release/weread-launcher" "$STAGED_APP/weread-launcher"
-kindle_stage_binary "$CARGO_TARGET_DIR/$TARGET/release/weread-frame-guard" "$STAGED_APP/weread-frame-guard"
-kindle_stage_binary "$CARGO_TARGET_DIR/$TARGET/release/weread-native-query" "$STAGED_APP/weread-native-query"
+kindle_stage_binary "$PROFILE_DIR/weread" "$STAGED_APP/weread"
+kindle_stage_binary "$PROFILE_DIR/weread-launcher" "$STAGED_APP/weread-launcher"
+kindle_stage_binary "$PROFILE_DIR/weread-frame-guard" "$STAGED_APP/weread-frame-guard"
+kindle_stage_binary "$PROFILE_DIR/weread-native-query" "$STAGED_APP/weread-native-query"
 install -m 755 "$REPO_ROOT/packaging/kindle/launch.sh" "$STAGING_ROOT/weread/launch.sh"
 install -m 755 "$REPO_ROOT/packaging/kindle/document-launcher.sh" "$STAGING_ROOT/documents/weread.sh"
 install -m 644 "$REPO_ROOT/packaging/kindle/device-profile.example" "$STAGED_APP/config/device-profile.example"
