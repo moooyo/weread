@@ -84,7 +84,7 @@ if [ "$WEREAD_SYMBOL_ORDERING" = "1" ] && [ "$HAS_RUST_LLD" = "1" ] && command -
         "$ZIG_BIN" ar rcs "$STUB_DIR/libdl.a"
     fi
     : > "$ORDER_FILE"
-    ORDERED_RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-feature=+neon -C linker=rust-lld -C linker-flavor=ld.lld -C link-arg=-L$STUB_DIR -C link-arg=-T$RODATA_BUCKETS_LD -C link-arg=--symbol-ordering-file=$ORDER_FILE -C link-arg=--no-warn-symbol-ordering -C link-arg=--Map=$MAP_FILE"
+    ORDERED_RUSTFLAGS=$(kindle_rustflags_neon "-C linker=rust-lld -C linker-flavor=ld.lld -C link-arg=-L$STUB_DIR -C link-arg=-T$RODATA_BUCKETS_LD -C link-arg=--symbol-ordering-file=$ORDER_FILE -C link-arg=--no-warn-symbol-ordering -C link-arg=--Map=$MAP_FILE")
     RUSTFLAGS="$ORDERED_RUSTFLAGS" \
         cargo zigbuild --locked --profile "$CARGO_PROFILE" --no-default-features --features "$WEREAD_KINDLE_FEATURES" --target "$TARGET"
     APP_RS=$(find "$PROFILE_DIR/build" -path '*/weread-ui-*/out/app.rs' | head -n 1)
@@ -103,7 +103,7 @@ if [ "$WEREAD_SYMBOL_ORDERING" = "1" ] && [ "$HAS_RUST_LLD" = "1" ] && command -
     RUSTFLAGS="$ORDERED_RUSTFLAGS" \
         cargo zigbuild --locked --profile "$CARGO_PROFILE" --no-default-features --features "$WEREAD_KINDLE_FEATURES" --target "$TARGET"
 else
-    RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-feature=+neon -C link-arg=-Wl,-T,$RODATA_BUCKETS_LD" \
+    RUSTFLAGS=$(kindle_rustflags_neon "-C link-arg=-Wl,-T,$RODATA_BUCKETS_LD") \
         cargo zigbuild --locked --profile "$CARGO_PROFILE" --no-default-features --features "$WEREAD_KINDLE_FEATURES" --target "$TARGET"
 fi
 # The existing Kindle X11 runtime stays in an independent glibc process.
@@ -192,9 +192,7 @@ done
 for notice in LICENSE-MIT LICENSE-APACHE UPSTREAM_REVISION PATCHES.md SOURCE_PROVENANCE.json; do
     install -m 644 "$REPO_ROOT/vendor/zeno/$notice" "$STAGED_APP/licenses/zeno/$notice"
 done
-for notice in LICENSE THIRD_PARTY_NOTICES.md; do
-    install -m 644 "$REPO_ROOT/third_party/kindle-dev-kit/$notice" "$STAGED_APP/licenses/kindle-dev-kit/$notice"
-done
+kindle_stage_notices "$REPO_ROOT/third_party/kindle-dev-kit" "$STAGED_APP/licenses/kindle-dev-kit"
 # Fonts, icons, dictionary and interface strings are embedded in the binary.
 # Runtime account files and content directories are never package inputs.
 

@@ -94,9 +94,8 @@ fn prepare_bundled_fonts(output: &Path) {
         let bytes = kindle_fonts::otf::repack_otf_for_fast_startup(&raw_bytes)
             .expect("Repack bundled OTF font for fast startup");
         let target = directory.join(name);
-        if fs::read(&target).ok().as_deref() != Some(bytes.as_slice()) {
-            fs::write(&target, &bytes).expect("Write a generated font payload");
-        }
+        kindle_fonts::build_support::write_if_changed(&target, &bytes)
+            .expect("Write a generated font payload");
         // A named array has one storage identity even through const tables in
         // other codegen units; a promoted include_bytes! slice need not.
         // Place deferred bundled weights in `.rodata.cold_deferred` on Linux so
@@ -139,9 +138,8 @@ fn prepare_bundled_fonts(output: &Path) {
         }
     }
     let generated = output.join("bundled_fonts.rs");
-    if fs::read(&generated).ok().as_deref() != Some(declarations.as_bytes()) {
-        fs::write(&generated, declarations).expect("Write bundled font declarations");
-    }
+    kindle_fonts::build_support::write_if_changed(&generated, declarations.as_bytes())
+        .expect("Write bundled font declarations");
     #[cfg(feature = "bundled-font-preflight")]
     println!("cargo:rerun-if-changed={}", generated.display());
 }

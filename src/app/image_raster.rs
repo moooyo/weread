@@ -403,19 +403,13 @@ fn picture_pixels(
         const OFF_THRESH16: [u8; 16] = [9; 16];
         let mut quantized = vec![0u8; width as usize];
         for (destination, source) in primary
-            .make_mut_slice()
-            .chunks_exact_mut(width as usize)
+            .make_mut_bytes()
+            .chunks_exact_mut(width as usize * 3)
             .zip(gray.as_raw().chunks_exact(width as usize))
         {
             check_cancelled(cancelled)?;
             kindle_imaging::quantize_row_with_thresholds(source, &mut quantized, &OFF_THRESH16);
-            for (destination, value) in destination.iter_mut().zip(quantized.iter().copied()) {
-                *destination = slint::Rgb8Pixel {
-                    r: value,
-                    g: value,
-                    b: value,
-                };
-            }
+            kindle_imaging::gray8_to_rgb8_into(destination, &quantized);
         }
     } else {
         let software = method == ImageDithering::Software;

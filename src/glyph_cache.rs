@@ -3,11 +3,7 @@
 //! Pre-populating Slint's thread-local software glyph cache from a single sequential
 //! file avoids cold CFF charstring page faults and outline rasterization on startup.
 
-use std::{
-    fs::{self, OpenOptions},
-    io::{Read, Write},
-    path::Path,
-};
+use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 
@@ -184,27 +180,12 @@ pub fn decode_glyph_cache<'a>(
 }
 
 fn read_regular_bounded(path: &Path) -> Option<Vec<u8>> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = options.open(path).ok()?;
+    let mut file = kindle_hw::storage_io::open_regular_nofollow(path).ok()?;
     let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() as usize > MAX_CACHE_FILE_BYTES {
+    if metadata.len() as usize > MAX_CACHE_FILE_BYTES {
         return None;
     }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    (&mut file)
-        .take((MAX_CACHE_FILE_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() > MAX_CACHE_FILE_BYTES {
-        return None;
-    }
-    Some(bytes)
+    kindle_hw::storage_io::read_bounded_stream(&mut file, MAX_CACHE_FILE_BYTES).ok()
 }
 
 /// Load a verified startup glyph cache file into Slint's thread-local software glyph cache.
@@ -242,35 +223,14 @@ pub fn save_from_renderer_if_needed(
         return Ok(false);
     }
     let encoded = encode_glyph_cache(fingerprint, &entries)?;
-    let parent = path.parent().context("glyph cache path has no parent")?;
-    let temp = parent.join(format!(".glyph-cache-{}.tmp", std::process::id()));
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let write_result = (|| -> Result<()> {
-        let mut file = options.open(&temp)?;
-        file.write_all(&encoded)?;
-        file.flush()?;
-        Ok(())
-    })();
-    if let Err(error) = write_result {
-        let _ = fs::remove_file(&temp);
-        return Err(error);
-    }
-    if let Err(error) = fs::rename(&temp, path) {
-        let _ = fs::remove_file(&temp);
-        return Err(error.into());
-    }
+    kindle_hw::storage_io::write_file_atomic(path, &encoded, 0o600, false)?;
     Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn encode_decode_roundtrip_and_rejection_cases() -> Result<()> {

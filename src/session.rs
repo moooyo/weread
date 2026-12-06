@@ -276,30 +276,11 @@ impl Drop for PendingAccount {
 
 #[cfg(unix)]
 fn permission_mode_unavailable(path: &Path, error: &std::io::Error) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        use std::{ffi::CString, os::unix::ffi::OsStrExt};
-        let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
-            return false;
-        };
-        let mut information = std::mem::MaybeUninit::<libc::statfs>::uninit();
-        // FAT storage on Kindle cannot enforce POSIX permission bits. Other
-        // filesystems still fail closed when private-directory setup fails.
-        let result = unsafe { libc::statfs(path.as_ptr(), information.as_mut_ptr()) };
-        if result != 0 {
-            return false;
-        }
-        let magic = unsafe { information.assume_init() }.f_type as u64;
-        is_permissionless_fat(magic, error.raw_os_error())
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (path, error);
-        false
-    }
+    kindle_hw::storage_io::is_fat_filesystem_path(path)
+        && kindle_hw::storage_io::is_fat_permission_error(error)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn is_permissionless_fat(magic: u64, error: Option<i32>) -> bool {
     matches!(magic, 0x4d44 | 0x2011bab0)
         && error.is_some_and(|code| {

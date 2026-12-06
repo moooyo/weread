@@ -4,12 +4,11 @@ use kindle_hw::{
     POWERD_SERVICE, PROP_AMBER_LEVEL, PROP_BATT_LEVEL, PROP_FL_INTENSITY, PowerdLipcTransport,
     PowerdPropError, PowerdProps,
 };
-use std::fs::OpenOptions;
-use std::os::fd::AsRawFd;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Linux's stable fb_var_screeninfo layout consists of forty 32-bit words.
-/// Visible resolution and panning offsets are checked without writing display state.
+/// Retained for unit-test coverage of framebuffer geometry/offset validation.
+#[cfg(test)]
 #[repr(C)]
 struct FramebufferInfo {
     words: [u32; 40],
@@ -211,23 +210,15 @@ fn expected_framebuffer_size(
 }
 
 fn validate_framebuffer(expected: (u32, u32)) -> Result<(u32, u32), PlatformError> {
-    let file = OpenOptions::new().read(true).open("/dev/fb0")?;
-    let mut information = FramebufferInfo { words: [0; 40] };
-    // SAFETY: FBIOGET_VSCREENINFO copies the Linux fb_var_screeninfo structure
-    // into an aligned 160-byte writable buffer. It does not retain the pointer.
-    let result = unsafe {
-        libc::ioctl(
-            file.as_raw_fd(),
-            0x4600,
-            &mut information as *mut FramebufferInfo,
-        )
-    };
-    if result == -1 {
-        return Err(std::io::Error::last_os_error().into());
+    let obs = kindle_hw::epdc::probe_native_framebuffer()?;
+    let actual = (obs.xres, obs.yres);
+    if actual != expected {
+        return Err(PlatformError::GeometryMismatch { expected, actual });
     }
-    validate_framebuffer_info(&information, expected)
+    Ok(actual)
 }
 
+#[cfg(test)]
 fn validate_framebuffer_info(
     information: &FramebufferInfo,
     expected: (u32, u32),
@@ -244,10 +235,7 @@ fn validate_framebuffer_info(
 }
 
 fn find_command(name: &str) -> Option<PathBuf> {
-    ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
-        .into_iter()
-        .map(|directory| Path::new(directory).join(name))
-        .find(|path| path.is_file())
+    kindle_hw::system::find_system_command(name)
 }
 
 #[cfg(test)]
