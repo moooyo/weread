@@ -16,6 +16,7 @@ DBUS_DIR = Path(__file__).resolve().parents[2] / "third_party/kindle-dev-kit/c/d
 DBUS_SOURCE = DBUS_DIR / "kindle_dbus.c"
 NQ_DIR = Path(__file__).resolve().parents[2] / "third_party/kindle-dev-kit/c/native_query"
 NQ_SOURCE = NQ_DIR / "kindle_native_query.c"
+EVDEV_SOURCE = NQ_DIR / "kindle_evdev_probe.c"
 MOCK = r'''
 #include <stdio.h>
 #include <stdlib.h>
@@ -121,7 +122,7 @@ class NativeQueryTests(unittest.TestCase):
                  f'-DWEREAD_QUERY_TEST_LIBRARY="{library}"',
                  "-I", str(DBUS_DIR),
                  "-I", str(NQ_DIR),
-                 str(SOURCE), str(DBUS_SOURCE), str(NQ_SOURCE), "-ldl", "-o", str(output)],
+                 str(SOURCE), str(DBUS_SOURCE), str(NQ_SOURCE), str(EVDEV_SOURCE), "-ldl", "-o", str(output)],
                 check=True,
             )
 

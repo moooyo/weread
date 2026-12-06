@@ -20,18 +20,13 @@ struct ProcessIdentity {
 }
 
 fn parse_identity(stat: &str) -> Option<ProcessIdentity> {
-    let pid = stat.split_once(' ')?.0.parse().ok()?;
-    let fields = stat
-        .rsplit_once(')')?
-        .1
-        .split_whitespace()
-        .collect::<Vec<_>>();
+    let summary = kindle_hw::parse_proc_stat_bytes(stat.as_bytes())?;
     Some(ProcessIdentity {
-        pid,
-        parent: fields.get(1)?.parse().ok()?,
-        group: fields.get(2)?.parse().ok()?,
-        birth: fields.get(19)?.parse().ok()?,
-        state: *fields.first()?.as_bytes().first()?,
+        pid: u32::try_from(summary.pid).ok()?,
+        parent: u32::try_from(summary.ppid).ok()?,
+        group: summary.pgrp,
+        birth: summary.start_ticks,
+        state: summary.state,
     })
 }
 

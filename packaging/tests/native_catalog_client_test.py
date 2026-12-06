@@ -14,7 +14,8 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-SOURCE = Path(__file__).resolve().parents[2] / "vendor/kindle-catalog-client"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SOURCE = REPO_ROOT / "third_party/kindle-dev-kit/c/catalog_client"
 IDENTITY = "00000000-0000-4000-8000-000000000001"
 
 
@@ -292,7 +293,7 @@ class CatalogClientTests(unittest.TestCase):
         common = ["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"]
         subprocess.run([*common, "-fPIC", "-shared", str(source), "-o", str(cls.library)], check=True)
         defines = [
-            "-DENTRY_DOCUMENT_PATH=" + json.dumps(str(cls.document)),
+            "-DKINDLE_CATALOG_DOCUMENT_PATH=" + json.dumps(str(cls.document)),
             "-DCATALOG_UTILS_LIBRARY=" + json.dumps(str(cls.library)),
             "-DCATALOG_PORT=" + str(cls.server.server_port),
         ]
@@ -305,7 +306,7 @@ class CatalogClientTests(unittest.TestCase):
             subprocess.run([*common, "-fPIC", "-shared", str(cjson_source), "-o", str(cjson_library)], check=True)
             defines.append("-DCATALOG_JSON_LIBRARY=" + json.dumps(str(cjson_library)))
         subprocess.run([*common, *defines,
-                        str(SOURCE / "catalog-client.c"), "-ldl", "-o", str(cls.binary)], check=True)
+                        str(SOURCE / "kindle_catalog_client.c"), "-ldl", "-o", str(cls.binary)], check=True)
 
     @classmethod
     def tearDownClass(cls):
@@ -347,7 +348,7 @@ class CatalogClientTests(unittest.TestCase):
         self.assert_no_change()
 
     def test_embedded_cover_document_fits_the_fixed_client_budget(self):
-        document = SOURCE.parents[1] / "packaging/kindle/document-launcher.sh"
+        document = REPO_ROOT / "packaging/kindle/document-launcher.sh"
         payload = document.read_bytes()
         self.assertGreater(len(payload), 4096)
         self.assertLessEqual(len(payload), 65536)

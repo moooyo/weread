@@ -66,17 +66,7 @@ pub struct LibraryFrameRequest {
 }
 
 fn monotonic_ns() -> Option<u64> {
-    let mut time = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) } != 0 {
-        return None;
-    }
-    u64::try_from(time.tv_sec)
-        .ok()?
-        .checked_mul(1_000_000_000)?
-        .checked_add(u64::try_from(time.tv_nsec).ok()?)
+    kindle_hw::monotonic_nanos().ok()
 }
 
 fn installed_arguments(args: impl Iterator<Item = OsString>, profile: &str) -> bool {

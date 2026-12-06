@@ -1,6 +1,7 @@
 /* Single-process, read-only firmware-ABI native startup and portrait helper. */
 #define _GNU_SOURCE
 #include "kindle_dbus.h"
+#include "kindle_evdev_probe.h"
 #include "kindle_native_query.h"
 
 #include <ctype.h>
@@ -21,22 +22,15 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-#define MAX_EVENTS 32
+#define MAX_EVENTS KINDLE_EVDEV_MAX_EVENTS
 #define MAX_WM_PIDS 32
-#define NAME_BYTES 128
+#define NAME_BYTES KINDLE_EVDEV_NAME_BYTES
 #define MAX_LIPC_REPLY 128
 #define MAX_BLANKET_REPLY 1024
 #define EVENT_KEY 1U
 #define EVENT_RELATIVE 2U
 #define EVENT_ABSOLUTE 3U
-#define PRESSURE_AXIS 0x18U
-
-#define EVDEV_READ_REQ(num, bytes) \
-    ((2UL << 30) | ((unsigned long)(bytes) << 16) | ((unsigned long)'E' << 8) | (unsigned long)(num))
-
-_Static_assert(EVDEV_READ_REQ(0x20U, 4) == 0x80044520UL, "EVIOCGBIT(0, 4)");
-_Static_assert(EVDEV_READ_REQ(0x20U + EVENT_ABSOLUTE, 8) == 0x80084523UL, "EVIOCGBIT(EV_ABS, 8)");
-_Static_assert(EVDEV_READ_REQ(0x06U, NAME_BYTES) == 0x80804506UL, "EVIOCGNAME(128)");
+#define PRESSURE_AXIS KINDLE_EVDEV_ABS_PRESSURE
 
 typedef void Connection;
 struct LipcApi {
@@ -46,27 +40,14 @@ struct LipcApi {
     void (*free_value)(char *);
 };
 
-struct EventEntry {
-    int index;
-    dev_t fs_dev;
-    ino_t inode;
-    dev_t rdev;
-    char name[NAME_BYTES];
-};
-
-struct EventSnapshot {
-    size_t count;
-    struct EventEntry entries[MAX_EVENTS];
-};
-
 struct SensorHandle {
     int fd;
     int has_sensor;
     int used_fast_path;
-    dev_t fs_dev;
-    ino_t inode;
+    uint64_t fs_dev;
+    uint64_t inode;
     dev_t rdev;
-    struct EventSnapshot snapshot;
+    struct kindle_evdev_snapshot snapshot;
 };
 
 #ifdef WEREAD_QUERY_TEST_FIXTURE
@@ -201,26 +182,6 @@ static int query_lipc(struct LipcSession *session,
     return query_lipc_bounded(session, service, property, out, MAX_LIPC_REPLY);
 }
 
-static int read_bounded_file(const char *path, char *buffer, size_t max_bytes, size_t *out_len) {
-    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) return -1;
-    size_t total = 0;
-    while (total <= max_bytes) {
-        ssize_t count = read(fd, buffer + total, max_bytes + 1 - total);
-        if (count < 0 && errno == EINTR) continue;
-        if (count < 0) {
-            close(fd);
-            return -1;
-        }
-        if (count == 0) break;
-        total += (size_t)count;
-    }
-    close(fd);
-    if (total > max_bytes) return -1;
-    *out_len = total;
-    return 0;
-}
-
 static int parse_u64_strict(const char *start, size_t len, uint64_t *value) {
     if (len == 0) return -1;
     uint64_t acc = 0;
@@ -234,44 +195,12 @@ static int parse_u64_strict(const char *start, size_t len, uint64_t *value) {
     return 0;
 }
 
-static int parse_device_number(const char *buf, size_t len, uint64_t *maj, uint64_t *min) {
-    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r' || buf[len - 1] == ' ' || buf[len - 1] == '\t')) {
-        --len;
-    }
-    size_t offset = 0;
-    while (offset < len && (buf[offset] == ' ' || buf[offset] == '\t')) {
-        ++offset;
-    }
-    const char *s = buf + offset;
-    len -= offset;
-    const char *colon = memchr(s, ':', len);
-    if (!colon) return -1;
-    size_t left = (size_t)(colon - s);
-    size_t right = len - left - 1;
-    if (memchr(colon + 1, ':', right) != NULL) return -1;
-    return (parse_u64_strict(s, left, maj) == 0 && parse_u64_strict(colon + 1, right, min) == 0) ? 0 : -1;
-}
-
-static int eq_ascii_ci(const char *a, size_t len, const char *b) {
-    size_t blen = strlen(b);
-    if (len != blen) return 0;
-    for (size_t i = 0; i < len; ++i) {
-        if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) return 0;
-    }
-    return 1;
-}
-
 static int trusted_name(const char *name) {
     size_t len = strnlen(name, NAME_BYTES);
-    if (eq_ascii_ci(name, len, "bma4xy_feature")) return 1;
-    size_t i = 0;
-    while (i < len) {
-        while (i < len && !isalnum((unsigned char)name[i])) ++i;
-        size_t start = i;
-        while (i < len && isalnum((unsigned char)name[i])) ++i;
-        if (i > start && eq_ascii_ci(name + start, i - start, "kx132")) return 1;
-    }
-    return 0;
+    return (kindle_evdev_name_equals_ci(name, len, "bma4xy_feature") ||
+            kindle_evdev_name_has_token_ci(name, len, "kx132"))
+        ? 1
+        : 0;
 }
 
 static const char *dev_input_root(void) {
@@ -290,104 +219,28 @@ static const char *sysfs_input_root(void) {
     return "/sys/class/input";
 }
 
-static int is_valid_node_stat(const struct stat *st) {
+static bool evdev_mock_enabled(void) {
 #ifdef WEREAD_QUERY_TEST_FIXTURE
-    if (getenv("WEREAD_TEST_EVDEV_MOCK")) {
+    return getenv("WEREAD_TEST_EVDEV_MOCK") != NULL;
+#else
+    return false;
+#endif
+}
+
+static int is_valid_node_stat(const struct stat *st) {
+    if (evdev_mock_enabled()) {
         return S_ISREG(st->st_mode);
     }
-#endif
     return S_ISCHR(st->st_mode);
 }
 
-static int node_rdev_matches(const struct stat *st, uint64_t maj, uint64_t min) {
-#ifdef WEREAD_QUERY_TEST_FIXTURE
-    if (getenv("WEREAD_TEST_EVDEV_MOCK")) {
-        return (maj == 13U && min >= 64U && min <= 95U);
-    }
-#endif
-    return ((uint64_t)major(st->st_rdev) == maj && (uint64_t)minor(st->st_rdev) == min);
-}
-
-static int capture_snapshot(struct EventSnapshot *snap) {
-    memset(snap, 0, sizeof(*snap));
-    const char *dev_root = dev_input_root();
-    const char *sys_root = sysfs_input_root();
-    for (int index = 0; index < MAX_EVENTS; ++index) {
-        char dev_path[256];
-        if (snprintf(dev_path, sizeof(dev_path), "%s/event%d", dev_root, index) >= (int)sizeof(dev_path)) {
-            return -1;
-        }
-        struct stat st;
-        if (lstat(dev_path, &st) != 0) {
-            if (errno == ENOENT) continue;
-            return -1;
-        }
-        if (!is_valid_node_stat(&st)) return -1;
-
-        char sys_dev[256], sys_name[256];
-        if (snprintf(sys_dev, sizeof(sys_dev), "%s/event%d/dev", sys_root, index) >= (int)sizeof(sys_dev) ||
-            snprintf(sys_name, sizeof(sys_name), "%s/event%d/device/name", sys_root, index) >= (int)sizeof(sys_name)) {
-            return -1;
-        }
-        char raw_dev[65];
-        size_t raw_dev_len = 0;
-        if (read_bounded_file(sys_dev, raw_dev, 64, &raw_dev_len) != 0) return -1;
-        uint64_t maj = 0, min = 0;
-        if (parse_device_number(raw_dev, raw_dev_len, &maj, &min) != 0) return -1;
-        if (!node_rdev_matches(&st, maj, min)) return -1;
-
-        char raw_name[NAME_BYTES + 1];
-        size_t raw_name_len = 0;
-        if (read_bounded_file(sys_name, raw_name, NAME_BYTES, &raw_name_len) != 0) return -1;
-        if (raw_name_len > 0 && raw_name[raw_name_len - 1] == '\n') {
-            --raw_name_len;
-        }
-        if (raw_name_len >= NAME_BYTES) return -1;
-        for (size_t i = 0; i < raw_name_len; ++i) {
-            if (raw_name[i] == '\0' || raw_name[i] == '\n' || raw_name[i] == '\r') return -1;
-        }
-        struct EventEntry *entry = &snap->entries[snap->count++];
-        entry->index = index;
-        entry->fs_dev = st.st_dev;
-        entry->inode = st.st_ino;
-        entry->rdev = st.st_rdev;
-        memcpy(entry->name, raw_name, raw_name_len);
-        entry->name[raw_name_len] = '\0';
-    }
-    return 0;
-}
-
-static int snapshots_equal(const struct EventSnapshot *a, const struct EventSnapshot *b) {
-    if (a->count != b->count) return 0;
-    for (size_t i = 0; i < a->count; ++i) {
-        if (a->entries[i].index != b->entries[i].index ||
-            a->entries[i].fs_dev != b->entries[i].fs_dev ||
-            a->entries[i].inode != b->entries[i].inode ||
-            a->entries[i].rdev != b->entries[i].rdev ||
-            strcmp(a->entries[i].name, b->entries[i].name) != 0) {
-            return 0;
-        }
-    }
-    return 1;
-}
-
-static int has_bit(const unsigned long *words, size_t nwords, unsigned int bit) {
-    unsigned int bits_per_word = (unsigned int)(sizeof(unsigned long) * CHAR_BIT);
-    size_t word = bit / bits_per_word;
-    if (word >= nwords) return 0;
-    return (words[word] & (1UL << (bit % bits_per_word))) != 0;
-}
-
-static int pressure_only(const unsigned long *words, size_t nwords) {
-    unsigned int bits_per_word = (unsigned int)(sizeof(unsigned long) * CHAR_BIT);
-    size_t target_word = PRESSURE_AXIS / bits_per_word;
-    unsigned long target_mask = 1UL << (PRESSURE_AXIS % bits_per_word);
-    if (target_word >= nwords) return 0;
-    for (size_t i = 0; i < nwords; ++i) {
-        unsigned long expected = (i == target_word) ? target_mask : 0UL;
-        if (words[i] != expected) return 0;
-    }
-    return 1;
+static int capture_snapshot(struct kindle_evdev_snapshot *snap) {
+    struct kindle_evdev_probe_opts opts = {
+        .dev_input_root = dev_input_root(),
+        .sysfs_input_root = sysfs_input_root(),
+        .allow_regular_nodes = evdev_mock_enabled(),
+    };
+    return kindle_evdev_capture_snapshot(&opts, snap) ? 0 : -1;
 }
 
 /* Returns 1 if fd is a trusted pressure-only sensor, 0 if not, -1 on I/O error. */
@@ -397,7 +250,7 @@ static int inspect_sensor_fd(int fd, char name_out[NAME_BYTES]) {
     if (!is_valid_node_stat(&st)) return 0;
 
 #ifdef WEREAD_QUERY_TEST_FIXTURE
-    if (getenv("WEREAD_TEST_EVDEV_MOCK")) {
+    if (evdev_mock_enabled()) {
         /* Mock file format: "<ev_hex> <abs_hex> <name>\n" */
         char buf[256];
         ssize_t n = pread(fd, buf, sizeof(buf) - 1, 0);
@@ -428,21 +281,16 @@ static int inspect_sensor_fd(int fd, char name_out[NAME_BYTES]) {
     }
 #endif
 
-    unsigned long ev_bits[1] = {0};
-    if (ioctl(fd, EVDEV_READ_REQ(0x20U, sizeof(ev_bits)), ev_bits) < 0) return -1;
-    if (!has_bit(ev_bits, 1, EVENT_ABSOLUTE) ||
-        has_bit(ev_bits, 1, EVENT_KEY) ||
-        has_bit(ev_bits, 1, EVENT_RELATIVE)) {
+    struct kindle_evdev_caps caps;
+    if (!kindle_evdev_probe_caps(fd, &caps)) return -1;
+    if (!kindle_evdev_has_bit(caps.ev_bits, KINDLE_EVDEV_EV_WORDS, EVENT_ABSOLUTE) ||
+        kindle_evdev_has_bit(caps.ev_bits, KINDLE_EVDEV_EV_WORDS, EVENT_KEY) ||
+        kindle_evdev_has_bit(caps.ev_bits, KINDLE_EVDEV_EV_WORDS, EVENT_RELATIVE) ||
+        !kindle_evdev_pressure_only_axes(caps.abs_bits, KINDLE_EVDEV_ABS_WORDS)) {
         return 0;
     }
-    unsigned long abs_bits[(64U + (sizeof(unsigned long) * CHAR_BIT) - 1U) / (sizeof(unsigned long) * CHAR_BIT)];
-    memset(abs_bits, 0, sizeof(abs_bits));
-    if (ioctl(fd, EVDEV_READ_REQ(0x20U + EVENT_ABSOLUTE, sizeof(abs_bits)), abs_bits) < 0) return -1;
-    if (!pressure_only(abs_bits, sizeof(abs_bits) / sizeof(abs_bits[0]))) return 0;
-
-    memset(name_out, 0, NAME_BYTES);
-    if (ioctl(fd, EVDEV_READ_REQ(0x06U, NAME_BYTES), name_out) < 0) return -1;
-    name_out[NAME_BYTES - 1] = '\0';
+    memcpy(name_out, caps.name, caps.name_len);
+    name_out[caps.name_len] = '\0';
     return trusted_name(name_out) ? 1 : 0;
 }
 
@@ -475,7 +323,7 @@ static int acquire_sensor(struct SensorHandle *handle) {
     memset(handle, 0, sizeof(*handle));
     handle->fd = -1;
 
-    struct EventSnapshot snap;
+    struct kindle_evdev_snapshot snap;
     int snap_ok = (capture_snapshot(&snap) == 0);
     if (snap_ok) {
         int found_fd = -1;
@@ -484,7 +332,7 @@ static int acquire_sensor(struct SensorHandle *handle) {
         int current = 1;
         for (size_t i = 0; i < snap.count; ++i) {
             if (!trusted_name(snap.entries[i].name)) continue;
-            int fd = open_event_node(snap.entries[i].index);
+            int fd = open_event_node((int)snap.entries[i].index);
             if (fd < 0) {
                 current = 0;
                 break;
@@ -493,8 +341,8 @@ static int acquire_sensor(struct SensorHandle *handle) {
             char name[NAME_BYTES];
             if (fstat(fd, &st) != 0 ||
                 !is_valid_node_stat(&st) ||
-                st.st_dev != snap.entries[i].fs_dev ||
-                st.st_ino != snap.entries[i].inode ||
+                (uint64_t)st.st_dev != snap.entries[i].fs_dev ||
+                (uint64_t)st.st_ino != snap.entries[i].inode ||
                 st.st_rdev != snap.entries[i].rdev ||
                 inspect_sensor_fd(fd, name) != 1 ||
                 strcmp(name, snap.entries[i].name) != 0) {
@@ -512,13 +360,13 @@ static int acquire_sensor(struct SensorHandle *handle) {
             found_st = st;
         }
         if (current && found_fd >= 0) {
-            struct EventSnapshot recheck;
-            if (capture_snapshot(&recheck) == 0 && snapshots_equal(&snap, &recheck)) {
+            struct kindle_evdev_snapshot recheck;
+            if (capture_snapshot(&recheck) == 0 && kindle_evdev_snapshots_equal(&snap, &recheck)) {
                 handle->fd = found_fd;
                 handle->has_sensor = 1;
                 handle->used_fast_path = 1;
-                handle->fs_dev = found_st.st_dev;
-                handle->inode = found_st.st_ino;
+                handle->fs_dev = (uint64_t)found_st.st_dev;
+                handle->inode = (uint64_t)found_st.st_ino;
                 handle->rdev = found_st.st_rdev;
                 handle->snapshot = snap;
                 fixture_trace("fast_path_accepted");
@@ -533,7 +381,7 @@ static int acquire_sensor(struct SensorHandle *handle) {
     int found_fd = -1;
     struct stat found_st;
     memset(&found_st, 0, sizeof(found_st));
-    for (int index = 0; index < MAX_EVENTS; ++index) {
+    for (int index = 0; index < (int)MAX_EVENTS; ++index) {
         int fd = open_event_node(index);
         if (fd < 0) {
             if (errno == ENOENT) continue;
@@ -566,8 +414,8 @@ static int acquire_sensor(struct SensorHandle *handle) {
     handle->has_sensor = (found_fd >= 0);
     handle->used_fast_path = (found_fd < 0 && snap_ok);
     if (found_fd >= 0) {
-        handle->fs_dev = found_st.st_dev;
-        handle->inode = found_st.st_ino;
+        handle->fs_dev = (uint64_t)found_st.st_dev;
+        handle->inode = (uint64_t)found_st.st_ino;
         handle->rdev = found_st.st_rdev;
     } else if (snap_ok) {
         handle->snapshot = snap;
@@ -580,14 +428,14 @@ static int reverify_sensor(const struct SensorHandle *handle) {
         struct stat st;
         if (handle->fd < 0 || fstat(handle->fd, &st) != 0 ||
             !is_valid_node_stat(&st) ||
-            st.st_dev != handle->fs_dev ||
-            st.st_ino != handle->inode ||
+            (uint64_t)st.st_dev != handle->fs_dev ||
+            (uint64_t)st.st_ino != handle->inode ||
             st.st_rdev != handle->rdev) {
             return -1;
         }
         if (handle->used_fast_path) {
-            struct EventSnapshot current;
-            if (capture_snapshot(&current) != 0 || !snapshots_equal(&handle->snapshot, &current)) {
+            struct kindle_evdev_snapshot current;
+            if (capture_snapshot(&current) != 0 || !kindle_evdev_snapshots_equal(&handle->snapshot, &current)) {
                 return -1;
             }
             fixture_trace("reverify_fast_path_ok");
@@ -595,7 +443,7 @@ static int reverify_sensor(const struct SensorHandle *handle) {
         }
         /* Fallback recheck without closing the already-verified descriptor. */
         int saw_pinned = 0;
-        for (int index = 0; index < MAX_EVENTS; ++index) {
+        for (int index = 0; index < (int)MAX_EVENTS; ++index) {
             char path[256];
             if (snprintf(path, sizeof(path), "%s/event%d", dev_input_root(), index) >= (int)sizeof(path)) {
                 return -1;
@@ -605,8 +453,8 @@ static int reverify_sensor(const struct SensorHandle *handle) {
                 if (errno == ENOENT) continue;
                 return -1;
             }
-            if (node_st.st_dev == handle->fs_dev &&
-                node_st.st_ino == handle->inode &&
+            if ((uint64_t)node_st.st_dev == handle->fs_dev &&
+                (uint64_t)node_st.st_ino == handle->inode &&
                 node_st.st_rdev == handle->rdev) {
                 saw_pinned = 1;
                 continue;
@@ -625,13 +473,13 @@ static int reverify_sensor(const struct SensorHandle *handle) {
     }
 
     if (handle->used_fast_path) {
-        struct EventSnapshot current;
-        if (capture_snapshot(&current) != 0 || !snapshots_equal(&handle->snapshot, &current)) {
+        struct kindle_evdev_snapshot current;
+        if (capture_snapshot(&current) != 0 || !kindle_evdev_snapshots_equal(&handle->snapshot, &current)) {
             return -1;
         }
         return 0;
     }
-    for (int index = 0; index < MAX_EVENTS; ++index) {
+    for (int index = 0; index < (int)MAX_EVENTS; ++index) {
         int fd = open_event_node(index);
         if (fd < 0) {
             if (errno == ENOENT) continue;

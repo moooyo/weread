@@ -302,7 +302,9 @@ fn permission_mode_unavailable(path: &Path, error: &std::io::Error) -> bool {
 #[cfg(target_os = "linux")]
 fn is_permissionless_fat(magic: u64, error: Option<i32>) -> bool {
     matches!(magic, 0x4d44 | 0x2011bab0)
-        && error.is_some_and(|code| matches!(code, libc::EPERM | libc::EOPNOTSUPP))
+        && error.is_some_and(|code| {
+            kindle_hw::is_fat_permission_error(&std::io::Error::from_raw_os_error(code))
+        })
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 //! Canonical Gray8 book images, separate from evictable cover and article thumbnails.
 use std::{
     cell::Cell,
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io::Cursor,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -878,7 +878,7 @@ struct PreparedAsset {
     height: u32,
 }
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct PreparedImageKey {
     original_sha256: String,
     conversion_version: u32,
@@ -901,11 +901,8 @@ impl PreparedImageKey {
     }
 }
 
-#[derive(Default)]
 struct PreparedImageCacheState {
-    entries: BTreeMap<PreparedImageKey, Arc<PreparedAsset>>,
-    recent: VecDeque<PreparedImageKey>,
-    used_bytes: usize,
+    cache: kindle_hw::WeightedLru<PreparedImageKey, Arc<PreparedAsset>>,
     closed: bool,
 }
 
@@ -914,7 +911,6 @@ struct PreparedImageCacheState {
 /// Short locks never cover image decoding; cancellation closes the cache so an
 /// already running blocking worker cannot repopulate it for a superseded task.
 pub struct PreparedImageCache {
-    maximum_bytes: usize,
     state: Mutex<PreparedImageCacheState>,
 }
 
@@ -927,8 +923,10 @@ impl Default for PreparedImageCache {
 impl PreparedImageCache {
     pub fn new(maximum_bytes: usize) -> Self {
         Self {
-            maximum_bytes,
-            state: Mutex::new(PreparedImageCacheState::default()),
+            state: Mutex::new(PreparedImageCacheState {
+                cache: kindle_hw::WeightedLru::new(maximum_bytes, None),
+                closed: false,
+            }),
         }
     }
 
@@ -952,10 +950,7 @@ impl PreparedImageCache {
         if state.closed {
             return None;
         }
-        let prepared = state.entries.get(key)?.clone();
-        state.recent.retain(|recent| recent != key);
-        state.recent.push_back(key.clone());
-        Some(prepared)
+        state.cache.get(key).cloned()
     }
 
     fn insert(&self, key: PreparedImageKey, prepared: Arc<PreparedAsset>) {
@@ -964,24 +959,12 @@ impl PreparedImageCache {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.closed || size > self.maximum_bytes {
+        if state.closed {
             return;
         }
-        if let Some(previous) = state.entries.remove(&key) {
-            state.used_bytes -= previous.bytes.len();
-            state.recent.retain(|recent| recent != &key);
-        }
-        while state.used_bytes > self.maximum_bytes - size {
-            let Some(oldest) = state.recent.pop_front() else {
-                break;
-            };
-            if let Some(previous) = state.entries.remove(&oldest) {
-                state.used_bytes -= previous.bytes.len();
-            }
-        }
-        state.used_bytes += size;
-        state.recent.push_back(key.clone());
-        state.entries.insert(key, prepared);
+        state
+            .cache
+            .insert(key, prepared, size, kindle_hw::OversizePolicy::KeepExisting);
     }
 
     pub(crate) fn cancel(&self) {
@@ -990,9 +973,7 @@ impl PreparedImageCache {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.closed = true;
-        state.entries.clear();
-        state.recent.clear();
-        state.used_bytes = 0;
+        state.cache.clear();
     }
 }
 
@@ -4891,8 +4872,8 @@ mod tests {
                 .is_some()
         );
         let state = cache.state.lock().unwrap();
-        assert_eq!(state.used_bytes, sizes[0] + sizes[2]);
-        assert!(state.used_bytes <= budget);
+        assert_eq!(state.cache.total_bytes(), sizes[0] + sizes[2]);
+        assert!(state.cache.total_bytes() <= budget);
         Ok(())
     }
 
@@ -4906,7 +4887,7 @@ mod tests {
         let second = prepare_downloaded_with_cache(packet(vec![original]), &cache)?;
         assert!(!Arc::ptr_eq(&first.assets[&id], &second.assets[&id]));
         assert!(first.assets[&id].bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
-        assert_eq!(cache.state.lock().unwrap().used_bytes, 0);
+        assert_eq!(cache.state.lock().unwrap().cache.total_bytes(), 0);
         Ok(())
     }
 
@@ -4935,8 +4916,8 @@ mod tests {
         release.wait();
         worker.join().expect("late image worker must not panic")?;
         let state = cache.state.lock().unwrap();
-        assert_eq!(state.used_bytes, 0);
-        assert!(state.entries.is_empty());
+        assert_eq!(state.cache.total_bytes(), 0);
+        assert!(state.cache.is_empty());
         drop(state);
         assert!(cache.get(&PreparedImageKey::new(&id)).is_none());
         assert!(prepare_downloaded_with_cache(packet(vec![original]), &cache).is_err());

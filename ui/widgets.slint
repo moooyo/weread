@@ -1,4 +1,4 @@
-import { KindleIconButton, KindleProgressTrack, KindleToggleRow } from "@kindle-ui/base/widgets.slint";
+import { KindleActionButton, KindleHeaderPager, KindleIconButton, KindleProgressTrack, KindleToggleRow } from "@kindle-ui/base/widgets.slint";
 import { KindlePageHeader, KindleFilterChip, KindleRadioRow, KindleChoiceTile, KindleSwipeArea, KindleToast } from "@kindle-ui/shell/index.slint";
 import { Theme } from "theme.slint";
 import { Strings } from "strings.slint";
@@ -85,39 +85,11 @@ export component SwipeTouchArea inherits KindleSwipeArea {
     swiped-right => { root.swiped(-1); }
 }
 
-export component ActionButton inherits Rectangle {
-    in property <string> text;
-    in property <bool> primary: false;
-    in property <bool> quiet: false;
-    in property <bool> enabled: true;
-    in property <bool> selected: false;
-    in property <length> text-size: 18px;
-    callback clicked();
-    preferred-width: max(48px, label.preferred-width + 28px);
+export component ActionButton inherits KindleActionButton {
+    dashed-disabled: true;
+    text-size: 18px;
     min-width: 48px;
     height: 48px;
-    border-radius: 0px;
-    border-width: root.quiet || !root.enabled ? 0px : 2px;
-    border-color: root.enabled ? Theme.ink : Theme.line;
-    background: root.enabled && (root.primary || root.selected || touch.pressed) ? Theme.ink : Theme.paper;
-    if !root.enabled && !root.quiet: DashedOutline { x: 0px; y: 0px; width: parent.width; height: parent.height; }
-    accessible-role: button;
-    accessible-label: root.text;
-    accessible-enabled: root.enabled;
-    label := Text {
-        text: root.text;
-        color: !root.enabled ? Theme.muted : (root.primary || root.selected || touch.pressed) ? Theme.paper : Theme.ink;
-        font-family: Theme.ui-font;
-        font-size: root.text-size;
-        font-weight: root.primary || root.selected ? 700 : 400;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        overflow: elide;
-    }
-    touch := PressArea {
-        enabled: root.enabled;
-        clicked => { root.clicked(); }
-    }
 }
 
 export component IconButton inherits Rectangle {
@@ -154,30 +126,12 @@ export component IconButton inherits Rectangle {
     touch := PressArea { enabled: root.enabled; clicked => { root.clicked(); } }
 }
 
-export component HeaderPager inherits Rectangle {
-    in property <int> current: 1;
-    in property <int> total: 1;
-    callback step(int);
-    callback jump();
-    private property <string> page-label: root.current + " / " + root.total;
-    private property <length> label-width: max(56px, page-caption.preferred-width + 4px);
-    width: 96px + root.label-width;
+export component HeaderPager inherits KindleHeaderPager {
     height: 48px;
-    IconButton { x: 0px; y: 0px; width: 48px; icon: "back"; label: Strings.page-back; enabled: root.current > 1; clicked => { root.step(-1); } }
-    Rectangle {
-        x: 48px; y: 0px; width: root.label-width; height: parent.height;
-        background: page-touch.pressed ? Theme.ink : Theme.paper;
-        accessible-role: button;
-        accessible-label: root.page-label;
-        accessible-enabled: root.total > 1;
-        page-caption := Text {
-            text: root.page-label; font-family: Theme.ui-font; font-size: 17px;
-            color: page-touch.pressed ? Theme.paper : Theme.ink;
-            horizontal-alignment: center; vertical-alignment: center;
-        }
-        page-touch := PressArea { enabled: root.total > 1; clicked => { root.jump(); } }
-    }
-    IconButton { x: parent.width - 48px; y: 0px; width: 48px; icon: "next"; label: Strings.page-forward; enabled: root.current < root.total; clicked => { root.step(1); } }
+    hide-when-single: false;
+    jump-enabled: root.total > 1;
+    previous-label: Strings.page-back;
+    next-label: Strings.page-forward;
 }
 
 export component Toast inherits KindleToast {

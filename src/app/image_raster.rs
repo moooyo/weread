@@ -137,26 +137,58 @@ struct RasterPlan {
     output: (u32, u32),
 }
 
+const SOURCE_ADMISSION_LIMITS: kindle_imaging::ImageAdmissionLimits =
+    kindle_imaging::ImageAdmissionLimits {
+        max_encoded_bytes: MAX_ENCODED_BYTES as usize,
+        max_width: MAX_SOURCE_EDGE,
+        max_height: MAX_SOURCE_EDGE,
+        max_pixels: MAX_SOURCE_PIXELS,
+        max_decoded_bytes: MAX_DECODE_BYTES as usize,
+    };
+
 fn source_dimensions(dimensions: (u32, u32)) -> Result<()> {
-    ensure!(
-        dimensions.0 > 0 && dimensions.1 > 0,
-        "invalid canonical image dimensions"
-    );
-    limited(
-        "source width",
-        u64::from(dimensions.0),
-        u64::from(MAX_SOURCE_EDGE),
-    )?;
-    limited(
-        "source height",
-        u64::from(dimensions.1),
-        u64::from(MAX_SOURCE_EDGE),
-    )?;
-    limited(
-        "source pixels",
-        u64::from(dimensions.0) * u64::from(dimensions.1),
-        MAX_SOURCE_PIXELS,
-    )
+    match kindle_imaging::validate_dimensions(
+        dimensions.0,
+        dimensions.1,
+        1,
+        &SOURCE_ADMISSION_LIMITS,
+    ) {
+        Ok(_) => Ok(()),
+        Err(kindle_imaging::ImageAdmissionError::ZeroDimension { .. }) => {
+            anyhow::bail!("invalid canonical image dimensions")
+        }
+        Err(kindle_imaging::ImageAdmissionError::DimensionTooLarge {
+            width,
+            height,
+            max_width,
+            max_height,
+        }) => {
+            if width > max_width {
+                Err(RasterLimitError {
+                    resource: "source width",
+                    limit: u64::from(max_width),
+                    requested: u64::from(width),
+                }
+                .into())
+            } else {
+                Err(RasterLimitError {
+                    resource: "source height",
+                    limit: u64::from(max_height),
+                    requested: u64::from(height),
+                }
+                .into())
+            }
+        }
+        Err(kindle_imaging::ImageAdmissionError::PixelCountTooLarge { pixels, limit }) => {
+            Err(RasterLimitError {
+                resource: "source pixels",
+                limit,
+                requested: pixels,
+            }
+            .into())
+        }
+        Err(other) => Err(anyhow::Error::new(other)),
+    }
 }
 
 fn rounded_ratio(value: u32, numerator: u32, denominator: u32) -> u32 {
