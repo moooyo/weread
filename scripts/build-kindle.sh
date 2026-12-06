@@ -34,16 +34,24 @@ while [ $# -gt 0 ]; do
     esac
 done
 case "$CARGO_PROFILE" in
-    release) ;;
+    release)
+        STAGING_ROOT=$REPO_ROOT/dist/kindle
+        ;;
     release-fast)
+        if [ "${KINDLE_OFFICIAL_BUNDLE:-0}" = "1" ]; then
+            printf '%s\n' 'error: official bundle cannot be built with profile release-fast' >&2
+            exit 64
+        fi
         ulimit -n 65536 2>/dev/null || true
-        printf 'note: building with Cargo profile %s (fast ThinLTO iteration; use release for cold-start benchmarks and official bundles)\n' "$CARGO_PROFILE" >&2
+        STAGING_ROOT=$REPO_ROOT/dist/kindle-fast
+        printf 'note: building with Cargo profile %s (fast ThinLTO iteration; staging under %s, not for official packaging)\n' "$CARGO_PROFILE" "$STAGING_ROOT" >&2
         ;;
     *)
         printf 'error: unsupported Cargo profile: %s (expected release or release-fast)\n' "$CARGO_PROFILE" >&2
         exit 64
         ;;
 esac
+STAGED_APP=$STAGING_ROOT/weread/app
 PROFILE_DIR=$CARGO_TARGET_DIR/$TARGET/$CARGO_PROFILE
 
 kindle_require_cmd cargo 'Rust Cargo is required'
@@ -185,5 +193,11 @@ done
 # Fonts, icons, dictionary and interface strings are embedded in the binary.
 # Runtime account files and content directories are never package inputs.
 
-printf '%s\n' "Staged development bundle: $STAGING_ROOT"
-printf '%s\n' 'No KPM release archive was created. Device and license acceptance remain required.'
+if [ "$CARGO_PROFILE" = "release" ]; then
+    rm -f -- "$STAGING_ROOT/.kindle-build-profile"
+    printf '%s\n' "Staged development bundle: $STAGING_ROOT"
+    printf '%s\n' 'No KPM release archive was created. Device and license acceptance remain required.'
+else
+    printf '%s\n' "$CARGO_PROFILE" > "$STAGING_ROOT/.kindle-build-profile"
+    printf '%s\n' "Staged ARM fast-iteration tree (non-release, not for official packaging): $STAGING_ROOT"
+fi

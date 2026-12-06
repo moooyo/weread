@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib.util
+import os
 from pathlib import Path
 import stat
 import zipfile
@@ -70,6 +71,15 @@ def verify_archive_bytes(
 
 def archive(staged: Path, output: Path, *, byte_verified: bool = False) -> dict[str, str]:
     staged = staged.resolve(strict=True)
+    if os.environ.get("KINDLE_CARGO_PROFILE", "release") != "release":
+        raise ValueError("Official packaging requires Cargo profile 'release', not 'release-fast'")
+    if any(part in ("release-fast", "kindle-fast") for part in staged.parts):
+        raise ValueError(f"Refusing to package non-release staging directory: {staged}")
+    profile_marker = staged / ".kindle-build-profile"
+    if profile_marker.exists():
+        marked = profile_marker.read_text(encoding="utf-8", errors="replace").strip()
+        if marked != "release":
+            raise ValueError(f"Refusing to package staging tree built with non-release profile '{marked}'")
     paths = [staged / name for name in REQUIRED]
     required_paths = set(paths)
     for path in paths:
