@@ -119,6 +119,14 @@ pub(super) struct PreRenderedReaderPage {
     hardware_y4_regions: Vec<crate::platform::ImageRegion>,
 }
 
+#[cfg(all(feature = "kindle", target_os = "linux"))]
+impl Drop for PreRenderedReaderPage {
+    fn drop(&mut self) {
+        let pixels = std::mem::replace(&mut self.frame.pixels, Arc::new(Vec::new()));
+        slint_backend_kindle::recycle_offscreen_gray_buffer(pixels);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct ReaderChapterCache {
     pub(super) book_id: String,
@@ -3390,6 +3398,13 @@ impl App {
         window.set_footer(footer.into());
         window.set_lines(rows);
         window.set_images(image_rows);
+        // Drop any stale cached page in the target slot before rendering so
+        // its already-faulted 4.6 MiB pixel buffer can be recycled immediately.
+        if forward {
+            self.reader.prerendered_next_page = None;
+        } else {
+            self.reader.prerendered_prev_page = None;
+        }
         let rendered = self
             .platform
             .render_offscreen_gray_frame(frame_spec, scale_factor);
