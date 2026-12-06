@@ -20,6 +20,8 @@ HOT_PAGES_DIR = ROOT / "third_party/kindle-dev-kit/c/hot_pages"
 HOT_PAGES_C = HOT_PAGES_DIR / "kindle_hot_pages.c"
 KIT_LAUNCHER_DIR = ROOT / "third_party/kindle-dev-kit/c/launcher"
 KIT_LAUNCHER_C = KIT_LAUNCHER_DIR / "kindle_launcher.c"
+KIT_DISPLAY_CTL_C = KIT_LAUNCHER_DIR / "kindle_display_ctl.c"
+KIT_COVER_SLEEP_C = KIT_LAUNCHER_DIR / "kindle_cover_sleep.c"
 KIT_DBUS_DIR = ROOT / "third_party/kindle-dev-kit/c/dbus_lipc"
 KIT_DBUS_C = KIT_DBUS_DIR / "kindle_dbus.c"
 KIT_NQ_DIR = ROOT / "third_party/kindle-dev-kit/c/native_query"
@@ -70,6 +72,8 @@ class WereadLauncherTests(unittest.TestCase):
                 str(SUPERVISOR_C),
                 str(HOT_PAGES_C),
                 str(KIT_LAUNCHER_C),
+                str(KIT_DISPLAY_CTL_C),
+                str(KIT_COVER_SLEEP_C),
                 str(KIT_DBUS_C),
                 str(KIT_NQ_C),
                 str(KIT_EVDEV_C),

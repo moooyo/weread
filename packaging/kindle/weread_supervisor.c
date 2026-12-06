@@ -10,7 +10,9 @@
 #define _GNU_SOURCE
 
 #include "weread_supervisor.h"
+#include "kindle_cover_sleep.h"
 #include "kindle_dbus.h"
+#include "kindle_display_ctl.h"
 #include "kindle_hot_pages.h"
 #include "kindle_launcher.h"
 #include "kindle_startup_snapshot.h"
@@ -131,10 +133,7 @@ struct sup_state {
     char fg_window[32];
 
     /* Display ownership */
-    struct kindle_wm_list wm_list;
-    bool statusbar_stopped;
-    bool statusbar_restore_required;
-    bool display_owned;
+    struct kindle_display_ctl disp;
 
     /* Native theme / cover sleep */
     bool cover_sleep_supported;
@@ -497,24 +496,7 @@ static bool find_in_path(const char *cmd, char out[PATH_MAX]) {
         }
         return false;
     }
-    const char *path_env = getenv("PATH");
-    if (!path_env || !*path_env) path_env = "/usr/sbin:/usr/bin:/sbin:/bin";
-    const char *p = path_env;
-    while (*p) {
-        const char *colon = strchr(p, ':');
-        size_t len = colon ? (size_t)(colon - p) : strlen(p);
-        if (len > 0 && len + 1 + strlen(cmd) < PATH_MAX) {
-            memcpy(out, p, len);
-            out[len] = '/';
-            strcpy(out + len + 1, cmd);
-            if (kindle_hp_is_fuse_executable(out)) {
-                return true;
-            }
-        }
-        if (!colon) break;
-        p = colon + 1;
-    }
-    return false;
+    return kindle_find_in_path(cmd, out);
 }
 
 /* Run an external helper with a strict monotonic deadline and bounded stdout capture.
@@ -641,31 +623,7 @@ static bool is_lower_hex(const char *s, size_t expected_len) {
 }
 
 static bool generate_nonce(char out[33]) {
-    uint8_t raw[16];
-    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return false;
-    size_t got = 0;
-    while (got < sizeof(raw)) {
-        ssize_t n = read(fd, raw + got, sizeof(raw) - got);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            close(fd);
-            return false;
-        }
-        if (n == 0) {
-            close(fd);
-            return false;
-        }
-        got += (size_t)n;
-    }
-    close(fd);
-    static const char hex[] = "0123456789abcdef";
-    for (size_t i = 0; i < 16; ++i) {
-        out[i * 2] = hex[raw[i] >> 4];
-        out[i * 2 + 1] = hex[raw[i] & 0xFU];
-    }
-    out[32] = '\0';
-    return true;
+    return kindle_generate_nonce_hex32(out);
 }
 
 static void unlink_lock_file(const struct sup_state *st, const char *name) {
@@ -1055,7 +1013,7 @@ static bool await_frame_guard(struct sup_state *st) {
 }
 
 static bool request_frame_guard(struct sup_state *st, const char *action) {
-    if (!frame_guard_is_current(st) || !st->display_owned) return false;
+    if (!frame_guard_is_current(st) || !st->disp.display_owned) return false;
     if (st->fg_sequence >= 2147483647U) return false;
     st->fg_sequence += 1U;
 
@@ -1399,150 +1357,6 @@ static void fallback_scan_awesome_and_props(struct sup_state *st, bool with_cove
 /* Display ownership (take_display / release_display)                         */
 /* -------------------------------------------------------------------------- */
 
-struct statusbar_probe_job {
-    bool has_upstart;
-    bool active;
-    pid_t pid;
-    int fd;
-};
-
-static void start_statusbar_status_probe(struct statusbar_probe_job *job) {
-    memset(job, 0, sizeof(*job));
-    job->fd = -1;
-    char p1[PATH_MAX], p2[PATH_MAX], p3[PATH_MAX];
-    if (!find_in_path("status", p1) || !find_in_path("stop", p2) || !find_in_path("start", p3)) {
-        return;
-    }
-    job->has_upstart = true;
-    int pfd[2];
-    if (!make_pipe_cloexec(pfd, true, false)) return;
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(pfd[0]);
-        close(pfd[1]);
-        return;
-    }
-    if (pid == 0) {
-        signal(SIGPIPE, SIG_DFL);
-        signal(SIGTERM, SIG_DFL);
-        signal(SIGINT, SIG_DFL);
-        signal(SIGHUP, SIG_DFL);
-        signal(SIGCHLD, SIG_DFL);
-        int devnull = open("/dev/null", O_RDWR);
-        if (devnull >= 0) {
-            (void)dup2(devnull, STDIN_FILENO);
-            (void)dup2(devnull, STDERR_FILENO);
-            if (devnull > 2) close(devnull);
-        }
-        (void)dup2(pfd[1], STDOUT_FILENO);
-        close(pfd[0]);
-        close(pfd[1]);
-        (void)setpgid(0, 0);
-        const char *argv[] = { p1, "statusbar", NULL };
-        execv(p1, (char *const *)argv);
-        _exit(127);
-    }
-    close(pfd[1]);
-    job->pid = pid;
-    job->fd = pfd[0];
-    job->active = true;
-}
-
-static void abort_statusbar_status_probe(struct statusbar_probe_job *job) {
-    if (!job->active) return;
-    close_fd_slot(&job->fd);
-    if (job->pid > 1) {
-        (void)kill(-job->pid, SIGKILL);
-        (void)kill(job->pid, SIGKILL);
-        int status = 0;
-        while (waitpid(job->pid, &status, 0) < 0 && errno == EINTR) {}
-    }
-    job->pid = 0;
-    job->active = false;
-}
-
-static bool finish_statusbar_stop(struct sup_state *st, struct statusbar_probe_job *job) {
-    if (!job->has_upstart) return true;
-
-    char out[MAX_CMD_OUTPUT];
-    out[0] = '\0';
-    int rc = -1;
-
-    if (job->active) {
-        size_t captured = 0;
-        bool eof = false;
-        bool reaped = false;
-        int status = 0;
-        uint64_t deadline = kindle_monotonic_ms() + CMD_TIMEOUT_MS;
-        for (;;) {
-            if (!eof) {
-                for (;;) {
-                    ssize_t n = read(job->fd, out + captured, sizeof(out) - 1 - captured);
-                    if (n > 0) {
-                        captured += (size_t)n;
-                        if (captured >= sizeof(out) - 1) {
-                            abort_statusbar_status_probe(job);
-                            launcher_log(st, "weread: Display preparation failed because statusbar state is unavailable.\n");
-                            return false;
-                        }
-                    } else if (n == 0) {
-                        eof = true;
-                        break;
-                    } else if (errno == EINTR) {
-                        continue;
-                    } else {
-                        break;
-                    }
-                }
-            }
-            if (!reaped) {
-                if (waitpid(job->pid, &status, WNOHANG) == job->pid) reaped = true;
-            }
-            if (reaped && eof) break;
-            if (kindle_monotonic_ms() >= deadline) {
-                abort_statusbar_status_probe(job);
-                launcher_log(st, "weread: Display preparation failed because statusbar state is unavailable.\n");
-                return false;
-            }
-            if (!eof) {
-                struct pollfd pf = { .fd = job->fd, .events = POLLIN, .revents = 0 };
-                (void)poll(&pf, 1, 10);
-            } else {
-                kindle_sleep_ms(5);
-            }
-        }
-        close_fd_slot(&job->fd);
-        job->pid = 0;
-        job->active = false;
-        out[captured] = '\0';
-        rc = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-    } else {
-        const char *status_argv[] = { "status", "statusbar", NULL };
-        rc = run_bounded_cmd(status_argv, CMD_TIMEOUT_MS, out, sizeof(out), NULL);
-    }
-
-    if (rc != 0) {
-        launcher_log(st, "weread: Display preparation failed because statusbar state is unavailable.\n");
-        return false;
-    }
-    if (strstr(out, "start/running") != NULL) {
-        st->statusbar_restore_required = true;
-        const char *stop_argv[] = { "stop", "statusbar", NULL };
-        if (run_bounded_cmd(stop_argv, CMD_TIMEOUT_MS, NULL, 0, NULL) != 0) {
-            launcher_log(st, "weread: Display preparation failed because statusbar stop was not confirmed.\n");
-            return false;
-        }
-        st->statusbar_stopped = true;
-        return true;
-    }
-    if (strstr(out, "stop/waiting") != NULL) {
-        return true;
-    }
-    launcher_log(st, "weread: Display preparation failed because statusbar state is unknown.\n");
-    return false;
-}
-
 static bool take_display(struct sup_state *st, bool is_startup) {
     if (!launch_frame_guard(st)) return false;
     launcher_mark(st, "frame_guard_spawned");
@@ -1557,8 +1371,9 @@ static bool take_display(struct sup_state *st, bool is_startup) {
 
     /* Overlap read-only Upstart `status statusbar` with frame-guard X11 init.
      * Mutating `stop statusbar` never runs until `await_frame_guard()` succeeds. */
-    struct statusbar_probe_job sb_probe;
-    start_statusbar_status_probe(&sb_probe);
+    struct kindle_statusbar_probe sb_probe;
+    kindle_statusbar_probe_init(&sb_probe);
+    (void)kindle_display_statusbar_probe_start(&sb_probe);
 
     /* Run the read-only startup snapshot in-process over our already-open D-Bus
      * socket WHILE weread-frame-guard initializes X11. Fall back to external
@@ -1596,13 +1411,14 @@ static bool take_display(struct sup_state *st, bool is_startup) {
     }
 
     if (!await_frame_guard(st)) {
-        abort_statusbar_status_probe(&sb_probe);
+        kindle_display_statusbar_probe_abort(&sb_probe);
         abort_snapshot_job(&snap_job);
         return false;
     }
     launcher_mark(st, "frame_guard_ready");
 
-    if (!finish_statusbar_stop(st, &sb_probe)) {
+    if (!kindle_display_statusbar_quiesce(&st->disp, &sb_probe, CMD_TIMEOUT_MS, true, false)) {
+        launcher_log(st, "weread: Display preparation failed because statusbar stop was not confirmed.\n");
         abort_snapshot_job(&snap_job);
         return false;
     }
@@ -1625,20 +1441,13 @@ static bool take_display(struct sup_state *st, bool is_startup) {
     copy_str(st->native_epdc, sizeof(st->native_epdc), snap.epdc);
     copy_str(st->native_portrait, sizeof(st->native_portrait), snap.portrait);
 
-    for (size_t i = 0; i < snap.wm_count; ++i) {
-        struct kindle_proc_info info;
-        if (!kindle_read_proc_info(snap.wm_pids[i], &info)) continue;
-        if (info.state != 'R' && info.state != 'S' && info.state != 'D' && info.state != 'I') {
-            continue;
-        }
-        if (!kindle_wm_pause_pid(&st->wm_list, snap.wm_pids[i])) {
-            launcher_log(st, "weread: Display preparation failed because window manager stop was not confirmed.\n");
-            return false;
-        }
+    if (!kindle_display_pause_wm_pids(&st->disp, snap.wm_pids, snap.wm_count, true)) {
+        launcher_log(st, "weread: Display preparation failed because window manager stop was not confirmed.\n");
+        return false;
     }
     launcher_mark(st, "wm_paused");
 
-    st->display_owned = true;
+    st->disp.display_owned = true;
     return true;
 }
 
@@ -1650,39 +1459,27 @@ static bool release_display(struct sup_state *st, bool retain_frame) {
         if (!stop_frame_guard(st)) ok = false;
     }
 
-    if (!st->display_owned && !st->statusbar_stopped &&
-        !st->statusbar_restore_required && st->wm_list.count == 0) {
+    if (!st->disp.display_owned && !st->disp.statusbar_stopped &&
+        !st->disp.statusbar_restore_required && st->disp.wm_list.count == 0) {
         return ok;
     }
 
-    size_t wm_before = st->wm_list.count;
-    size_t wm_resumed = kindle_wm_resume_all(&st->wm_list);
-    if (wm_resumed != wm_before) {
+    if (!kindle_display_resume_wm(&st->disp)) {
         launcher_log(st, "weread: Native step failed step=window-manager-continue.\n");
         ok = false;
     }
 
-    if (st->statusbar_stopped || st->statusbar_restore_required) {
-        const char *start_argv[] = { "start", "statusbar", NULL };
-        if (run_bounded_cmd(start_argv, CMD_TIMEOUT_MS, NULL, 0, NULL) == 0) {
-            st->statusbar_stopped = false;
-            st->statusbar_restore_required = false;
-        } else {
-            launcher_log(st, "weread: Native step failed step=statusbar-start.\n");
-            ok = false;
-        }
+    if (!kindle_display_statusbar_restore(&st->disp, CMD_TIMEOUT_MS)) {
+        launcher_log(st, "weread: Native step failed step=statusbar-start.\n");
+        ok = false;
     }
 
-    char xrefresh_path[PATH_MAX];
-    if (find_in_path("xrefresh", xrefresh_path)) {
-        const char *xr_argv[] = { "xrefresh", NULL };
-        if (run_bounded_cmd(xr_argv, CMD_TIMEOUT_MS, NULL, 0, NULL) != 0) {
-            launcher_log(st, "weread: Native step failed step=native-redraw.\n");
-            ok = false;
-        }
+    if (!kindle_display_xrefresh(NULL, CMD_TIMEOUT_MS)) {
+        launcher_log(st, "weread: Native step failed step=native-redraw.\n");
+        ok = false;
     }
 
-    if (ok) st->display_owned = false;
+    if (ok) st->disp.display_owned = false;
     return ok;
 }
 
@@ -2046,21 +1843,15 @@ static bool stop_application(struct sup_state *st) {
 /* -------------------------------------------------------------------------- */
 
 static bool cover_sleep_can_own_display(const struct sup_state *st) {
-    if (!st->cover_sleep_supported || !st->display_owned || st->wm_list.count == 0) {
+    if (!st->cover_sleep_supported || !st->disp.display_owned) {
         return false;
     }
     /* Never suppress a device passcode screen. Recheck on every transition. */
     struct stat pw_st;
-    if (lstat("/var/local/system/userpasswdenabled", &pw_st) == 0 || errno != ENOENT) {
+    if (lstat(KINDLE_DEFAULT_PASSCODE_MARKER, &pw_st) == 0 || errno != ENOENT) {
         return false;
     }
-    for (size_t i = 0; i < st->wm_list.count; ++i) {
-        struct kindle_proc_info info;
-        if (!kindle_read_proc_info(st->wm_list.entries[i].pid, &info)) return false;
-        if (info.birth != st->wm_list.entries[i].birth) return false;
-        if (info.state != 'T' && info.state != 't') return false;
-    }
-    return true;
+    return kindle_cover_sleep_wm_still_paused(&st->disp.wm_list);
 }
 
 static bool attempt_managed_sleep(struct sup_state *st) {
@@ -3219,7 +3010,7 @@ int weread_supervisor_main(int argc, char **argv) {
     st.fg_life_fd = -1;
     st.dbus.fd = -1;
     st.lipc_fd = -1;
-    kindle_wm_list_init(&st.wm_list);
+    kindle_display_ctl_init(&st.disp);
     const char *timing_env = getenv("WEREAD_LAUNCHER_TIMING");
     st.timing_enabled = (timing_env && strcmp(timing_env, "1") == 0);
     launcher_mark(&st, "enter");
