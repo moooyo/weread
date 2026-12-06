@@ -87,7 +87,10 @@ if [ "$WEREAD_SYMBOL_ORDERING" = "1" ] && [ "$HAS_RUST_LLD" = "1" ] && command -
     ORDERED_RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-feature=+neon -C linker=rust-lld -C linker-flavor=ld.lld -C link-arg=-L$STUB_DIR -C link-arg=-T$RODATA_BUCKETS_LD -C link-arg=--symbol-ordering-file=$ORDER_FILE -C link-arg=--no-warn-symbol-ordering -C link-arg=--Map=$MAP_FILE"
     RUSTFLAGS="$ORDERED_RUSTFLAGS" \
         cargo zigbuild --locked --profile "$CARGO_PROFILE" --no-default-features --features "$WEREAD_KINDLE_FEATURES" --target "$TARGET"
-    APP_RS=$(find "$PROFILE_DIR/build" -path '*/out/app.rs' | head -n 1)
+    APP_RS=$(find "$PROFILE_DIR/build" -path '*/weread-ui-*/out/app.rs' | head -n 1)
+    if [ -z "$APP_RS" ]; then
+        APP_RS=$(find "$PROFILE_DIR/build" -path '*/out/app.rs' | head -n 1)
+    fi
     if [ -z "$APP_RS" ]; then
         printf '%s\n' 'error: could not locate generated app.rs for symbol ordering' >&2
         exit 1

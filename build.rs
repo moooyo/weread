@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     env,
     fmt::Write,
     fs,
@@ -21,117 +20,6 @@ const BUNDLED_FONT_FILES: &[(&str, &str)] = &[
     ("SERIF_MEDIUM", "NotoSerifSC-Medium.otf"),
     ("SERIF_BOLD", "NotoSerifSC-Bold.otf"),
 ];
-
-/// Strip compiler-generated `sp::BitmapFont` fallback blobs (e.g. host DejaVu Sans
-/// emitted by `EmbedForSoftwareRenderer`) and their `register_bitmap_font` calls
-/// from `OUT_DIR/app.rs`, while preserving all pre-rasterized `sp::StaticTextures`
-/// SVG icon resources.
-fn strip_unused_bitmap_fonts(app_rs: &Path) {
-    let source = fs::read_to_string(app_rs).expect("Read generated Slint app.rs");
-    let mut stripped_names = Vec::new();
-    let mut out = String::with_capacity(source.len());
-    let bytes = source.as_bytes();
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        let line_end = source[i..]
-            .find('\n')
-            .map_or(bytes.len(), |offset| i + offset);
-        let header = &source[i..line_end];
-        let trimmed = header.trim_start();
-        if trimmed.starts_with("static SLINT_EMBEDDED_RESOURCE_")
-            && trimmed.contains("BitmapFont")
-        {
-            let leading = header.len() - trimmed.len();
-            let name_start = i + leading + "static ".len();
-            let name_end = source[name_start..]
-                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                .map_or(line_end, |offset| name_start + offset);
-            stripped_names.push(source[name_start..name_end].to_owned());
-
-            // Skip balanced `{ ... }` block through trailing `;`, respecting Rust
-            // string and char literals (e.g. `code_point : '{'` or `'}'`).
-            let mut j = i;
-            let mut depth = 0usize;
-            let mut seen_brace = false;
-            while j < bytes.len() {
-                let b = bytes[j];
-                if b == b'"' {
-                    j += 1;
-                    while j < bytes.len() {
-                        if bytes[j] == b'\\' {
-                            j += 2;
-                            continue;
-                        }
-                        if bytes[j] == b'"' {
-                            j += 1;
-                            break;
-                        }
-                        j += 1;
-                    }
-                    continue;
-                }
-                if b == b'\'' {
-                    if j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
-                        j += 2;
-                        while j < bytes.len() && bytes[j] != b'\'' {
-                            j += 1;
-                        }
-                        if j < bytes.len() {
-                            j += 1;
-                        }
-                        continue;
-                    } else if j + 2 < bytes.len() && bytes[j + 2] == b'\'' {
-                        j += 3;
-                        continue;
-                    } else if j + 1 < bytes.len() {
-                        if let Some(ch) = source[j + 1..].chars().next() {
-                            let next_pos = j + 1 + ch.len_utf8();
-                            if next_pos < bytes.len() && bytes[next_pos] == b'\'' {
-                                j = next_pos + 1;
-                                continue;
-                            }
-                        }
-                    }
-                }
-                if b == b'{' {
-                    depth += 1;
-                    seen_brace = true;
-                } else if b == b'}' {
-                    depth = depth.saturating_sub(1);
-                } else if b == b';' && seen_brace && depth == 0 {
-                    j += 1;
-                    break;
-                }
-                j += 1;
-            }
-            i = j;
-            continue;
-        }
-        let next_nl = if line_end < bytes.len() {
-            line_end + 1
-        } else {
-            bytes.len()
-        };
-        out.push_str(&source[i..next_nl]);
-        i = next_nl;
-    }
-
-    if stripped_names.is_empty() {
-        return;
-    }
-
-    let mut filtered = String::with_capacity(out.len());
-    for line in out.split_inclusive('\n') {
-        if line.contains("register_bitmap_font")
-            && stripped_names.iter().any(|name| line.contains(name.as_str()))
-        {
-            continue;
-        }
-        filtered.push_str(line);
-    }
-    fs::write(app_rs, filtered).expect("Write stripped Slint app.rs");
-}
 
 fn prepare_bundled_fonts(output: &Path) {
     let directory = output.join("fonts");
@@ -259,39 +147,6 @@ fn prepare_bundled_fonts(output: &Path) {
 }
 
 fn main() {
-    println!("cargo:rerun-if-changed=assets/i18n/zh-CN.json");
-    println!("cargo:rerun-if-changed=assets/design-tokens.json");
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
     prepare_bundled_fonts(&output);
-    let labels: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(
-        &fs::read("assets/i18n/zh-CN.json").expect("Read interface translations"),
-    )
-    .expect("Parse interface translations");
-    let mut translations = String::from("export global Strings {\n");
-    for (key, value) in labels {
-        let value = serde_json::to_string(value.as_str().expect("Translation must be text"))
-            .expect("Escape translation");
-        translations.push_str(&format!(
-            "    out property <string> {}: {};\n",
-            key.replace('_', "-"),
-            value
-        ));
-    }
-    translations.push_str("}\n");
-    fs::write(output.join("strings.slint"), translations).expect("Write generated translations");
-    let scale_factor = if env::var_os("CARGO_FEATURE_KINDLE").is_some() {
-        2.0
-    } else {
-        1.0
-    };
-    let ui_kit = PathBuf::from("third_party/kindle-dev-kit/ui");
-    let configuration = slint_build::CompilerConfiguration::new()
-        .with_include_paths(vec![output.clone()])
-        .with_library_paths(HashMap::from([("kindle-ui".into(), ui_kit)]))
-        .with_style("fluent".into())
-        .embed_resources(slint_build::EmbedResourcesKind::EmbedForSoftwareRenderer)
-        .with_scale_factor(scale_factor);
-    slint_build::compile_with_config("ui/app.slint", configuration)
-        .expect("Compile the application interface");
-    strip_unused_bitmap_fonts(&output.join("app.rs"));
 }

@@ -7,7 +7,7 @@ description = "Independent e-ink reading client with a Rust application core and
 publish = false
 
 [workspace]
-members = ["vendor/swash"]
+members = ["vendor/swash", "ui/crate"]
 default-members = ["."]
 exclude = [
     "vendor/i-slint-core",
@@ -20,7 +20,7 @@ resolver = "3"
 [features]
 default = ["desktop"]
 desktop = ["slint/backend-winit", "slint/renderer-software"]
-kindle = ["dep:slint-backend-kindle", "slint-backend-kindle?/static-default-font", "kindle-imaging/c-neon"]
+kindle = ["dep:slint-backend-kindle", "slint-backend-kindle?/static-default-font", "kindle-imaging/c-neon", "weread-ui/kindle"]
 trial-library-frame = []
 bundled-font-preflight = ["dep:anyhow", "dep:owned_ttf_parser", "dep:sha2"]
 startup-orientation-reuse = ["slint-backend-kindle?/startup-orientation-reuse"]
@@ -56,6 +56,7 @@ slint = { version = "=1.17.1", default-features = false, features = ["std", "com
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs"] }
 url = "2"
+weread-ui = { path = "ui/crate" }
 zip = { version = "=4.6.1", path = "vendor/zip", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -68,7 +69,6 @@ kindle-fonts = { path = "third_party/kindle-dev-kit/crates/kindle-fonts" }
 owned_ttf_parser = { version = "0.25", optional = true }
 serde_json = "1"
 sha2 = { version = "0.10", optional = true }
-slint-build = "=1.17.1"
 
 [dev-dependencies]
 tempfile = "3"
@@ -173,6 +173,11 @@ opt-level = 3
 inherits = "release"
 lto = "thin"
 codegen-units = 1
+
+# Skip heavy LLVM optimization on the generated Slint UI glue crate during day-to-day
+# iteration while keeping hot software-rendering/imaging crates at `opt-level = 3`.
+[profile.release-fast.package.weread-ui]
+opt-level = 0
 
 [profile.dev]
 debug = 0

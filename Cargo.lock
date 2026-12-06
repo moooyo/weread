@@ -6278,13 +6278,22 @@ dependencies = [
  "skrifa",
  "slint",
  "slint-backend-kindle",
- "slint-build",
  "swash",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "url",
+ "weread-ui",
  "zip",
+]
+
+[[package]]
+name = "weread-ui"
+version = "0.2.0"
+dependencies = [
+ "serde_json",
+ "slint",
+ "slint-build",
 ]
 
 [[package]]

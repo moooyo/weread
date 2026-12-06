@@ -21,6 +21,4 @@ pub mod source;
 pub mod statistics;
 pub mod store;
 
-pub mod ui {
-    slint::include_modules!();
-}
+pub use weread_ui as ui;

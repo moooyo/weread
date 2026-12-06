@@ -477,6 +477,7 @@ def classify_startup_phase(
                 "weread::domain",
                 "weread::session",
                 "weread::ui::",
+                "weread_ui::",
                 "clap",
                 "anstream::",
                 "anstyle",
