@@ -2637,6 +2637,13 @@ impl FileCache {
             let gray = image::GrayImage::from_raw(w, h, pixels)
                 .context("build direct-luma cover image")?;
             image::DynamicImage::ImageLuma8(gray)
+        } else if let Some((w, h, pixels)) =
+            kindle_imaging::decode_webp_direct_luma(bytes, 8192, 8192, 64 * 1024 * 1024)
+                .context("decode upstream cover")?
+        {
+            let gray = image::GrayImage::from_raw(w, h, pixels)
+                .context("build direct-luma cover image")?;
+            image::DynamicImage::ImageLuma8(gray)
         } else {
             let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
             let mut limits = image::Limits::default();
@@ -2721,6 +2728,16 @@ impl FileCache {
         check_preparation_cancelled(cancelled)?;
         let grayscale = if let Some((w, h, pixels)) =
             kindle_imaging::decode_jpeg_direct_luma(bytes, 8192, 8192, 64 * 1024 * 1024)
+                .context("decode canonical image")?
+        {
+            check_preparation_cancelled(cancelled)?;
+            let gray = image::GrayImage::from_raw(w, h, pixels)
+                .context("build direct-luma canonical image")?;
+            image::DynamicImage::ImageLuma8(gray)
+                .thumbnail(width, height)
+                .into_luma8()
+        } else if let Some((w, h, pixels)) =
+            kindle_imaging::decode_webp_direct_luma(bytes, 8192, 8192, 64 * 1024 * 1024)
                 .context("decode canonical image")?
         {
             check_preparation_cancelled(cancelled)?;

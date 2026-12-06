@@ -3154,6 +3154,19 @@ fn prepare_asset(asset: &ImageAsset) -> Result<PreparedAsset> {
                 .thumbnail(OUTPUT_WIDTH, OUTPUT_HEIGHT)
                 .into_luma8()
         }
+    } else if let Some((ww, wh, pixels)) =
+        kindle_imaging::decode_webp_direct_luma(&asset.bytes, 8192, 8192, 64 * 1024 * 1024)
+            .context("decode chapter image")?
+    {
+        let gray = image::GrayImage::from_raw(ww, wh, pixels)
+            .context("build direct-luma chapter image")?;
+        if ww <= OUTPUT_WIDTH && wh <= OUTPUT_HEIGHT {
+            gray
+        } else {
+            image::DynamicImage::ImageLuma8(gray)
+                .thumbnail(OUTPUT_WIDTH, OUTPUT_HEIGHT)
+                .into_luma8()
+        }
     } else {
         let mut reader = image::ImageReader::new(Cursor::new(&asset.bytes)).with_guessed_format()?;
         reader.limits(limits);
