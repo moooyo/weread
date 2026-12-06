@@ -167,6 +167,6 @@ incremental = true
 
 [patch.crates-io]
 i-slint-core = { path = "vendor/i-slint-core" }
-i-slint-renderer-software = { path = "vendor/i-slint-renderer-software" }
+i-slint-renderer-software = { path = "third_party/kindle-dev-kit/vendor/i-slint-renderer-software" }
 swash = { path = "vendor/swash" }
 zeno = { path = "vendor/zeno" }
