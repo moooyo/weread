@@ -19,7 +19,6 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 LAUNCHER_C = ROOT / "packaging/kindle/weread_launcher.c"
 SUPERVISOR_C = ROOT / "packaging/kindle/weread_supervisor.c"
-SNAPSHOT_C = ROOT / "packaging/kindle/weread_snapshot.c"
 HOT_PAGES_DIR = ROOT / "third_party/kindle-dev-kit/c/hot_pages"
 HOT_PAGES_C = HOT_PAGES_DIR / "kindle_hot_pages.c"
 KIT_LAUNCHER_DIR = ROOT / "third_party/kindle-dev-kit/c/launcher"
@@ -29,6 +28,7 @@ KIT_DBUS_C = KIT_DBUS_DIR / "kindle_dbus.c"
 KIT_NQ_DIR = ROOT / "third_party/kindle-dev-kit/c/native_query"
 KIT_NQ_C = KIT_NQ_DIR / "kindle_native_query.c"
 KIT_EVDEV_C = KIT_NQ_DIR / "kindle_evdev_probe.c"
+KIT_SS_C = KIT_NQ_DIR / "kindle_startup_snapshot.c"
 DOCUMENT_SH = ROOT / "packaging/kindle/document-launcher.sh"
 
 
@@ -306,12 +306,12 @@ class WereadNativeSupervisorTests(unittest.TestCase):
                 str(KIT_NQ_DIR),
                 str(LAUNCHER_C),
                 str(SUPERVISOR_C),
-                str(SNAPSHOT_C),
                 str(HOT_PAGES_C),
                 str(KIT_LAUNCHER_C),
                 str(KIT_DBUS_C),
                 str(KIT_NQ_C),
                 str(KIT_EVDEV_C),
+                str(KIT_SS_C),
                 "-o",
                 str(cls.bin),
             ],
@@ -1021,6 +1021,84 @@ if gen == "1":
             )
             tr = fx["trace"].read_text(encoding="utf-8")
             self.assertIn("wifi_wizard_dialog", tr)
+
+    def test_statusbar_stop_waiting_skips_stop_and_start(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="weread-sup-sbwait-") as tmp:
+            root = Path(tmp)
+            fx = self._make_fixture(root)
+            write_executable(
+                fx["bin"] / "status",
+                f'#!/bin/sh\necho "status:$*" >>"{fx["trace"]}"\necho "statusbar stop/waiting"\n',
+            )
+            write_executable(
+                fx["app"] / "weread",
+                """#!/usr/bin/python3 -I
+import os, pathlib, time
+lock = pathlib.Path(os.environ["WEREAD_LAUNCH_CONTEXT_DIR"])
+gen = os.environ["WEREAD_LAUNCH_GENERATION"]
+tok = os.environ["WEREAD_LAUNCH_TOKEN"]
+while not (lock / "display-ready").is_file():
+    time.sleep(0.01)
+(lock / "ordinary-exit").write_text(f"{gen}:{tok}\\n")
+""",
+            )
+            proc = subprocess.run(
+                [str(self.bin), "--detached"],
+                env=fx["env"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertFalse(fx["lock"].exists())
+            self.assertEqual(
+                fx["trace"].read_text(encoding="utf-8").splitlines(),
+                ["status:statusbar", "xrefresh"],
+            )
+
+    def test_external_native_query_fallback_when_forced(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="weread-sup-extq-") as tmp:
+            root = Path(tmp)
+            fx = self._make_fixture(root)
+            fx["env"]["WEREAD_TEST_EXTERNAL_SNAPSHOT"] = "1"
+            write_executable(
+                fx["app"] / "weread-native-query",
+                """#!/usr/bin/python3 -I
+print("wm_state=running")
+print("wm_pids=none")
+print("cover_sleep=1")
+print("epdc=Y8INV")
+print("portrait=D:3")
+""",
+            )
+            report = root / "ext-snap.json"
+            write_executable(
+                fx["app"] / "weread",
+                f"""#!/usr/bin/python3 -I
+import json, os, pathlib, time
+lock = pathlib.Path(os.environ["WEREAD_LAUNCH_CONTEXT_DIR"])
+gen = os.environ["WEREAD_LAUNCH_GENERATION"]
+tok = os.environ["WEREAD_LAUNCH_TOKEN"]
+while not (lock / "display-ready").is_file():
+    time.sleep(0.01)
+pathlib.Path("{report}").write_text(json.dumps({{
+    "epdc": (lock / "native-epdc-mode").read_text().strip(),
+    "portrait": (lock / "native-portrait-calibration").read_text().strip(),
+}}))
+(lock / "ordinary-exit").write_text(f"{{gen}}:{{tok}}\\n")
+""",
+            )
+            proc = subprocess.run(
+                [str(self.bin), "--detached"],
+                env=fx["env"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            info = json.loads(report.read_text(encoding="utf-8"))
+            self.assertTrue(info["epdc"].endswith(":Y8INV"))
+            self.assertTrue(info["portrait"].endswith(":D:3"))
 
 
 if __name__ == "__main__":

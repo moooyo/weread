@@ -1,4 +1,4 @@
-/* Stage 2 native C11 Kindle supervisor for WeRead.
+/* Stage 3 native C11 Kindle supervisor for WeRead.
  *
  * Replaces `launch.sh` cold-start shell overhead, `weread-native-query` startup
  * subprocess, and steady-state supervision using shared `kindle-dev-kit` static
@@ -10,10 +10,10 @@
 #define _GNU_SOURCE
 
 #include "weread_supervisor.h"
-#include "weread_snapshot.h"
 #include "kindle_dbus.h"
 #include "kindle_hot_pages.h"
 #include "kindle_launcher.h"
+#include "kindle_startup_snapshot.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -1204,7 +1204,7 @@ static void abort_snapshot_job(struct snapshot_job *job) {
 }
 
 static bool parse_snapshot_output(const char *buf, bool with_cover, bool with_theme,
-                                  struct weread_snapshot_result *out) {
+                                  struct kindle_startup_snapshot_result *out) {
     memset(out, 0, sizeof(*out));
     out->cover_sleep = -1;
 
@@ -1275,7 +1275,7 @@ static bool parse_snapshot_output(const char *buf, bool with_cover, bool with_th
 }
 
 /* Returns: 0 ok, 2 fallback-allowed, 1 hard error. */
-static int finish_snapshot_job(struct snapshot_job *job, struct weread_snapshot_result *out) {
+static int finish_snapshot_job(struct snapshot_job *job, struct kindle_startup_snapshot_result *out) {
     if (!job->active) return 2;
 
     char buf[MAX_CMD_OUTPUT];
@@ -1332,7 +1332,7 @@ static int finish_snapshot_job(struct snapshot_job *job, struct weread_snapshot_
 }
 
 static void fallback_scan_awesome_and_props(struct sup_state *st, bool with_cover,
-                                            struct weread_snapshot_result *out) {
+                                            struct kindle_startup_snapshot_result *out) {
     memset(out, 0, sizeof(*out));
     out->cover_sleep = with_cover ? 0 : -1;
     snprintf(out->wm_state, sizeof(out->wm_state), "%s", "none");
@@ -1399,14 +1399,129 @@ static void fallback_scan_awesome_and_props(struct sup_state *st, bool with_cove
 /* Display ownership (take_display / release_display)                         */
 /* -------------------------------------------------------------------------- */
 
-static bool stop_statusbar_if_present(struct sup_state *st) {
+struct statusbar_probe_job {
+    bool has_upstart;
+    bool active;
+    pid_t pid;
+    int fd;
+};
+
+static void start_statusbar_status_probe(struct statusbar_probe_job *job) {
+    memset(job, 0, sizeof(*job));
+    job->fd = -1;
     char p1[PATH_MAX], p2[PATH_MAX], p3[PATH_MAX];
     if (!find_in_path("status", p1) || !find_in_path("stop", p2) || !find_in_path("start", p3)) {
-        return true;
+        return;
     }
+    job->has_upstart = true;
+    int pfd[2];
+    if (!make_pipe_cloexec(pfd, true, false)) return;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return;
+    }
+    if (pid == 0) {
+        signal(SIGPIPE, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGHUP, SIG_DFL);
+        signal(SIGCHLD, SIG_DFL);
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            (void)dup2(devnull, STDIN_FILENO);
+            (void)dup2(devnull, STDERR_FILENO);
+            if (devnull > 2) close(devnull);
+        }
+        (void)dup2(pfd[1], STDOUT_FILENO);
+        close(pfd[0]);
+        close(pfd[1]);
+        (void)setpgid(0, 0);
+        const char *argv[] = { p1, "statusbar", NULL };
+        execv(p1, (char *const *)argv);
+        _exit(127);
+    }
+    close(pfd[1]);
+    job->pid = pid;
+    job->fd = pfd[0];
+    job->active = true;
+}
+
+static void abort_statusbar_status_probe(struct statusbar_probe_job *job) {
+    if (!job->active) return;
+    close_fd_slot(&job->fd);
+    if (job->pid > 1) {
+        (void)kill(-job->pid, SIGKILL);
+        (void)kill(job->pid, SIGKILL);
+        int status = 0;
+        while (waitpid(job->pid, &status, 0) < 0 && errno == EINTR) {}
+    }
+    job->pid = 0;
+    job->active = false;
+}
+
+static bool finish_statusbar_stop(struct sup_state *st, struct statusbar_probe_job *job) {
+    if (!job->has_upstart) return true;
+
     char out[MAX_CMD_OUTPUT];
-    const char *status_argv[] = { "status", "statusbar", NULL };
-    int rc = run_bounded_cmd(status_argv, CMD_TIMEOUT_MS, out, sizeof(out), NULL);
+    out[0] = '\0';
+    int rc = -1;
+
+    if (job->active) {
+        size_t captured = 0;
+        bool eof = false;
+        bool reaped = false;
+        int status = 0;
+        uint64_t deadline = kindle_monotonic_ms() + CMD_TIMEOUT_MS;
+        for (;;) {
+            if (!eof) {
+                for (;;) {
+                    ssize_t n = read(job->fd, out + captured, sizeof(out) - 1 - captured);
+                    if (n > 0) {
+                        captured += (size_t)n;
+                        if (captured >= sizeof(out) - 1) {
+                            abort_statusbar_status_probe(job);
+                            launcher_log(st, "weread: Display preparation failed because statusbar state is unavailable.\n");
+                            return false;
+                        }
+                    } else if (n == 0) {
+                        eof = true;
+                        break;
+                    } else if (errno == EINTR) {
+                        continue;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if (!reaped) {
+                if (waitpid(job->pid, &status, WNOHANG) == job->pid) reaped = true;
+            }
+            if (reaped && eof) break;
+            if (kindle_monotonic_ms() >= deadline) {
+                abort_statusbar_status_probe(job);
+                launcher_log(st, "weread: Display preparation failed because statusbar state is unavailable.\n");
+                return false;
+            }
+            if (!eof) {
+                struct pollfd pf = { .fd = job->fd, .events = POLLIN, .revents = 0 };
+                (void)poll(&pf, 1, 10);
+            } else {
+                kindle_sleep_ms(5);
+            }
+        }
+        close_fd_slot(&job->fd);
+        job->pid = 0;
+        job->active = false;
+        out[captured] = '\0';
+        rc = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    } else {
+        const char *status_argv[] = { "status", "statusbar", NULL };
+        rc = run_bounded_cmd(status_argv, CMD_TIMEOUT_MS, out, sizeof(out), NULL);
+    }
+
     if (rc != 0) {
         launcher_log(st, "weread: Display preparation failed because statusbar state is unavailable.\n");
         return false;
@@ -1432,7 +1547,7 @@ static bool take_display(struct sup_state *st, bool is_startup) {
     if (!launch_frame_guard(st)) return false;
     launcher_mark(st, "frame_guard_spawned");
 
-    struct weread_snapshot_result snap;
+    struct kindle_startup_snapshot_result snap;
     memset(&snap, 0, sizeof(snap));
     snap.cover_sleep = -1;
     bool snap_ready = false;
@@ -1440,14 +1555,38 @@ static bool take_display(struct sup_state *st, bool is_startup) {
     memset(&snap_job, 0, sizeof(snap_job));
     snap_job.fd = -1;
 
+    /* Overlap read-only Upstart `status statusbar` with frame-guard X11 init.
+     * Mutating `stop statusbar` never runs until `await_frame_guard()` succeeds. */
+    struct statusbar_probe_job sb_probe;
+    start_statusbar_status_probe(&sb_probe);
+
     /* Run the read-only startup snapshot in-process over our already-open D-Bus
      * socket WHILE weread-frame-guard initializes X11. Fall back to external
      * `weread-native-query` only when D-Bus is unavailable. */
     if (st->use_dbus && !cfg_force_external_snapshot()) {
+        struct kindle_startup_snapshot_opts ss_opts;
+        memset(&ss_opts, 0, sizeof(ss_opts));
+        ss_opts.profile = st->profile;
+        ss_opts.wm_comm = "awesome";
+        ss_opts.with_cover_sleep = is_startup;
+        ss_opts.with_native_theme = native_theme_supported(st);
+        ss_opts.fb_rotate_override = -1;
+#ifdef WEREAD_LAUNCHER_TEST_FIXTURE
+        ss_opts.proc_root = getenv("WEREAD_TEST_PROC_ROOT");
+        ss_opts.dev_input_root = getenv("WEREAD_TEST_DEV_INPUT");
+        ss_opts.sysfs_input_root = getenv("WEREAD_TEST_SYSFS_INPUT");
+        ss_opts.allow_mock_evdev = (getenv("WEREAD_TEST_EVDEV_MOCK") != NULL);
+        const char *rot_env = getenv("WEREAD_TEST_FB_ROTATE");
+        if (rot_env && *rot_env) {
+            uint64_t r = 0;
+            if (kindle_parse_u64_strict(rot_env, strlen(rot_env), &r) && r <= 3U) {
+                ss_opts.fb_rotate_override = (int)r;
+            }
+        }
+#endif
         uint64_t deadline = kindle_dbus_monotonic_ms();
         if (deadline != UINT64_MAX) deadline += SNAPSHOT_TIMEOUT_MS;
-        if (weread_run_inprocess_snapshot(&st->dbus, st->profile, is_startup,
-                                          native_theme_supported(st), deadline, &snap)) {
+        if (kindle_startup_snapshot_run(&st->dbus, &ss_opts, deadline, &snap)) {
             snap_ready = true;
             launcher_mark(st, "snapshot_done");
         }
@@ -1457,12 +1596,13 @@ static bool take_display(struct sup_state *st, bool is_startup) {
     }
 
     if (!await_frame_guard(st)) {
+        abort_statusbar_status_probe(&sb_probe);
         abort_snapshot_job(&snap_job);
         return false;
     }
     launcher_mark(st, "frame_guard_ready");
 
-    if (!stop_statusbar_if_present(st)) {
+    if (!finish_statusbar_stop(st, &sb_probe)) {
         abort_snapshot_job(&snap_job);
         return false;
     }

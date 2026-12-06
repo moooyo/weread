@@ -29,6 +29,7 @@ REQUIRED = (
     "documents/weread.sh",
     "weread/launch.sh",
     "weread/app/weread",
+    "weread/app/weread-launcher",
     "weread/app/weread-frame-guard",
     "weread/app/weread-native-query",
     "weread/app/README.md",
@@ -38,9 +39,7 @@ REQUIRED = (
     "weread/app/manifest.draft.json",
 )
 
-OPTIONAL_EXECUTABLES = (
-    "weread/app/weread-launcher",
-)
+OPTIONAL_EXECUTABLES: tuple[str, ...] = ()
 
 EXECUTABLE_INPUTS = frozenset((
     "documents/weread.sh",
