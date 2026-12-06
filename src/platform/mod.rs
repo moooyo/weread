@@ -110,7 +110,7 @@ pub struct FrameRenderSpec {
 #[derive(Clone)]
 pub struct PreRenderedGrayFrame {
     pub spec: FrameRenderSpec,
-    pub pixels: Arc<[u8]>,
+    pub pixels: Arc<Vec<u8>>,
 }
 
 /// A complete raw image rectangle in unrotated physical framebuffer pixels.

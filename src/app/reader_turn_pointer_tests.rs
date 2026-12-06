@@ -494,7 +494,7 @@ fn prerendered_next_page_queues_fast_frame_and_commits_position_after_present() 
             *self.rendered_calls.lock().unwrap() += 1;
             Some(PreRenderedGrayFrame {
                 spec,
-                pixels: Arc::from(vec![0xaa; (spec.width * spec.height) as usize]),
+                pixels: Arc::new(vec![0xaa; (spec.width * spec.height) as usize]),
             })
         }
         fn queue_prerendered_frame(
@@ -845,7 +845,7 @@ fn inline_illustration_pages_predecode_and_use_route_b_with_hardware_y4_regions(
         ) -> Option<PreRenderedGrayFrame> {
             Some(PreRenderedGrayFrame {
                 spec,
-                pixels: Arc::from(vec![0xbb; (spec.width * spec.height) as usize]),
+                pixels: Arc::new(vec![0xbb; (spec.width * spec.height) as usize]),
             })
         }
         fn queue_prerendered_frame(
