@@ -1,3 +1,4 @@
+import { KindleTabStrip, KindleTabItem } from "@kindle-ui/shell/index.slint";
 import { Theme } from "theme.slint";
 import { Strings } from "strings.slint";
 import { ActionButton, IconButton, Icon, HeaderPager, PageHeader, ProgressTrack, SwipeTouchArea, FilterChip, DashedOutline, PressArea } from "widgets.slint";
@@ -441,6 +442,16 @@ export component LibraryScreen inherits Rectangle {
 
 component DetailContent inherits Rectangle {
     background: Theme.paper;
+    property <[KindleTabItem]> scribe-tabs: [
+        {id: "toc", label: DetailModel.catalog-label, count: 0},
+        {id: "reviews", label: DetailModel.reviews-label, count: 0},
+        {id: "notes", label: DetailModel.notes-label, count: 0},
+    ];
+    property <[KindleTabItem]> pw-tabs: [
+        {id: "intro", label: Strings.introduction, count: 0},
+        {id: "toc", label: DetailModel.catalog-label, count: 0},
+        {id: "reviews", label: DetailModel.reviews-label, count: 0},
+    ];
     property <length> content-padding: Theme.scribe ? 0px : Theme.page-margin;
     property <length> status-height: DetailModel.status != "" ? 32px : 0px;
     property <length> controls-height: DetailModel.tab == "toc" ? 48px : DetailModel.tab == "reviews" ? (Theme.scribe ? 64px : 52px) : 0px;
@@ -472,17 +483,17 @@ component DetailContent inherits Rectangle {
     VerticalLayout {
         x: 0px; y: 0px; width: root.width; height: root.height;
         spacing: 0px;
-        Rectangle {
+        KindleTabStrip {
             height: 48px;
-            HorizontalLayout {
-                x: 0px; y: 0px; width: parent.width; height: parent.height;
-                spacing: 0px;
-                if !Theme.scribe: SortTab { text: Strings.introduction; selected: DetailModel.tab == "intro"; horizontal-stretch: 1; clicked => { DetailModel.event("tab", "intro"); } }
-                SortTab { text: DetailModel.catalog-label; selected: DetailModel.tab == "toc"; horizontal-stretch: 1; clicked => { root.follow-current = true; DetailModel.event("tab", "toc"); root.reveal-current(); } }
-                SortTab { text: DetailModel.reviews-label; selected: DetailModel.tab == "reviews"; horizontal-stretch: 1; clicked => { DetailModel.event("tab", "reviews"); } }
-                if Theme.scribe: SortTab { text: DetailModel.notes-label; selected: DetailModel.tab == "notes"; horizontal-stretch: 1; clicked => { DetailModel.event("tab", "notes"); } }
+            edge: 0px;
+            show-rule: true;
+            active-id: DetailModel.tab;
+            tabs: Theme.scribe ? root.scribe-tabs : root.pw-tabs;
+            selected(id) => {
+                if id == "toc" { root.follow-current = true; }
+                DetailModel.event("tab", id);
+                if id == "toc" { root.reveal-current(); }
             }
-            Rectangle { x: 0px; y: parent.height - 1px; width: parent.width; height: 1px; background: Theme.line; }
         }
         if root.controls-height > 0px: Rectangle {
             height: root.controls-height;

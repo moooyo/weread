@@ -1,5 +1,5 @@
 import { KindleIconButton, KindleProgressTrack, KindleToggleRow } from "@kindle-ui/base/widgets.slint";
-import { KindlePageHeader, KindleFilterChip, KindleRadioRow, KindleChoiceTile, KindleSwipeArea } from "@kindle-ui/shell/index.slint";
+import { KindlePageHeader, KindleFilterChip, KindleRadioRow, KindleChoiceTile, KindleSwipeArea, KindleToast } from "@kindle-ui/shell/index.slint";
 import { Theme } from "theme.slint";
 import { Strings } from "strings.slint";
 
@@ -180,14 +180,9 @@ export component HeaderPager inherits Rectangle {
     IconButton { x: parent.width - 48px; y: 0px; width: 48px; icon: "next"; label: Strings.page-forward; enabled: root.current < root.total; clicked => { root.step(1); } }
 }
 
-export component Toast inherits Rectangle {
-    in property <string> message;
+export component Toast inherits KindleToast {
     x: Theme.page-margin;
     height: 52px;
-    border-width: 2px;
-    border-color: Theme.ink;
-    background: Theme.paper;
-    Text { x: 16px; width: parent.width - 32px; text: root.message; color: Theme.ink; font-family: Theme.ui-font; font-size: 16px; vertical-alignment: center; overflow: elide; }
 }
 
 export component PageHeader inherits Rectangle {
