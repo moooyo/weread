@@ -1,14 +1,16 @@
-/* Stage 1 native C11 Kindle supervisor for WeRead.
+/* Stage 2 native C11 Kindle supervisor for WeRead.
  *
- * Replaces `launch.sh` cold-start shell overhead and steady-state supervision
- * using shared `kindle-dev-kit` static C primitives (`c/launcher`, `c/dbus_lipc`,
- * `c/hot_pages`) while preserving WeRead's `/tmp/weread-launcher.lock`,
- * process-ancestry (`master -> runner -> weread`), display-ready handshake,
- * frame-guard, and managed/cover/cold sleep contracts byte-for-byte.
+ * Replaces `launch.sh` cold-start shell overhead, `weread-native-query` startup
+ * subprocess, and steady-state supervision using shared `kindle-dev-kit` static
+ * C primitives (`c/launcher`, `c/dbus_lipc`, `c/hot_pages`, `c/native_query`)
+ * while preserving WeRead's `/tmp/weread-launcher.lock`, process-ancestry
+ * (`master -> runner -> weread`), display-ready handshake, frame-guard,
+ * managed/cover/cold sleep, and native settings handoff contracts byte-for-byte.
  */
 #define _GNU_SOURCE
 
 #include "weread_supervisor.h"
+#include "weread_snapshot.h"
 #include "kindle_dbus.h"
 #include "kindle_hot_pages.h"
 #include "kindle_launcher.h"
@@ -55,6 +57,9 @@ extern char **environ;
 #define APP_STOP_TIMEOUT_MS 5000ULL
 #define WAKE_FAST_INTERVAL_MS 2000ULL
 #define WAKE_SLOW_INTERVAL_MS 10000ULL
+#define NATIVE_POLL_INTERVAL_MS 100ULL
+#define NATIVE_MAX_BASELINE_WIDS 128U
+#define MAX_WINDOW_OUTPUT 65536U
 
 enum app_phase {
     PHASE_NONE = 0,
@@ -63,20 +68,12 @@ enum app_phase {
     PHASE_STOPPING,
     PHASE_SUSPENDED,
     PHASE_SLEEPING,
+    PHASE_NATIVE,
 };
 
 struct runner_started_msg {
     pid_t app_pid;
     uint64_t app_birth;
-};
-
-struct snapshot_result {
-    char wm_state[16];
-    pid_t wm_pids[KINDLE_LAUNCHER_MAX_PAUSED_WM];
-    size_t wm_count;
-    int cover_sleep; /* -1 skipped, 0 no, 1 yes */
-    char epdc[16];
-    char portrait[16];
 };
 
 struct sup_state {
@@ -89,6 +86,7 @@ struct sup_state {
     char firmware[64];
     char experimental_display[64];
     bool has_experimental_display;
+    bool timing_enabled;
 
     char catalog_helper[PATH_MAX];
     char catalog_sha256[65];
@@ -110,7 +108,11 @@ struct sup_state {
     enum app_phase phase;
     int app_status;
     int app_resume_intent;
+    int app_native_return_intent;
+    char app_native_return_result[16];
     int sleep_resume_intent;
+    int sleep_native_return_intent;
+    char sleep_native_return_result[16];
 
     pid_t runner_pid;
     uint64_t runner_birth;
@@ -150,10 +152,27 @@ struct sup_state {
     size_t lipc_len;
 
     uint64_t sleep_generation;
+    uint64_t power_interrupt_epoch;
     uint64_t managed_sleep_cycle;
     bool wake_pending;
     int wake_probes_remaining;
     uint64_t wake_next_probe_ms;
+
+    /* Native settings handoff state (PHASE_NATIVE) */
+    char native_kind[16];
+    char native_baseline_app[128];
+    char native_baseline_view[128];
+    char native_baseline_wids[NATIVE_MAX_BASELINE_WIDS][20];
+    size_t native_baseline_wid_count;
+    bool native_sleeping;
+    bool native_seen;
+    int native_open_checks;
+    int native_quiet_checks;
+    int native_query_errors;
+    int native_nav_errors;
+    int native_power_failures;
+    uint64_t native_next_poll_ms;
+    char native_return_pending[16];
 };
 
 static int g_sig_pipe[2] = { -1, -1 };
@@ -230,6 +249,41 @@ static uint64_t cfg_wake_poll_ms(bool fast) {
     return fast ? WAKE_FAST_INTERVAL_MS : WAKE_SLOW_INTERVAL_MS;
 }
 
+static bool cfg_force_external_snapshot(void) {
+#ifdef WEREAD_LAUNCHER_TEST_FIXTURE
+    const char *v = getenv("WEREAD_TEST_EXTERNAL_SNAPSHOT");
+    return v && strcmp(v, "1") == 0;
+#else
+    return false;
+#endif
+}
+
+static uint64_t cfg_native_poll_ms(void) {
+#ifdef WEREAD_LAUNCHER_TEST_FIXTURE
+    const char *v = getenv("WEREAD_TEST_NATIVE_POLL_MS");
+    if (v && *v) {
+        uint64_t ms = 0;
+        if (kindle_parse_u64_strict(v, strlen(v), &ms) && ms >= 10 && ms <= 5000) {
+            return ms;
+        }
+    }
+#endif
+    return NATIVE_POLL_INTERVAL_MS;
+}
+
+static int cfg_native_quiet_checks(void) {
+#ifdef WEREAD_LAUNCHER_TEST_FIXTURE
+    const char *v = getenv("WEREAD_TEST_NATIVE_QUIET_CHECKS");
+    if (v && *v) {
+        uint64_t n = 0;
+        if (kindle_parse_u64_strict(v, strlen(v), &n) && n >= 1 && n <= 20) {
+            return (int)n;
+        }
+    }
+#endif
+    return 5;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Signal handlers & logging                                                  */
 /* -------------------------------------------------------------------------- */
@@ -275,6 +329,14 @@ static void launcher_log(struct sup_state *st, const char *fmt, ...) {
     vfprintf(stderr, fmt, ap);
     va_end(ap);
     fflush(stderr);
+}
+
+static void launcher_mark(struct sup_state *st, const char *stage) {
+    if (!st || !st->timing_enabled || !stage) return;
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return;
+    launcher_log(st, "WEREAD_LAUNCHER_STAGE %lld.%09ld %s\n",
+                 (long long)ts.tv_sec, ts.tv_nsec, stage);
 }
 
 static void set_nonblock_cloexec(int fd) {
@@ -1142,7 +1204,7 @@ static void abort_snapshot_job(struct snapshot_job *job) {
 }
 
 static bool parse_snapshot_output(const char *buf, bool with_cover, bool with_theme,
-                                  struct snapshot_result *out) {
+                                  struct weread_snapshot_result *out) {
     memset(out, 0, sizeof(*out));
     out->cover_sleep = -1;
 
@@ -1213,7 +1275,7 @@ static bool parse_snapshot_output(const char *buf, bool with_cover, bool with_th
 }
 
 /* Returns: 0 ok, 2 fallback-allowed, 1 hard error. */
-static int finish_snapshot_job(struct snapshot_job *job, struct snapshot_result *out) {
+static int finish_snapshot_job(struct snapshot_job *job, struct weread_snapshot_result *out) {
     if (!job->active) return 2;
 
     char buf[MAX_CMD_OUTPUT];
@@ -1270,7 +1332,7 @@ static int finish_snapshot_job(struct snapshot_job *job, struct snapshot_result 
 }
 
 static void fallback_scan_awesome_and_props(struct sup_state *st, bool with_cover,
-                                            struct snapshot_result *out) {
+                                            struct weread_snapshot_result *out) {
     memset(out, 0, sizeof(*out));
     out->cover_sleep = with_cover ? 0 : -1;
     snprintf(out->wm_state, sizeof(out->wm_state), "%s", "none");
@@ -1368,34 +1430,60 @@ static bool stop_statusbar_if_present(struct sup_state *st) {
 
 static bool take_display(struct sup_state *st, bool is_startup) {
     if (!launch_frame_guard(st)) return false;
+    launcher_mark(st, "frame_guard_spawned");
 
+    struct weread_snapshot_result snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.cover_sleep = -1;
+    bool snap_ready = false;
     struct snapshot_job snap_job;
-    start_snapshot_job(st, is_startup, &snap_job);
+    memset(&snap_job, 0, sizeof(snap_job));
+    snap_job.fd = -1;
+
+    /* Run the read-only startup snapshot in-process over our already-open D-Bus
+     * socket WHILE weread-frame-guard initializes X11. Fall back to external
+     * `weread-native-query` only when D-Bus is unavailable. */
+    if (st->use_dbus && !cfg_force_external_snapshot()) {
+        uint64_t deadline = kindle_dbus_monotonic_ms();
+        if (deadline != UINT64_MAX) deadline += SNAPSHOT_TIMEOUT_MS;
+        if (weread_run_inprocess_snapshot(&st->dbus, st->profile, is_startup,
+                                          native_theme_supported(st), deadline, &snap)) {
+            snap_ready = true;
+            launcher_mark(st, "snapshot_done");
+        }
+    }
+    if (!snap_ready) {
+        start_snapshot_job(st, is_startup, &snap_job);
+    }
 
     if (!await_frame_guard(st)) {
         abort_snapshot_job(&snap_job);
         return false;
     }
+    launcher_mark(st, "frame_guard_ready");
 
     if (!stop_statusbar_if_present(st)) {
         abort_snapshot_job(&snap_job);
         return false;
     }
+    launcher_mark(st, "statusbar_stopped");
 
-    struct snapshot_result snap;
-    int snap_rc = finish_snapshot_job(&snap_job, &snap);
-    if (snap_rc == 2) {
-        fallback_scan_awesome_and_props(st, is_startup, &snap);
-    } else if (snap_rc != 0) {
-        launcher_log(st, "weread: Display preparation failed because the startup snapshot is unavailable.\n");
-        return false;
+    if (!snap_ready) {
+        int snap_rc = finish_snapshot_job(&snap_job, &snap);
+        if (snap_rc == 2) {
+            fallback_scan_awesome_and_props(st, is_startup, &snap);
+        } else if (snap_rc != 0) {
+            launcher_log(st, "weread: Display preparation failed because the startup snapshot is unavailable.\n");
+            return false;
+        }
+        launcher_mark(st, "snapshot_done");
     }
 
     if (is_startup && snap.cover_sleep >= 0) {
         st->cover_sleep_supported = (snap.cover_sleep == 1);
     }
-    snprintf(st->native_epdc, sizeof(st->native_epdc), "%s", snap.epdc);
-    snprintf(st->native_portrait, sizeof(st->native_portrait), "%s", snap.portrait);
+    copy_str(st->native_epdc, sizeof(st->native_epdc), snap.epdc);
+    copy_str(st->native_portrait, sizeof(st->native_portrait), snap.portrait);
 
     for (size_t i = 0; i < snap.wm_count; ++i) {
         struct kindle_proc_info info;
@@ -1408,6 +1496,7 @@ static bool take_display(struct sup_state *st, bool is_startup) {
             return false;
         }
     }
+    launcher_mark(st, "wm_paused");
 
     st->display_owned = true;
     return true;
@@ -1464,6 +1553,8 @@ static bool release_display(struct sup_state *st, bool retain_frame) {
 static void run_application_runner(const struct sup_state *st,
                                    int info_write_fd,
                                    int resume_intent,
+                                   int native_return_intent,
+                                   const char *native_return_result,
                                    int display_ready_wait) {
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -1514,8 +1605,9 @@ static void run_application_runner(const struct sup_state *st,
         setenv("WEREAD_LAUNCH_GENERATION", gen_str, 1);
         setenv("WEREAD_LAUNCH_TOKEN", st->nonce, 1);
         setenv("WEREAD_RESUME_SESSION", resume_intent ? "1" : "0", 1);
-        setenv("WEREAD_NATIVE_RETURN", "0", 1);
-        setenv("WEREAD_NATIVE_RETURN_RESULT", "closed", 1);
+        setenv("WEREAD_NATIVE_RETURN", native_return_intent ? "1" : "0", 1);
+        setenv("WEREAD_NATIVE_RETURN_RESULT",
+               (native_return_result && *native_return_result) ? native_return_result : "closed", 1);
         setenv("WEREAD_DISPLAY_READY_WAIT", display_ready_wait ? "1" : "0", 1);
 
         const char *argv[] = {
@@ -1583,7 +1675,11 @@ static void run_application_runner(const struct sup_state *st,
     _exit(1);
 }
 
-static bool spawn_application_runner(struct sup_state *st, int resume_intent, int display_ready_wait) {
+static bool spawn_application_runner(struct sup_state *st,
+                                     int resume_intent,
+                                     int native_return_intent,
+                                     const char *native_return_result,
+                                     int display_ready_wait) {
     close_fd_slot(&st->runner_info_fd);
     int info_pipe[2];
     if (!make_pipe_cloexec(info_pipe, true, false)) return false;
@@ -1596,7 +1692,9 @@ static bool spawn_application_runner(struct sup_state *st, int resume_intent, in
     }
     if (pid == 0) {
         close(info_pipe[0]);
-        run_application_runner(st, info_pipe[1], resume_intent, display_ready_wait);
+        run_application_runner(st, info_pipe[1], resume_intent,
+                               native_return_intent, native_return_result,
+                               display_ready_wait);
         _exit(1);
     }
 
@@ -1614,6 +1712,8 @@ static bool prewarm_application(struct sup_state *st, int resume_intent) {
     st->app_generation += 1ULL;
     st->phase = PHASE_PREWARMING;
     st->app_resume_intent = resume_intent;
+    st->app_native_return_intent = 0;
+    copy_str(st->app_native_return_result, sizeof(st->app_native_return_result), "closed");
     st->app_pid = 0;
     st->app_birth = 0;
     st->managed_sleep_cycle = 0;
@@ -1632,7 +1732,7 @@ static bool prewarm_application(struct sup_state *st, int resume_intent) {
     st->display_ready_fd = open(fifo_path, O_RDWR | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
     if (st->display_ready_fd < 0) return false;
 
-    return spawn_application_runner(st, resume_intent, 1);
+    return spawn_application_runner(st, resume_intent, 0, "closed", 1);
 }
 
 static bool grant_application_display(struct sup_state *st) {
@@ -1653,13 +1753,20 @@ static bool grant_application_display(struct sup_state *st) {
         close_fd_slot(&st->display_ready_fd);
     }
     st->phase = PHASE_RUNNING;
+    launcher_mark(st, "display_granted");
     return true;
 }
 
-static bool start_application(struct sup_state *st, int resume_intent) {
+static bool start_application(struct sup_state *st,
+                              int resume_intent,
+                              int native_return_intent,
+                              const char *native_return_result) {
     st->app_generation += 1ULL;
     st->phase = PHASE_RUNNING;
     st->app_resume_intent = resume_intent;
+    st->app_native_return_intent = native_return_intent;
+    copy_str(st->app_native_return_result, sizeof(st->app_native_return_result),
+             (native_return_result && *native_return_result) ? native_return_result : "closed");
     st->app_pid = 0;
     st->app_birth = 0;
     st->managed_sleep_cycle = 0;
@@ -1675,7 +1782,11 @@ static bool start_application(struct sup_state *st, int resume_intent) {
     if (!publish_portrait_cal(st, "native-portrait-calibration", false)) {
         launcher_log(st, "weread: Native portrait record publication failed; keeping fixed orientation.\n");
     }
-    return spawn_application_runner(st, resume_intent, 0);
+    if (native_return_intent) {
+        (void)kindle_write_record_atomic(st->lock_dir, "native-return", gen_rec);
+    }
+    return spawn_application_runner(st, resume_intent, native_return_intent,
+                                    st->app_native_return_result, 0);
 }
 
 static void drain_runner_info(struct sup_state *st) {
@@ -1689,6 +1800,40 @@ static void drain_runner_info(struct sup_state *st) {
     } else if (n == 0) {
         close_fd_slot(&st->runner_info_fd);
     }
+}
+
+#ifndef WEREAD_LAUNCHER_TEST_FIXTURE
+static bool same_inode_path(const char *a, const char *b) {
+    struct stat sa, sb;
+    return stat(a, &sa) == 0 && stat(b, &sb) == 0 &&
+           sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+}
+#endif
+
+static bool application_command_matches(const struct sup_state *st, pid_t pid) {
+#ifdef WEREAD_LAUNCHER_TEST_FIXTURE
+    /* Offline tests mock `app/weread` as a Python/shell script whose `/proc/pid/exe`
+     * points to the interpreter rather than `app/weread`. */
+    (void)st;
+    (void)pid;
+    return true;
+#else
+    char exe_link[64], target_exe[PATH_MAX], cached_exe[PATH_MAX], launcher_exe[PATH_MAX];
+    snprintf(exe_link, sizeof(exe_link), "/proc/%ld/exe", (long)pid);
+    if (kindle_join_path(target_exe, st->app_dir, "weread") &&
+        same_inode_path(exe_link, target_exe)) {
+        return true;
+    }
+    if (kindle_join_path(cached_exe, st->cache_dir, "weread") &&
+        same_inode_path(exe_link, cached_exe)) {
+        return true;
+    }
+    if (kindle_join_path(launcher_exe, st->app_dir, "weread-launcher") &&
+        same_inode_path(exe_link, launcher_exe)) {
+        return true;
+    }
+    return false;
+#endif
 }
 
 static bool ensure_app_identity(struct sup_state *st) {
@@ -1717,7 +1862,8 @@ static bool ensure_app_identity(struct sup_state *st) {
         ainfo.birth != st->app_birth) {
         return false;
     }
-    return ainfo.state != 'Z' && ainfo.state != 'X';
+    if (ainfo.state == 'Z' || ainfo.state == 'X') return false;
+    return application_command_matches(st, st->app_pid);
 }
 
 static bool stop_application(struct sup_state *st) {
@@ -1828,9 +1974,27 @@ static bool attempt_managed_sleep(struct sup_state *st) {
     return false;
 }
 
+/* Check whether a newer sleep or USB signal has been queued in `st->dbus`
+ * during synchronous D-Bus queries before committing a managed/cover wake. */
+static bool has_queued_power_interrupt(const struct sup_state *st) {
+    if (!st->use_dbus || st->dbus.sig_count == 0) return false;
+    for (size_t i = 0; i < st->dbus.sig_count; ++i) {
+        size_t idx = (st->dbus.sig_head + i) % KINDLE_DBUS_SIGNAL_QUEUE_CAP;
+        const struct kindle_dbus_signal *sig = &st->dbus.sig_queue[idx];
+        if (strcmp(sig->interface, "com.lab126.powerd") == 0 &&
+            (strcmp(sig->member, "goingToScreenSaver") == 0 ||
+             strcmp(sig->member, "usbConfigured") == 0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool resume_managed_application(struct sup_state *st) {
     if (!ensure_app_identity(st)) return false;
     if (marker_matches_app(st, "ordinary-exit")) return false;
+    uint64_t epoch_before = st->power_interrupt_epoch;
+    if (has_queued_power_interrupt(st)) return false;
 
     if (st->app_sleep_cover) {
         if (!cover_sleep_can_own_display(st) ||
@@ -1840,16 +2004,24 @@ static bool resume_managed_application(struct sup_state *st) {
         }
         char pstate[64];
         if (!query_lipc_str(st, "com.lab126.powerd", "state", pstate, sizeof(pstate)) ||
-            strcmp(pstate, "active") != 0) {
+            strcmp(pstate, "active") != 0 ||
+            st->power_interrupt_epoch != epoch_before ||
+            has_queued_power_interrupt(st)) {
             return false;
         }
     } else {
         if (!take_display(st, false)) return false;
+        if (st->power_interrupt_epoch != epoch_before || has_queued_power_interrupt(st)) {
+            return false;
+        }
         (void)publish_epdc_mode(st, "managed-native-epdc-mode", true);
         if (!publish_portrait_cal(st, "managed-native-portrait-calibration", true)) {
             launcher_log(st, "weread: Native wake portrait record publication failed.\n");
         }
         if (!request_frame_guard(st, "align")) return false;
+        if (st->power_interrupt_epoch != epoch_before || has_queued_power_interrupt(st)) {
+            return false;
+        }
     }
 
     if (!write_managed_record(st, "managed-wake-request")) return false;
@@ -1879,6 +2051,317 @@ static bool resume_managed_application(struct sup_state *st) {
 }
 
 static void cleanup_and_exit(struct sup_state *st, int status);
+
+/* -------------------------------------------------------------------------- */
+/* Native settings handoff (Wi-Fi / Quick Settings, zero shell subshells)     */
+/* -------------------------------------------------------------------------- */
+
+static bool native_request_kind(const struct sup_state *st, char out_kind[16]) {
+    bool wifi = marker_matches_app(st, "native-wifi-request");
+    bool quick = marker_matches_app(st, "native-quick-request");
+    if (wifi && quick) return false;
+    if (wifi) {
+        copy_str(out_kind, 16, "wifi");
+        return true;
+    }
+    if (quick) {
+        copy_str(out_kind, 16, "quick");
+        return true;
+    }
+    return false;
+}
+
+static bool native_settings_tools_available(const struct sup_state *st) {
+    if (!native_theme_supported(st)) return false;
+    char p1[PATH_MAX], p2[PATH_MAX];
+    return find_in_path("xwininfo", p1) && find_in_path("lipc-set-prop", p2);
+}
+
+static bool capture_xwininfo(char *buf, size_t cap) {
+    const char *argv[] = { "xwininfo", "-root", "-tree", NULL };
+    size_t len = 0;
+    if (run_bounded_cmd(argv, CMD_TIMEOUT_MS, buf, cap, &len) != 0) return false;
+    return strstr(buf, "MapState=") != NULL;
+}
+
+static bool extract_wid(const char *line, char out[20]) {
+    const char *p = line;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (p[0] != '0' || p[1] != 'x') return false;
+    size_t n = 2;
+    while (p[n] && !isspace((unsigned char)p[n]) && n < 19) ++n;
+    memcpy(out, p, n);
+    out[n] = '\0';
+    return n > 2;
+}
+
+static void record_xwininfo_baseline(struct sup_state *st, const char *tree) {
+    st->native_baseline_wid_count = 0;
+    const char *p = tree;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        char line[512];
+        size_t clen = len < sizeof(line) - 1 ? len : sizeof(line) - 1;
+        memcpy(line, p, clen);
+        line[clen] = '\0';
+        char wid[20];
+        if (strstr(line, "MapState=IsViewable") != NULL &&
+            extract_wid(line, wid) &&
+            st->native_baseline_wid_count < NATIVE_MAX_BASELINE_WIDS) {
+            copy_str(st->native_baseline_wids[st->native_baseline_wid_count++], 20, wid);
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+}
+
+static bool wid_in_baseline(const struct sup_state *st, const char *wid) {
+    for (size_t i = 0; i < st->native_baseline_wid_count; ++i) {
+        if (strcmp(st->native_baseline_wids[i], wid) == 0) return true;
+    }
+    return false;
+}
+
+static bool line_has_dialog_token(const char *line) {
+    return strstr(line, "\"L:D_") != NULL ||
+           strstr(line, "\"L:AD_") != NULL ||
+           strstr(line, "\"L:SD_") != NULL ||
+           strstr(line, "\"L:KB_") != NULL ||
+           strstr(line, "_N:dialog_") != NULL;
+}
+
+static bool xwininfo_target_viewable(const char *tree, const char *kind) {
+    const char *target = (strcmp(kind, "wifi") == 0)
+                             ? "pillow-wifi-wizard-dialog"
+                             : "com.lab126.kppQuickSettings";
+    const char *p = tree;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        char line[512];
+        size_t clen = len < sizeof(line) - 1 ? len : sizeof(line) - 1;
+        memcpy(line, p, clen);
+        line[clen] = '\0';
+        if (strstr(line, "MapState=IsViewable") != NULL && strstr(line, target) != NULL) {
+            return true;
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return false;
+}
+
+static bool native_windows_are_closed(const struct sup_state *st, const char *tree) {
+    const char *guard_wid = frame_guard_is_current(st) ? st->fg_window : "";
+    const char *p = tree;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        char line[512];
+        size_t clen = len < sizeof(line) - 1 ? len : sizeof(line) - 1;
+        memcpy(line, p, clen);
+        line[clen] = '\0';
+        if (strstr(line, "MapState=IsViewable") != NULL) {
+            char wid[20];
+            bool has_wid = extract_wid(line, wid);
+            if (has_wid && guard_wid[0] && strcmp(wid, guard_wid) == 0) {
+                if (!nl) break;
+                p = nl + 1;
+                continue;
+            }
+            if (strstr(line, "pillow-wifi-wizard-dialog") != NULL ||
+                strstr(line, "com.lab126.kppQuickSettings") != NULL) {
+                return false;
+            }
+            if (has_wid && !wid_in_baseline(st, wid) && line_has_dialog_token(line)) {
+                return false;
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return true;
+}
+
+static bool native_return_is_closed(struct sup_state *st) {
+    char active_app[128], active_view[128];
+    if (!query_lipc_str(st, "com.lab126.appmgrd", "activeApp", active_app, sizeof(active_app)) ||
+        strcmp(active_app, st->native_baseline_app) != 0) {
+        return false;
+    }
+    if (!query_lipc_str(st, "com.lab126.appmgrd", "activeView", active_view, sizeof(active_view)) ||
+        strcmp(active_view, st->native_baseline_view) != 0) {
+        return false;
+    }
+    char *tree = malloc(MAX_WINDOW_OUTPUT);
+    if (!tree) return false;
+    bool closed = capture_xwininfo(tree, MAX_WINDOW_OUTPUT) && native_windows_are_closed(st, tree);
+    free(tree);
+    return closed;
+}
+
+static void resume_from_native(struct sup_state *st, const char *result) {
+    st->native_return_pending[0] = '\0';
+    st->native_sleeping = false;
+    if (!native_return_is_closed(st)) {
+        st->native_seen = true;
+        st->native_quiet_checks = 0;
+        st->native_next_poll_ms = kindle_monotonic_ms() + cfg_native_poll_ms();
+        return;
+    }
+    if (!take_display(st, false)) cleanup_and_exit(st, 1);
+    if (!native_return_is_closed(st)) {
+        (void)release_display(st, false);
+        st->native_seen = true;
+        st->native_quiet_checks = 0;
+        st->native_next_poll_ms = kindle_monotonic_ms() + cfg_native_poll_ms();
+        return;
+    }
+    st->native_next_poll_ms = 0;
+    if (!start_application(st, 1, 1, result)) cleanup_and_exit(st, 1);
+}
+
+static void begin_native_settings(struct sup_state *st, const char *kind) {
+    if (!native_settings_tools_available(st)) {
+        launcher_log(st, "weread: Native settings have no supported window-observation interface.\n");
+        cleanup_and_exit(st, 1);
+    }
+    if (!release_display(st, false)) cleanup_and_exit(st, 1);
+
+    char base_app[128] = { 0 }, base_view[128] = { 0 };
+    bool have_app = query_lipc_str(st, "com.lab126.appmgrd", "activeApp", base_app, sizeof(base_app));
+    bool have_view = query_lipc_str(st, "com.lab126.appmgrd", "activeView", base_view, sizeof(base_view));
+    char *tree = malloc(MAX_WINDOW_OUTPUT);
+    bool have_tree = tree && capture_xwininfo(tree, MAX_WINDOW_OUTPUT);
+    if (!have_app || !have_view || !base_app[0] || !base_view[0] || !have_tree) {
+        free(tree);
+        if (!take_display(st, false) || !start_application(st, 1, 1, "failed")) {
+            cleanup_and_exit(st, 1);
+        }
+        return;
+    }
+    record_xwininfo_baseline(st, tree);
+    free(tree);
+
+    int open_rc;
+    if (strcmp(kind, "wifi") == 0) {
+        const char *argv[] = {
+            "lipc-set-prop", "-s", "com.lab126.pillow", "customDialog",
+            "{\"name\":\"wifi_wizard_dialog\",\"clientParams\":{\"show\":true}}",
+            NULL
+        };
+        open_rc = run_bounded_cmd(argv, CMD_TIMEOUT_MS, NULL, 0, NULL);
+    } else {
+        const char *argv[] = {
+            "lipc-set-prop", "-s", "com.lab126.kppchromebar", "configurePillState",
+            "openedByTap", NULL
+        };
+        open_rc = run_bounded_cmd(argv, CMD_TIMEOUT_MS, NULL, 0, NULL);
+    }
+    if (open_rc != 0) {
+        launcher_log(st, "weread: Native window observation failed; native display and input ownership are preserved.\n");
+        cleanup_and_exit(st, 1);
+    }
+
+    st->phase = PHASE_NATIVE;
+    copy_str(st->native_kind, sizeof(st->native_kind), kind);
+    copy_str(st->native_baseline_app, sizeof(st->native_baseline_app), base_app);
+    copy_str(st->native_baseline_view, sizeof(st->native_baseline_view), base_view);
+    st->native_sleeping = false;
+    st->native_seen = false;
+    st->native_open_checks = 100;
+    st->native_quiet_checks = 0;
+    st->native_query_errors = 0;
+    st->native_nav_errors = 0;
+    st->native_power_failures = 0;
+    st->native_return_pending[0] = '\0';
+    st->native_next_poll_ms = kindle_monotonic_ms() + cfg_native_poll_ms();
+}
+
+static void tick_native_settings(struct sup_state *st) {
+    if (st->phase != PHASE_NATIVE || st->native_sleeping) return;
+    char *tree = malloc(MAX_WINDOW_OUTPUT);
+    if (!tree) cleanup_and_exit(st, 1);
+    if (!capture_xwininfo(tree, MAX_WINDOW_OUTPUT)) {
+        free(tree);
+        st->native_query_errors += 1;
+        if (st->native_query_errors >= 3) {
+            launcher_log(st, "weread: Native window observation failed; native display and input ownership are preserved.\n");
+            cleanup_and_exit(st, 1);
+        }
+        st->native_next_poll_ms = kindle_monotonic_ms() + cfg_native_poll_ms();
+        return;
+    }
+    st->native_query_errors = 0;
+
+    if (xwininfo_target_viewable(tree, st->native_kind)) {
+        st->native_seen = true;
+        st->native_quiet_checks = 0;
+    }
+    if (!st->native_seen) {
+        st->native_open_checks -= 1;
+        if (st->native_open_checks <= 0) {
+            free(tree);
+            launcher_log(st, "weread: Native window observation timed out; native ownership preserved.\n");
+            cleanup_and_exit(st, 1);
+        }
+        free(tree);
+        st->native_next_poll_ms = kindle_monotonic_ms() + cfg_native_poll_ms();
+        return;
+    }
+
+    bool closed = native_windows_are_closed(st, tree);
+    free(tree);
+    if (!closed) {
+        st->native_quiet_checks = 0;
+        st->native_nav_errors = 0;
+        st->native_next_poll_ms = kindle_monotonic_ms() + cfg_native_poll_ms();
+        return;
+    }
+
+    char active_app[128] = { 0 }, active_view[128] = { 0 };
+    if (query_lipc_str(st, "com.lab126.appmgrd", "activeApp", active_app, sizeof(active_app)) &&
+        query_lipc_str(st, "com.lab126.appmgrd", "activeView", active_view, sizeof(active_view))) {
+        st->native_nav_errors = 0;
+    } else {
+        st->native_nav_errors += 1;
+        if (st->native_nav_errors >= 3) {
+            launcher_log(st, "weread: Native window navigation query failed; native ownership preserved.\n");
+            cleanup_and_exit(st, 1);
+        }
+        st->native_next_poll_ms = kindle_monotonic_ms() + cfg_native_poll_ms();
+        return;
+    }
+
+    if (strcmp(active_app, st->native_baseline_app) == 0 &&
+        strcmp(active_view, st->native_baseline_view) == 0) {
+        st->native_quiet_checks += 1;
+        if (st->native_quiet_checks >= cfg_native_quiet_checks()) {
+            char pstate[64] = { 0 };
+            if (query_lipc_str(st, "com.lab126.powerd", "state", pstate, sizeof(pstate))) {
+                if (strcmp(pstate, "active") == 0) {
+                    st->native_power_failures = 0;
+                    resume_from_native(st, "closed");
+                    return;
+                }
+                copy_str(st->native_return_pending, sizeof(st->native_return_pending), "closed");
+                st->native_sleeping = true;
+                st->native_next_poll_ms = 0;
+                return;
+            }
+            st->native_power_failures += 1;
+            if (st->native_power_failures >= 3) {
+                launcher_log(st, "weread: Native return power state is unavailable; native ownership is preserved.\n");
+                cleanup_and_exit(st, 1);
+            }
+            st->native_quiet_checks = 0;
+        }
+    } else {
+        st->native_quiet_checks = 0;
+    }
+    st->native_next_poll_ms = kindle_monotonic_ms() + cfg_native_poll_ms();
+}
 
 static void cold_sleep_application(struct sup_state *st) {
     st->phase = PHASE_STOPPING;
@@ -1911,6 +2394,13 @@ static void cold_sleep_application(struct sup_state *st) {
             cleanup_and_exit(st, 1);
         }
         st->sleep_resume_intent = 1;
+        st->sleep_native_return_intent = 0;
+        copy_str(st->sleep_native_return_result, sizeof(st->sleep_native_return_result), "closed");
+        char req_kind[16];
+        if (native_request_kind(st, req_kind)) {
+            st->sleep_native_return_intent = 1;
+            copy_str(st->sleep_native_return_result, sizeof(st->sleep_native_return_result), "failed");
+        }
     } else {
         if (!marker_matches_app(st, "sleep-request")) {
             launcher_log(st, "weread: The initialization interruption has no matching sleep request.\n");
@@ -1920,6 +2410,9 @@ static void cold_sleep_application(struct sup_state *st) {
             cleanup_and_exit(st, st->app_status);
         }
         st->sleep_resume_intent = st->app_resume_intent;
+        st->sleep_native_return_intent = st->app_native_return_intent;
+        copy_str(st->sleep_native_return_result, sizeof(st->sleep_native_return_result),
+                 st->app_native_return_result);
     }
     st->phase = PHASE_SLEEPING;
 }
@@ -1927,13 +2420,26 @@ static void cold_sleep_application(struct sup_state *st) {
 static bool resume_application(struct sup_state *st) {
     st->wake_pending = false;
     st->wake_next_probe_ms = 0;
+    if (st->phase == PHASE_NATIVE) {
+        st->native_sleeping = false;
+        if (st->native_return_pending[0]) {
+            char pending[16];
+            copy_str(pending, sizeof(pending), st->native_return_pending);
+            resume_from_native(st, pending);
+        } else {
+            st->native_next_poll_ms = kindle_monotonic_ms() + cfg_native_poll_ms();
+        }
+        return true;
+    }
     if (st->phase == PHASE_SUSPENDED) {
         if (resume_managed_application(st)) return true;
         launcher_log(st, "weread: Resident wake was not acknowledged; restoring native ownership before cold recovery.\n");
         cold_sleep_application(st);
     }
     if (!take_display(st, false)) return false;
-    return start_application(st, st->sleep_resume_intent);
+    return start_application(st, st->sleep_resume_intent,
+                             st->sleep_native_return_intent,
+                             st->sleep_native_return_result);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -2063,6 +2569,7 @@ static void cleanup_and_exit(struct sup_state *st, int status) {
 static void handle_power_event(struct sup_state *st, const char *member) {
     if (strcmp(member, "goingToScreenSaver") == 0) {
         st->sleep_generation += 1ULL;
+        st->power_interrupt_epoch += 1ULL;
         st->wake_pending = false;
         st->wake_next_probe_ms = 0;
         if (st->phase == PHASE_RUNNING) {
@@ -2092,15 +2599,21 @@ static void handle_power_event(struct sup_state *st, const char *member) {
             } else {
                 cold_sleep_application(st);
             }
+        } else if (st->phase == PHASE_NATIVE) {
+            st->native_sleeping = true;
+            st->native_next_poll_ms = 0;
         }
     } else if (strcmp(member, "outOfScreenSaver") == 0) {
-        if ((st->phase == PHASE_SLEEPING || st->phase == PHASE_SUSPENDED) && !st->wake_pending) {
+        bool wakeable = (st->phase == PHASE_SLEEPING || st->phase == PHASE_SUSPENDED ||
+                         (st->phase == PHASE_NATIVE && st->native_sleeping));
+        if (wakeable && !st->wake_pending) {
             st->wake_pending = true;
             st->wake_probes_remaining = 3;
-            if (st->phase == PHASE_SUSPENDED && st->app_sleep_cover) {
+            if (st->phase == PHASE_SUSPENDED && st->app_sleep_cover &&
+                !has_queued_power_interrupt(st)) {
                 char pstate[64];
                 if (query_lipc_str(st, "com.lab126.powerd", "state", pstate, sizeof(pstate)) &&
-                    strcmp(pstate, "active") == 0) {
+                    strcmp(pstate, "active") == 0 && !has_queued_power_interrupt(st)) {
                     if (!resume_application(st)) cleanup_and_exit(st, 1);
                     return;
                 }
@@ -2108,10 +2621,13 @@ static void handle_power_event(struct sup_state *st, const char *member) {
             st->wake_next_probe_ms = kindle_monotonic_ms() + cfg_wake_poll_ms(true);
         }
     } else if (strcmp(member, "exitingScreenSaver") == 0) {
-        if ((st->phase == PHASE_SLEEPING || st->phase == PHASE_SUSPENDED) && st->wake_pending) {
+        bool wakeable = (st->phase == PHASE_SLEEPING || st->phase == PHASE_SUSPENDED ||
+                         (st->phase == PHASE_NATIVE && st->native_sleeping));
+        if (wakeable && st->wake_pending) {
             if (!resume_application(st)) cleanup_and_exit(st, 1);
         }
     } else if (strcmp(member, "usbConfigured") == 0) {
+        st->power_interrupt_epoch += 1ULL;
         cleanup_and_exit(st, 143);
     }
 }
@@ -2166,7 +2682,24 @@ static void handle_sigchld(struct sup_state *st) {
                              : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1);
             if (st->phase == PHASE_RUNNING || st->phase == PHASE_PREWARMING ||
                 st->phase == PHASE_SUSPENDED) {
-                cleanup_and_exit(st, st->app_status);
+                if (marker_matches_app(st, "ordinary-exit")) {
+                    cleanup_and_exit(st, st->app_status);
+                }
+                char req_kind[16];
+                if (native_request_kind(st, req_kind)) {
+                    if (st->app_status != 0) cleanup_and_exit(st, st->app_status);
+                    if (!marker_matches_app(st, "state-open")) {
+                        launcher_log(st, "weread: The native settings request has no initialized application state.\n");
+                        cleanup_and_exit(st, 1);
+                    }
+                    if (!marker_matches_app(st, "resume-ready")) {
+                        launcher_log(st, "weread: The application did not acknowledge a saved native return session.\n");
+                        cleanup_and_exit(st, 1);
+                    }
+                    begin_native_settings(st, req_kind);
+                } else {
+                    cleanup_and_exit(st, st->app_status);
+                }
             }
         } else if (pid == st->fg_pid) {
             st->fg_pid = 0;
@@ -2377,19 +2910,23 @@ static int run_detached_supervisor(struct sup_state *st, bool managed_logs) {
         cleanup_and_exit(st, 1);
     }
 
+    launcher_mark(st, "lock_acquired");
+
     /* Cold-start parallel pipeline:
      * 1. Immediately spawn `runner -> weread` with WEREAD_DISPLAY_READY_WAIT=1.
      * 2. Connect D-Bus powerd observer (~2 ms) while `weread` prewarms.
-     * 3. Take display (frame-guard + native-query snapshot in parallel -> statusbar -> awesome).
+     * 3. Take display (frame-guard + in-process D-Bus snapshot in parallel -> statusbar -> awesome).
      * 4. Grant display readiness barrier so `weread` paints the first frame immediately. */
     if (!prewarm_application(st, 0)) {
         launcher_log(st, "weread: Application pre-display startup failed before display takeover.\n");
         cleanup_and_exit(st, 1);
     }
+    launcher_mark(st, "prewarm_spawned");
     if (!start_power_observer(st)) {
         launcher_log(st, "weread: Power event observation is required.\n");
         cleanup_and_exit(st, 1);
     }
+    launcher_mark(st, "dbus_ready");
     if (!take_display(st, true)) {
         launcher_log(st, "weread: Display takeover failed.\n");
         cleanup_and_exit(st, 1);
@@ -2441,11 +2978,20 @@ static int run_detached_supervisor(struct sup_state *st, bool managed_logs) {
         }
 
         int timeout_ms = -1;
+        uint64_t next_deadline = 0;
         if (st->wake_pending && st->wake_next_probe_ms > 0) {
+            next_deadline = st->wake_next_probe_ms;
+        }
+        if (st->phase == PHASE_NATIVE && !st->native_sleeping && st->native_next_poll_ms > 0) {
+            if (next_deadline == 0 || st->native_next_poll_ms < next_deadline) {
+                next_deadline = st->native_next_poll_ms;
+            }
+        }
+        if (next_deadline > 0) {
             uint64_t now = kindle_monotonic_ms();
-            if (now >= st->wake_next_probe_ms) timeout_ms = 0;
+            if (now >= next_deadline) timeout_ms = 0;
             else {
-                uint64_t diff = st->wake_next_probe_ms - now;
+                uint64_t diff = next_deadline - now;
                 timeout_ms = (diff > 60000ULL) ? 60000 : (int)diff;
             }
         }
@@ -2514,6 +3060,11 @@ static int run_detached_supervisor(struct sup_state *st, bool managed_logs) {
                     cfg_wake_poll_ms(st->wake_probes_remaining > 0);
             }
         }
+
+        if (st->phase == PHASE_NATIVE && !st->native_sleeping &&
+            st->native_next_poll_ms > 0 && kindle_monotonic_ms() >= st->native_next_poll_ms) {
+            tick_native_settings(st);
+        }
     }
 }
 
@@ -2529,6 +3080,9 @@ int weread_supervisor_main(int argc, char **argv) {
     st.dbus.fd = -1;
     st.lipc_fd = -1;
     kindle_wm_list_init(&st.wm_list);
+    const char *timing_env = getenv("WEREAD_LAUNCHER_TIMING");
+    st.timing_enabled = (timing_env && strcmp(timing_env, "1") == 0);
+    launcher_mark(&st, "enter");
 
     bool is_library = false;
     bool is_detached = false;
@@ -2569,6 +3123,7 @@ int weread_supervisor_main(int argc, char **argv) {
         finish_catalog_notification(&st, false);
         return 1;
     }
+    launcher_mark(&st, "preflight_ok");
 
     if (is_detached) {
         return run_detached_supervisor(&st, managed_logs);

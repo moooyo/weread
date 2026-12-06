@@ -65,9 +65,13 @@ zig cc -target arm-linux-musleabihf -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-abi=
     -I "${WORK_DIR}/third_party/kindle-dev-kit/c/hot_pages" \
     -I "${WORK_DIR}/third_party/kindle-dev-kit/c/launcher" \
     -I "${WORK_DIR}/third_party/kindle-dev-kit/c/dbus_lipc" \
+    -I "${WORK_DIR}/third_party/kindle-dev-kit/c/native_query" \
     "${WORK_DIR}/packaging/kindle/weread_launcher.c" \
     "${WORK_DIR}/packaging/kindle/weread_supervisor.c" \
+    "${WORK_DIR}/packaging/kindle/weread_snapshot.c" \
     "${WORK_DIR}/third_party/kindle-dev-kit/c/hot_pages/kindle_hot_pages.c" \
     "${WORK_DIR}/third_party/kindle-dev-kit/c/launcher/kindle_launcher.c" \
     "${WORK_DIR}/third_party/kindle-dev-kit/c/dbus_lipc/kindle_dbus.c" \
+    "${WORK_DIR}/third_party/kindle-dev-kit/c/native_query/kindle_native_query.c" \
+    "${WORK_DIR}/third_party/kindle-dev-kit/c/native_query/kindle_evdev_probe.c" \
     -o "${WORK_DIR}/target/${TARGET}/release/weread-launcher"

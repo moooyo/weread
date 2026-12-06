@@ -19,12 +19,16 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 LAUNCHER_C = ROOT / "packaging/kindle/weread_launcher.c"
 SUPERVISOR_C = ROOT / "packaging/kindle/weread_supervisor.c"
+SNAPSHOT_C = ROOT / "packaging/kindle/weread_snapshot.c"
 HOT_PAGES_DIR = ROOT / "third_party/kindle-dev-kit/c/hot_pages"
 HOT_PAGES_C = HOT_PAGES_DIR / "kindle_hot_pages.c"
 KIT_LAUNCHER_DIR = ROOT / "third_party/kindle-dev-kit/c/launcher"
 KIT_LAUNCHER_C = KIT_LAUNCHER_DIR / "kindle_launcher.c"
 KIT_DBUS_DIR = ROOT / "third_party/kindle-dev-kit/c/dbus_lipc"
 KIT_DBUS_C = KIT_DBUS_DIR / "kindle_dbus.c"
+KIT_NQ_DIR = ROOT / "third_party/kindle-dev-kit/c/native_query"
+KIT_NQ_C = KIT_NQ_DIR / "kindle_native_query.c"
+KIT_EVDEV_C = KIT_NQ_DIR / "kindle_evdev_probe.c"
 DOCUMENT_SH = ROOT / "packaging/kindle/document-launcher.sh"
 
 
@@ -139,6 +143,11 @@ class MockDbusServer:
     def __init__(self, sock_path: Path) -> None:
         self.sock_path = sock_path
         self.power_state = "active"
+        self.blanket_load = "ad_screensaver"
+        self.epdc_mode = "Y8"
+        self.accelerometer = "U"
+        self.active_app = "com.lab126.booklet.home"
+        self.active_view = "library"
         self.matches: list[str] = []
         self.calls: list[dict[str, object]] = []
         self._stop = threading.Event()
@@ -215,9 +224,24 @@ class MockDbusServer:
                                 )
                             if len(self.matches) >= 4:
                                 self._matches_ready.set()
-                        elif member == "getstateStr":
+                        elif member in (
+                            "getstateStr",
+                            "getloadStr",
+                            "getepdcModeStr",
+                            "getaccelerometerStr",
+                            "getactiveAppStr",
+                            "getactiveViewStr",
+                        ):
+                            val_map = {
+                                "getstateStr": self.power_state,
+                                "getloadStr": self.blanket_load,
+                                "getepdcModeStr": self.epdc_mode,
+                                "getaccelerometerStr": self.accelerometer,
+                                "getactiveAppStr": self.active_app,
+                                "getactiveViewStr": self.active_view,
+                            }
                             body = bytearray(struct.pack("<I", 0))
-                            _dbus_str(body, self.power_state)
+                            _dbus_str(body, val_map[member])
                             with self._send_lock:
                                 conn.sendall(
                                     encode_dbus_frame(
@@ -278,11 +302,16 @@ class WereadNativeSupervisorTests(unittest.TestCase):
                 str(KIT_LAUNCHER_DIR),
                 "-I",
                 str(KIT_DBUS_DIR),
+                "-I",
+                str(KIT_NQ_DIR),
                 str(LAUNCHER_C),
                 str(SUPERVISOR_C),
+                str(SNAPSHOT_C),
                 str(HOT_PAGES_C),
                 str(KIT_LAUNCHER_C),
                 str(KIT_DBUS_C),
+                str(KIT_NQ_C),
+                str(KIT_EVDEV_C),
                 "-o",
                 str(cls.bin),
             ],
@@ -333,21 +362,33 @@ class WereadNativeSupervisorTests(unittest.TestCase):
             f'#!/bin/sh\necho "xrefresh" >>"{trace}"\n',
         )
 
-        # Mock weread-native-query
-        write_executable(
-            app / "weread-native-query",
-            f"""#!/usr/bin/python3 -I
-import sys
-args = sys.argv[1:]
-with_cover = "--with-cover-sleep" in args
-with_theme = "--with-native-theme" in args
-print("wm_state=running")
-print("wm_pids={wm_pids}")
-print(f"cover_sleep={cover_sleep}" if with_cover else "cover_sleep=skipped")
-print("epdc=Y8" if with_theme else "epdc=skipped")
-print("portrait=U:0" if with_theme else "portrait=skipped")
-""",
-        )
+        # Synthetic /proc, /dev/input, and /sys/class/input for Stage 2 in-process snapshot
+        fake_proc = root / "proc"
+        fake_proc.mkdir()
+        fake_dev_input = root / "dev-input"
+        fake_dev_input.mkdir()
+        fake_sysfs = root / "sysfs-input"
+        fake_sysfs.mkdir()
+        if wm_pids != "none":
+            for pid_str in wm_pids.split():
+                pdir = fake_proc / pid_str
+                pdir.mkdir(exist_ok=True)
+                (pdir / "stat").write_text(
+                    f"{pid_str} (awesome) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 12345 0 0\n",
+                    encoding="utf-8",
+                )
+        else:
+            # Always present a synthetic awesome entry so wm_state=running enables theme/portrait
+            # calibration, while pointing to a non-existent PID skipped cleanly by pause check.
+            pdir = fake_proc / "999999"
+            pdir.mkdir()
+            (pdir / "stat").write_text(
+                "999999 (awesome) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 12345 0 0\n",
+                encoding="utf-8",
+            )
+        # Mock pressure-only trusted bma4xy_feature sensor
+        ev0 = fake_dev_input / "event0"
+        ev0.write_text("8 1000000 bma4xy_feature\n", encoding="utf-8")
 
         # Mock weread-frame-guard supporting startup ready + capture/align commands
         write_executable(
@@ -377,6 +418,7 @@ with os.fdopen(cmd_fd, "r") as f:
         )
 
         dbus = MockDbusServer(sock)
+        dbus.blanket_load = "splash screensaver" if cover_sleep else "ad_screensaver"
         self.addCleanup(dbus.close)
 
         env = os.environ | {
@@ -386,15 +428,23 @@ with os.fdopen(cmd_fd, "r") as f:
             "WEREAD_TEST_LOCK_DIR": str(lock_dir),
             "WEREAD_TEST_PRETTYVERSION": str(pretty),
             "WEREAD_TEST_FB_PATH": str(fb),
+            "WEREAD_TEST_FB_ROTATE": "0",
+            "WEREAD_TEST_PROC_ROOT": str(fake_proc),
+            "WEREAD_TEST_DEV_INPUT": str(fake_dev_input),
+            "WEREAD_TEST_SYSFS_INPUT": str(fake_sysfs),
+            "WEREAD_TEST_EVDEV_MOCK": "1",
             "WEREAD_TEST_DOCUMENT_PATH": str(doc),
             "WEREAD_TEST_DBUS_SOCKET": str(sock),
             "WEREAD_TEST_WAKE_POLL_MS": "50",
+            "WEREAD_TEST_NATIVE_POLL_MS": "20",
+            "WEREAD_TEST_NATIVE_QUIET_CHECKS": "2",
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
         }
         return {
             "home": home,
             "app": app,
             "data": data,
+            "bin": bin_dir,
             "lock": lock_dir,
             "trace": trace,
             "dbus": dbus,
@@ -847,6 +897,130 @@ time.sleep(30)
             self.assertFalse(fx["lock"].exists())
             tr = fx["trace"].read_text(encoding="utf-8").splitlines()
             self.assertEqual(tr[-2:], ["start:statusbar", "xrefresh"])
+
+    def test_inprocess_snapshot_maps_scribe_landscape_and_y8inv_without_helper_binary(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="weread-sup-inproc-") as tmp:
+            root = Path(tmp)
+            fx = self._make_fixture(root, cover_sleep=1)
+            self.assertFalse((fx["app"] / "weread-native-query").exists())
+            fx["dbus"].epdc_mode = "Y8INV"
+            fx["dbus"].accelerometer = "L"  # Scribe L -> U
+            fx["env"]["WEREAD_TEST_FB_ROTATE"] = "2"
+            fx["env"]["WEREAD_LAUNCHER_TIMING"] = "1"
+            report = root / "snap.json"
+            write_executable(
+                fx["app"] / "weread",
+                f"""#!/usr/bin/python3 -I
+import json, os, pathlib, time
+lock = pathlib.Path(os.environ["WEREAD_LAUNCH_CONTEXT_DIR"])
+gen = os.environ["WEREAD_LAUNCH_GENERATION"]
+tok = os.environ["WEREAD_LAUNCH_TOKEN"]
+while not (lock / "display-ready").is_file():
+    time.sleep(0.01)
+pathlib.Path("{report}").write_text(json.dumps({{
+    "epdc": (lock / "native-epdc-mode").read_text().strip(),
+    "portrait": (lock / "native-portrait-calibration").read_text().strip(),
+}}))
+(lock / "ordinary-exit").write_text(f"{{gen}}:{{tok}}\\n")
+""",
+            )
+            proc = subprocess.run(
+                [str(self.bin), "--detached"],
+                env=fx["env"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            info = json.loads(report.read_text(encoding="utf-8"))
+            self.assertTrue(info["epdc"].endswith(":Y8INV"))
+            self.assertTrue(info["portrait"].endswith(":U:2"))
+            for stage in (
+                "enter",
+                "preflight_ok",
+                "lock_acquired",
+                "prewarm_spawned",
+                "dbus_ready",
+                "frame_guard_spawned",
+                "snapshot_done",
+                "frame_guard_ready",
+                "statusbar_stopped",
+                "wm_paused",
+                "display_granted",
+            ):
+                self.assertIn(f" {stage}\n", proc.stderr)
+
+    def test_native_wifi_settings_handoff_and_return_cycle(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="weread-sup-wifi-") as tmp:
+            root = Path(tmp)
+            fx = self._make_fixture(root)
+            xwin_state = root / "xwin-state.txt"
+            xwin_state.write_text("baseline", encoding="utf-8")
+            write_executable(
+                fx["bin"] / "lipc-set-prop",
+                f"""#!/usr/bin/python3 -I
+import pathlib, sys
+with open("{fx['trace']}", "a") as tf:
+    tf.write("lipc-set:" + " ".join(sys.argv[1:]) + "\\n")
+pathlib.Path("{xwin_state}").write_text("open", encoding="utf-8")
+""",
+            )
+            xwin_count = root / "xwin-open-count.txt"
+            write_executable(
+                fx["bin"] / "xwininfo",
+                f"""#!/usr/bin/python3 -I
+import pathlib
+st = pathlib.Path("{xwin_state}").read_text().strip()
+print('0x100 "L:A_N:application_ID:com.lab126.booklet.home": MapState=IsViewable')
+if st == "open":
+    cnt_p = pathlib.Path("{xwin_count}")
+    c = int(cnt_p.read_text()) if cnt_p.is_file() else 0
+    cnt_p.write_text(str(c + 1))
+    print('0x200 "L:D_N:dialog_ID:pillow-wifi-wizard-dialog": MapState=IsViewable')
+    if c >= 1:
+        pathlib.Path("{xwin_state}").write_text("closed", encoding="utf-8")
+""",
+            )
+            gens = root / "wifi-gens.log"
+            write_executable(
+                fx["app"] / "weread",
+                f"""#!/usr/bin/python3 -I
+import os, pathlib, sys, time
+lock = pathlib.Path(os.environ["WEREAD_LAUNCH_CONTEXT_DIR"])
+gen = os.environ["WEREAD_LAUNCH_GENERATION"]
+tok = os.environ["WEREAD_LAUNCH_TOKEN"]
+if os.environ.get("WEREAD_DISPLAY_READY_WAIT") == "1":
+    while not (lock / "display-ready").is_file():
+        time.sleep(0.01)
+(lock / "state-open").write_text(f"{{gen}}:{{tok}}\\n")
+ret_marker = (lock / "native-return").read_text().strip() if (lock / "native-return").is_file() else ""
+with open("{gens}", "a") as fp:
+    fp.write(f"gen={{gen}} ret={{os.environ.get('WEREAD_NATIVE_RETURN')}} res={{os.environ.get('WEREAD_NATIVE_RETURN_RESULT')}} marker={{bool(ret_marker)}}\\n")
+if gen == "1":
+    (lock / "native-wifi-request").write_text(f"{{gen}}:{{tok}}\\n")
+    (lock / "resume-ready").write_text(f"{{gen}}:{{tok}}\\n")
+    sys.exit(0)
+(lock / "ordinary-exit").write_text(f"{{gen}}:{{tok}}\\n")
+""",
+            )
+            proc = subprocess.run(
+                [str(self.bin), "--detached"],
+                env=fx["env"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertFalse(fx["lock"].exists())
+            self.assertEqual(
+                gens.read_text(encoding="utf-8").splitlines(),
+                [
+                    "gen=1 ret=0 res=closed marker=False",
+                    "gen=2 ret=1 res=closed marker=True",
+                ],
+            )
+            tr = fx["trace"].read_text(encoding="utf-8")
+            self.assertIn("wifi_wizard_dialog", tr)
 
 
 if __name__ == "__main__":
