@@ -59,17 +59,14 @@ fn main() {
     translations.push_str("}\n");
     write_if_changed(&output.join("strings.slint"), translations.as_bytes());
 
-    let scale_factor = if env::var_os("CARGO_FEATURE_KINDLE").is_some() {
-        2.0
-    } else {
-        1.0
-    };
-    let configuration = slint_build::CompilerConfiguration::new()
+    let mut configuration = slint_build::CompilerConfiguration::new()
         .with_include_paths(vec![output.clone()])
         .with_library_paths(HashMap::from([("kindle-ui".into(), ui_kit)]))
         .with_style("fluent".into())
-        .embed_resources(slint_build::EmbedResourcesKind::EmbedForSoftwareRenderer)
-        .with_scale_factor(scale_factor);
+        .embed_resources(slint_build::EmbedResourcesKind::EmbedForSoftwareRenderer);
+    if env::var_os("CARGO_FEATURE_KINDLE").is_some() {
+        configuration = configuration.with_scale_factor(2.0);
+    }
     slint_build::compile_with_config(ui_dir.join("app.slint"), configuration)
         .expect("Compile the application interface");
     kindle_fonts::build_support::strip_unused_bitmap_fonts(&output.join("app.rs"))

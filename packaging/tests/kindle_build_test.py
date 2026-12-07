@@ -31,7 +31,16 @@ class KindleBuildTests(unittest.TestCase):
             cargo = fixture / "cargo"
             cargo.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$BUILD_ARGS"\nexit 42\n')
             cargo.chmod(0o755)
-            (fixture / "zig").symlink_to(cargo)
+            zig = fixture / "zig"
+            zig.write_text(
+                '#!/bin/sh\n'
+                'if [ "${1:-}" = "ar" ] && [ "${2:-}" = "rcs" ] && [ -n "${3:-}" ]; then\n'
+                '    : > "$3"\n'
+                '    exit 0\n'
+                'fi\n'
+                'exit 43\n'
+            )
+            zig.chmod(0o755)
             arguments = fixture / "arguments"
             result = subprocess.run(["sh", build_script], cwd=fixture, env=os.environ | {
                 "PATH": f"{fixture}:{os.environ['PATH']}", "BUILD_ARGS": str(arguments),
@@ -41,12 +50,14 @@ class KindleBuildTests(unittest.TestCase):
             subcommand, *flags = arguments.read_text().splitlines()
 
         self.assertEqual(subcommand, "zigbuild")
-        for required in ("--release", "--locked", "--no-default-features"):
+        for required in ("--locked", "--no-default-features"):
             self.assertIn(required, flags)
+        profile_flag = flags.index("--profile")
+        self.assertEqual(flags[profile_flag + 1], "release")
+        del flags[profile_flag : profile_flag + 2]
         target_flag = flags.index("--target")
         self.assertEqual(flags[target_flag + 1], TARGET)
         flags[target_flag] = "--filter-platform"
-        flags.remove("--release")
         metadata = json.loads(subprocess.check_output(
             ["cargo", "metadata", "--format-version=1", *flags], cwd=ROOT,
         ))
