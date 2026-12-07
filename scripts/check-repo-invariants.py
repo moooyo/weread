@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import importlib.util
 from pathlib import Path
 import re
 import subprocess
@@ -342,6 +343,21 @@ def check_launcher_icon_contract(repo_root: Path) -> list[str]:
     return errors
 
 
+def check_kindle_dev_kit_repo_lint(repo_root: Path) -> list[str]:
+    kdk_root = repo_root / "third_party/kindle-dev-kit"
+    if not kdk_root.is_dir():
+        return []
+    lint_path = kdk_root / "tools/repo_lint.py"
+    if not lint_path.is_file():
+        return ["missing third_party/kindle-dev-kit/tools/repo_lint.py"]
+    spec = importlib.util.spec_from_file_location("kdk_repo_lint", lint_path)
+    if spec is None or spec.loader is None:
+        return [f"unable to load {lint_path}"]
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return [f"kindle-dev-kit: {err}" for err in module.run_all_checks(kdk_root)]
+
+
 def run_all_checks(repo_root: Path) -> list[str]:
     tracked = list_tracked_files(repo_root)
     errors: list[str] = []
@@ -351,6 +367,7 @@ def run_all_checks(repo_root: Path) -> list[str]:
     errors.extend(check_repository_hygiene(repo_root, tracked))
     errors.extend(check_english_docs_and_doc_comments(repo_root, tracked))
     errors.extend(check_launcher_icon_contract(repo_root))
+    errors.extend(check_kindle_dev_kit_repo_lint(repo_root))
     return errors
 
 

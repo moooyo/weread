@@ -28,7 +28,7 @@ $WereadGuardReference = 'docs/review/catalog-entry-adapter-20261118'
 & ssh $RemoteHost "mkdir -p '$RemoteDirectory/$WereadGuardReference' '$RemoteTargetDirectory'"
 if ($LASTEXITCODE -ne 0) { throw 'The designated remote verification environment is unavailable.' }
 
-$WereadSources = @('Cargo.toml', 'Cargo.lock', 'build.rs', 'README.md', 'THIRD_PARTY_NOTICES.md', '.cargo', 'src', 'ui', 'assets', 'vendor', 'scripts', 'packaging', 'tools')
+$WereadSources = @('Cargo.toml', 'Cargo.lock', 'build.rs', 'README.md', 'THIRD_PARTY_NOTICES.md', '.cargo', 'src', 'ui', 'assets', 'vendor', 'third_party', 'scripts', 'packaging', 'tools')
 $WereadTransferPaths = foreach ($WereadSource in $WereadSources) {
     $WereadPath = Join-Path $WereadRepository $WereadSource
     if (Test-Path -LiteralPath $WereadPath) { $WereadPath }
