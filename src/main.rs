@@ -43,8 +43,6 @@ const MAX_FONT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_FAILURE_RECORDS: usize = 32;
 const MAX_FAILURE_MESSAGE_BYTES: usize = 8 * 1024;
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
-static SUSPEND_REQUESTED: AtomicBool = AtomicBool::new(false);
-static RESUME_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Default)]
 struct FailureLog {
@@ -490,7 +488,7 @@ fn run(arguments: Arguments) -> Result<()> {
     };
     let platform = Arc::new(Platform::new(arguments.device, arguments.kindle)?);
     startup_mark("platform_ready");
-    install_shutdown_signals(arguments.kindle)?;
+    install_shutdown_signals()?;
     let startup_data_dir = if arguments.demo {
         data_dir.join("demo")
     } else {
@@ -812,6 +810,20 @@ fn run(arguments: Arguments) -> Result<()> {
     let timer_quitting = quitting.clone();
     let timer_ui = ui.as_weak();
     let profile = arguments.device;
+    if STOP_REQUESTED.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        #[cfg(all(feature = "kindle", target_os = "linux"))]
+        let wakeup_fd = _kindle_backend
+            .as_ref()
+            .map(|backend| backend.lifecycle_handle().signal_wakeup_fd());
+        #[cfg(not(all(feature = "kindle", target_os = "linux")))]
+        let wakeup_fd = None;
+        kindle_hw::SignalBridge::install(wakeup_fd)
+            .context("Install SignalBridge event-loop handlers")?;
+    }
     let native = arguments.kindle;
     let fixed_capture_geometry = arguments.capture.is_some();
     let started = Instant::now();
@@ -824,15 +836,22 @@ fn run(arguments: Arguments) -> Result<()> {
             if timer_quitting.get() {
                 return;
             }
+            #[cfg(unix)]
+            let pending_signals = kindle_hw::SignalBridge::take_pending();
+            #[cfg(not(unix))]
+            let pending_signals = kindle_hw::PendingSignals::default();
+            if pending_signals.terminate {
+                STOP_REQUESTED.store(true, Ordering::Relaxed);
+            }
             if STOP_REQUESTED.load(Ordering::Relaxed) {
                 request_quit(&timer_quitting, &timer_failures);
                 return;
             }
             if native {
-                match timer_application.borrow_mut().poll_managed_sleep(
-                    SUSPEND_REQUESTED.swap(false, Ordering::AcqRel),
-                    RESUME_REQUESTED.swap(false, Ordering::AcqRel),
-                ) {
+                match timer_application
+                    .borrow_mut()
+                    .poll_managed_sleep(pending_signals.suspend, pending_signals.resume)
+                {
                     Ok(true) => return,
                     Ok(false) => {}
                     Err(error) => {
@@ -960,6 +979,8 @@ fn run(arguments: Arguments) -> Result<()> {
         Ok(())
     })();
     timer.stop();
+    #[cfg(unix)]
+    kindle_hw::SignalBridge::set_wakeup_fd(None);
     if let Err(error) = loop_result {
         failures
             .borrow_mut()
@@ -1802,15 +1823,9 @@ fn request_quit(quitting: &Cell<bool>, failures: &RefCell<FailureLog>) {
 }
 
 #[cfg(unix)]
-fn install_shutdown_signals(native: bool) -> Result<()> {
+fn install_shutdown_signals() -> Result<()> {
     extern "C" fn stop(_: libc::c_int) {
         STOP_REQUESTED.store(true, Ordering::Relaxed);
-    }
-    extern "C" fn suspend(_: libc::c_int) {
-        SUSPEND_REQUESTED.store(true, Ordering::Relaxed);
-    }
-    extern "C" fn resume(_: libc::c_int) {
-        RESUME_REQUESTED.store(true, Ordering::Relaxed);
     }
     // SAFETY: the handler only stores a lock-free atomic flag; it touches no UI state.
     unsafe {
@@ -1820,21 +1835,12 @@ fn install_shutdown_signals(native: bool) -> Result<()> {
             return Err(std::io::Error::last_os_error())
                 .context("Install shutdown signal handlers");
         }
-        if native
-            && (libc::signal(libc::SIGUSR1, suspend as *const () as libc::sighandler_t)
-                == libc::SIG_ERR
-                || libc::signal(libc::SIGUSR2, resume as *const () as libc::sighandler_t)
-                    == libc::SIG_ERR)
-        {
-            return Err(std::io::Error::last_os_error())
-                .context("Install managed sleep signal handlers");
-        }
     }
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn install_shutdown_signals(_native: bool) -> Result<()> {
+fn install_shutdown_signals() -> Result<()> {
     Ok(())
 }
 
