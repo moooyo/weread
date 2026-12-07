@@ -199,6 +199,13 @@ kindle_stage_notices "$REPO_ROOT/third_party/kindle-dev-kit" "$STAGED_APP/licens
 
 if [ "$CARGO_PROFILE" = "release" ]; then
     rm -f -- "$STAGING_ROOT/.kindle-build-profile"
+    python3 third_party/kindle-dev-kit/tools/package_dev_bundle.py --check-staging \
+        --staging "$STAGING_ROOT" \
+        --require-notices-dir weread/app/licenses/kindle-dev-kit \
+        --static-arm weread/app/weread \
+        --static-arm weread/app/weread-launcher \
+        --static-arm weread/app/weread-frame-guard \
+        --static-arm weread/app/weread-native-query
     printf '%s\n' "Staged development bundle: $STAGING_ROOT"
     printf '%s\n' 'No KPM release archive was created. Device and license acceptance remain required.'
 else
