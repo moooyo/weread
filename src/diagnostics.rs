@@ -1,21 +1,26 @@
 //! Synchronous, bounded application diagnostics without a producer queue.
+//!
+//! Delegates core rolling log management, UTF-8-safe message bounding, and the
+//! process-global guard/sink to `kindle_diag` while preserving WeRead's strict
+//! path validation, private directory creation, hardlink rejection, and
+//! pre-open capping of legacy oversized log files.
 
 use std::{
     fmt,
     fs::{self, File, Metadata, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
 };
 
-pub const MAX_LOG_BYTES: u64 = 1024 * 1024;
-pub const MAX_MESSAGE_BYTES: usize = 8 * 1024;
-pub const BACKUP_COUNT: usize = 2;
+pub use kindle_diag::DiagnosticGuard;
+
+pub const MAX_LOG_BYTES: u64 = kindle_diag::DEFAULT_MAX_LOG_BYTES;
+pub const MAX_MESSAGE_BYTES: usize = kindle_diag::DEFAULT_MAX_MESSAGE_BYTES;
+pub const BACKUP_COUNT: usize = kindle_diag::DEFAULT_BACKUP_COUNT;
 
 const LOG_NAME: &str = "application.log";
+#[cfg(test)]
 const TRUNCATED: &str = " [truncated]";
-
-static DIAGNOSTICS: OnceLock<Arc<Mutex<Registry>>> = OnceLock::new();
 
 /// Emit one diagnostic using the same formatting syntax as `eprintln!`.
 #[macro_export]
@@ -28,114 +33,22 @@ macro_rules! diagnostic {
     };
 }
 
-enum Output {
-    Stderr,
-    Rolling(RollingSink),
-    Disabled,
-}
-
-struct Registry {
-    generation: u64,
-    output: Output,
-    warned: bool,
-}
-
-impl Default for Registry {
-    fn default() -> Self {
-        Self {
-            generation: 0,
-            output: Output::Stderr,
-            warned: false,
-        }
-    }
-}
-
-impl Registry {
-    fn disable(&mut self) -> bool {
-        // Replacing the variant closes the file, including after a partial write.
-        self.output = Output::Disabled;
-        !std::mem::replace(&mut self.warned, true)
-    }
-
-    fn emit(&mut self, arguments: fmt::Arguments<'_>) -> Option<io::Error> {
-        let result = match &mut self.output {
-            Output::Stderr => {
-                let mut stderr = io::stderr().lock();
-                let _ = stderr.write_fmt(arguments);
-                let _ = stderr.write_all(b"\n");
-                return None;
-            }
-            Output::Disabled => return None,
-            Output::Rolling(sink) => sink.append(&bounded_message(arguments)),
-        };
-        if let Err(error) = result {
-            if self.disable() {
-                return Some(error);
-            }
-        }
-        None
-    }
-}
-
-/// Owns the current configuration; an older guard cannot revoke a replacement.
-/// Keep this guard alive through the application's final diagnostic.
-#[must_use]
-pub struct DiagnosticGuard {
-    registry: Arc<Mutex<Registry>>,
-    generation: u64,
-}
-
-impl Drop for DiagnosticGuard {
-    fn drop(&mut self) {
-        let mut registry = self
-            .registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if registry.generation == self.generation {
-            registry.output = Output::Stderr;
-        }
-    }
-}
-
-fn global_registry() -> &'static Arc<Mutex<Registry>> {
-    DIAGNOSTICS.get_or_init(|| Arc::new(Mutex::new(Registry::default())))
-}
-
 /// Replace the process-local sink with `application.log` and two fixed backups.
 /// The parent directory is created privately when absent. Existing symlinks,
 /// non-regular files, and paths containing parent traversal are rejected.
 /// A configuration failure disables output until a later configuration succeeds.
 pub fn configure(path: impl AsRef<Path>) -> io::Result<DiagnosticGuard> {
-    configure_registry(global_registry().clone(), path.as_ref(), MAX_LOG_BYTES)
-}
-
-fn configure_registry(
-    registry: Arc<Mutex<Registry>>,
-    path: &Path,
-    maximum_bytes: u64,
-) -> io::Result<DiagnosticGuard> {
-    let mut state = registry
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    state.generation = state.generation.wrapping_add(1);
-    let generation = state.generation;
-    // Close a replaced file before inspecting or rotating its names.
-    state.output = Output::Disabled;
-    match RollingSink::open(path, maximum_bytes) {
-        Ok(sink) => {
-            state.output = Output::Rolling(sink);
-            drop(state);
-            Ok(DiagnosticGuard {
-                registry,
-                generation,
-            })
-        }
+    let paths = match prepare_log_paths(path.as_ref(), MAX_LOG_BYTES) {
+        Ok(paths) => paths,
         Err(error) => {
-            let warn = state.disable();
-            drop(state);
-            if warn {
-                warn_once(&error);
-            }
+            warn_once(&error);
+            return Err(error);
+        }
+    };
+    match kindle_diag::configure(&paths[0]) {
+        Ok(guard) => Ok(guard),
+        Err(error) => {
+            warn_once(&error);
             Err(error)
         }
     }
@@ -145,17 +58,7 @@ fn configure_registry(
 /// A configured sink failure closes it and suppresses further messages instead
 /// of creating a retry queue or flooding the launcher's stderr file.
 pub fn emit(arguments: fmt::Arguments<'_>) {
-    emit_registry(global_registry(), arguments);
-}
-
-fn emit_registry(registry: &Arc<Mutex<Registry>>, arguments: fmt::Arguments<'_>) {
-    let failure = registry
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .emit(arguments);
-    if let Some(error) = failure {
-        warn_once(&error);
-    }
+    kindle_diag::emit(arguments);
 }
 
 fn warn_once(error: &io::Error) {
@@ -165,150 +68,51 @@ fn warn_once(error: &io::Error) {
     );
 }
 
-struct BoundedMessage {
-    text: String,
-    truncated: bool,
-}
-
-impl fmt::Write for BoundedMessage {
-    fn write_str(&mut self, value: &str) -> fmt::Result {
-        if self.truncated {
-            return Ok(());
-        }
-        let remaining = (MAX_MESSAGE_BYTES - 1).saturating_sub(self.text.len());
-        let mut take = remaining.min(value.len());
-        while !value.is_char_boundary(take) {
-            take -= 1;
-        }
-        self.text.push_str(&value[..take]);
-        self.truncated |= take < value.len();
-        Ok(())
-    }
-}
-
+#[cfg(test)]
 fn bounded_message(arguments: fmt::Arguments<'_>) -> Vec<u8> {
-    let mut message = BoundedMessage {
-        text: String::with_capacity(MAX_MESSAGE_BYTES),
-        truncated: false,
+    kindle_diag::bounded_message(arguments, MAX_MESSAGE_BYTES)
+}
+
+fn prepare_log_paths(path: &Path, maximum_bytes: u64) -> io::Result<[PathBuf; BACKUP_COUNT + 1]> {
+    if maximum_bytes < MAX_MESSAGE_BYTES as u64 {
+        return Err(invalid(
+            "The diagnostic file limit is smaller than one message",
+        ));
+    }
+    if path.file_name() != Some(std::ffi::OsStr::new(LOG_NAME)) {
+        return Err(invalid(
+            "The diagnostic log filename must be application.log",
+        ));
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
     };
-    if fmt::write(&mut message, arguments).is_err() {
-        let _ = fmt::Write::write_str(&mut message, " [formatting failed]");
+    let parent = absolute
+        .parent()
+        .ok_or_else(|| invalid("The diagnostic log has no parent directory"))?;
+    check_directory_chain(parent, true)?;
+    let parent = parent.canonicalize()?;
+    let paths = [
+        parent.join(LOG_NAME),
+        parent.join(format!("{LOG_NAME}.1")),
+        parent.join(format!("{LOG_NAME}.2")),
+    ];
+    for candidate in &paths {
+        check_file(candidate)?;
     }
-    if message.truncated {
-        let mut end = message
-            .text
-            .len()
-            .min(MAX_MESSAGE_BYTES - 1 - TRUNCATED.len());
-        while !message.text.is_char_boundary(end) {
-            end -= 1;
+    // Existing logs from older versions must also obey the current budget.
+    // Keep only their bounded tail; no temporary payload or extra name is used.
+    for candidate in &paths[1..] {
+        if check_file(candidate)?.is_some() {
+            let mut file = open_file(candidate, false)?;
+            cap_existing_file(&mut file, maximum_bytes)?;
         }
-        message.text.truncate(end);
-        message.text.push_str(TRUNCATED);
     }
-    message.text.push('\n');
-    message.text.into_bytes()
-}
-
-struct RollingSink {
-    paths: [PathBuf; BACKUP_COUNT + 1],
-    file: Option<File>,
-    maximum_bytes: u64,
-}
-
-impl RollingSink {
-    fn open(path: &Path, maximum_bytes: u64) -> io::Result<Self> {
-        if maximum_bytes < MAX_MESSAGE_BYTES as u64 {
-            return Err(invalid(
-                "The diagnostic file limit is smaller than one message",
-            ));
-        }
-        if path.file_name() != Some(std::ffi::OsStr::new(LOG_NAME)) {
-            return Err(invalid(
-                "The diagnostic log filename must be application.log",
-            ));
-        }
-        let absolute = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            std::env::current_dir()?.join(path)
-        };
-        let parent = absolute
-            .parent()
-            .ok_or_else(|| invalid("The diagnostic log has no parent directory"))?;
-        check_directory_chain(parent, true)?;
-        let parent = parent.canonicalize()?;
-        let paths = [
-            parent.join(LOG_NAME),
-            parent.join(format!("{LOG_NAME}.1")),
-            parent.join(format!("{LOG_NAME}.2")),
-        ];
-        for path in &paths {
-            check_file(path)?;
-        }
-        // Existing logs from older versions must also obey the current budget.
-        // Keep only their bounded tail; no temporary payload or extra name is used.
-        for path in &paths[1..] {
-            if check_file(path)?.is_some() {
-                let mut file = open_file(path, false)?;
-                cap_existing_file(&mut file, maximum_bytes)?;
-            }
-        }
-        let mut file = open_file(&paths[0], true)?;
-        cap_existing_file(&mut file, maximum_bytes)?;
-        Ok(Self {
-            paths,
-            file: Some(file),
-            maximum_bytes,
-        })
-    }
-
-    fn append(&mut self, message: &[u8]) -> io::Result<()> {
-        check_directory_chain(self.paths[0].parent().unwrap(), false)?;
-        let current = check_file(&self.paths[0])?
-            .ok_or_else(|| invalid("The active diagnostic file disappeared"))?;
-        let file = self
-            .file
-            .as_ref()
-            .ok_or_else(|| invalid("The diagnostic file is closed"))?;
-        check_open_file(file)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let opened = file.metadata()?;
-            if current.dev() != opened.dev() || current.ino() != opened.ino() {
-                return Err(invalid("The active diagnostic file was replaced"));
-            }
-        }
-        if current.len().saturating_add(message.len() as u64) > self.maximum_bytes {
-            self.rotate()?;
-        }
-        self.file
-            .as_mut()
-            .ok_or_else(|| invalid("The diagnostic file is closed"))?
-            .write_all(message)
-    }
-
-    fn rotate(&mut self) -> io::Result<()> {
-        drop(self.file.take());
-        check_directory_chain(self.paths[0].parent().unwrap(), false)?;
-        for path in &self.paths {
-            if check_file(path)?.is_some() {
-                let mut file = open_file(path, false)?;
-                cap_existing_file(&mut file, self.maximum_bytes)?;
-            }
-        }
-        if check_file(&self.paths[2])?.is_some() {
-            fs::remove_file(&self.paths[2])?;
-        }
-        if check_file(&self.paths[1])?.is_some() {
-            fs::rename(&self.paths[1], &self.paths[2])?;
-        }
-        if check_file(&self.paths[0])?.is_some() {
-            fs::rename(&self.paths[0], &self.paths[1])?;
-        }
-        self.file = Some(create_file(&self.paths[0])?);
-        Ok(())
-    }
+    let mut file = open_file(&paths[0], true)?;
+    cap_existing_file(&mut file, maximum_bytes)?;
+    Ok(paths)
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -392,12 +196,6 @@ fn open_file(path: &Path, create: bool) -> io::Result<File> {
     Ok(file)
 }
 
-fn create_file(path: &Path) -> io::Result<File> {
-    let file = open_options().create_new(true).open(path)?;
-    check_open_file(&file)?;
-    Ok(file)
-}
-
 fn cap_existing_file(file: &mut File, maximum_bytes: u64) -> io::Result<()> {
     let size = file.metadata()?.len();
     if size <= maximum_bytes {
@@ -418,8 +216,155 @@ fn cap_existing_file(file: &mut File, maximum_bytes: u64) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
 
     const TEST_LIMIT: u64 = 2 * MAX_MESSAGE_BYTES as u64;
+
+    enum Output {
+        Stderr,
+        Rolling(RollingSink),
+        Disabled,
+    }
+
+    struct Registry {
+        generation: u64,
+        output: Output,
+        warned: bool,
+    }
+
+    impl Default for Registry {
+        fn default() -> Self {
+            Self {
+                generation: 0,
+                output: Output::Stderr,
+                warned: false,
+            }
+        }
+    }
+
+    impl Registry {
+        fn disable(&mut self) -> bool {
+            self.output = Output::Disabled;
+            !std::mem::replace(&mut self.warned, true)
+        }
+
+        fn emit(&mut self, arguments: fmt::Arguments<'_>) -> Option<io::Error> {
+            let result = match &mut self.output {
+                Output::Stderr => {
+                    let mut stderr = io::stderr().lock();
+                    let _ = stderr.write_fmt(arguments);
+                    let _ = stderr.write_all(b"\n");
+                    return None;
+                }
+                Output::Disabled => return None,
+                Output::Rolling(sink) => sink.append(&bounded_message(arguments)),
+            };
+            if let Err(error) = result {
+                if self.disable() {
+                    return Some(error);
+                }
+            }
+            None
+        }
+    }
+
+    #[must_use]
+    struct RegistryGuard {
+        registry: Arc<Mutex<Registry>>,
+        generation: u64,
+    }
+
+    impl Drop for RegistryGuard {
+        fn drop(&mut self) {
+            let mut registry = self
+                .registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if registry.generation == self.generation {
+                registry.output = Output::Stderr;
+            }
+        }
+    }
+
+    struct RollingSink {
+        inner: kindle_diag::RollingDiagLog,
+        paths: [PathBuf; BACKUP_COUNT + 1],
+        maximum_bytes: u64,
+        file: Option<File>,
+    }
+
+    impl RollingSink {
+        fn open(path: &Path, maximum_bytes: u64) -> io::Result<Self> {
+            let paths = prepare_log_paths(path, maximum_bytes)?;
+            let inner = kindle_diag::RollingDiagLog::open(&paths[0], maximum_bytes, BACKUP_COUNT)?;
+            Ok(Self {
+                inner,
+                paths,
+                maximum_bytes,
+                file: None,
+            })
+        }
+
+        fn append(&mut self, message: &[u8]) -> io::Result<()> {
+            check_directory_chain(self.paths[0].parent().unwrap(), false)?;
+            let current = check_file(&self.paths[0])?
+                .ok_or_else(|| invalid("The active diagnostic file disappeared"))?;
+            if let Some(override_file) = self.file.as_mut() {
+                check_open_file(override_file)?;
+                return override_file.write_all(message);
+            }
+            if current.len().saturating_add(message.len() as u64) > self.maximum_bytes {
+                for path in &self.paths {
+                    if check_file(path)?.is_some() {
+                        let mut file = open_file(path, false)?;
+                        cap_existing_file(&mut file, self.maximum_bytes)?;
+                    }
+                }
+            }
+            self.inner.append_bytes(message)
+        }
+    }
+
+    fn configure_registry(
+        registry: Arc<Mutex<Registry>>,
+        path: &Path,
+        maximum_bytes: u64,
+    ) -> io::Result<RegistryGuard> {
+        let mut state = registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.generation = state.generation.wrapping_add(1);
+        let generation = state.generation;
+        state.output = Output::Disabled;
+        match RollingSink::open(path, maximum_bytes) {
+            Ok(sink) => {
+                state.output = Output::Rolling(sink);
+                drop(state);
+                Ok(RegistryGuard {
+                    registry,
+                    generation,
+                })
+            }
+            Err(error) => {
+                let warn = state.disable();
+                drop(state);
+                if warn {
+                    warn_once(&error);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn emit_registry(registry: &Arc<Mutex<Registry>>, arguments: fmt::Arguments<'_>) {
+        let failure = registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .emit(arguments);
+        if let Some(error) = failure {
+            warn_once(&error);
+        }
+    }
 
     fn registry() -> Arc<Mutex<Registry>> {
         Arc::new(Mutex::new(Registry::default()))

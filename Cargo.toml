@@ -33,6 +33,7 @@ flate2 = "1"
 owned_ttf_parser = "0.25"
 hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+kindle-diag = { path = "third_party/kindle-dev-kit/crates/kindle-diag" }
 kindle-fonts = { path = "third_party/kindle-dev-kit/crates/kindle-fonts" }
 kindle-hot-pages = { path = "third_party/kindle-dev-kit/crates/kindle-hot-pages" }
 kindle-hw = { path = "third_party/kindle-dev-kit/crates/kindle-hw" }
