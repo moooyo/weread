@@ -3542,6 +3542,28 @@ mod tests {
     }
 
     #[test]
+    fn credentialed_resource_origin_rejects_userinfo_and_locks_url_normalization() {
+        for denied in [
+            "https://user@weread.qq.com/fixture.tar",
+            "https://:pass@weread.qq.com/fixture.tar",
+            "https://user:pass@res.weread.qq.com/fixture.tar",
+            "http://weread.qq.com/fixture.tar",
+            "https://weread.qq.com:444/fixture.tar",
+            "https://res.weread.qq.com:8443/fixture.tar",
+            "https://res.weread.qq.com.attacker.invalid/fixture.tar",
+            "https://sub.res.weread.qq.com/fixture.tar",
+        ] {
+            let parsed = reqwest::Url::parse(denied).unwrap();
+            assert!(!credentialed_resource_origin(&parsed), "expected deny: {denied}");
+        }
+        // WHATWG URL parsing strips empty `:@` userinfo markers before host checks.
+        let normalized_empty = reqwest::Url::parse("https://:@weread.qq.com/fixture.tar").unwrap();
+        assert!(normalized_empty.username().is_empty());
+        assert!(normalized_empty.password().is_none());
+        assert!(credentialed_resource_origin(&normalized_empty));
+    }
+
+    #[test]
     fn progress_uses_reference_aliases_and_rejects_an_explicit_other_book() {
         let value = json!({"book":{"book_id":"fixture-book","readingProgress":22,"chapter_uid":"uid","chapter_idx":7,"chapter_offset":10,"updatedAt":90,"chapterTitle":"Fixture"}});
         let position = normalize_position(&value, "fixture-book").unwrap();
