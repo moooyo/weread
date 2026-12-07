@@ -1746,8 +1746,17 @@ impl App {
         );
         global.set_settings_account_active(session.is_some() && !self.demo);
         global.set_settings_subpage(self.settings_subpage.clone().into());
+        let categories = groups
+            .iter()
+            .map(|entry| crate::ui::KindleSettingsCategory {
+                id: entry.id.clone(),
+                label: entry.title.clone(),
+                detail: entry.subtitle.clone(),
+            })
+            .collect::<Vec<_>>();
         global.set_settings_rows(model(rows));
         global.set_settings_groups(model(groups));
+        global.set_settings_categories(model(categories));
         // Only messages that need attention are shown: results of an explicit
         // action, or a reading-time report problem on the Sync tab.
         global.set_settings_status(

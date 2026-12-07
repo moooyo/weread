@@ -1,4 +1,4 @@
-import { KindleTabStrip, KindleTabItem } from "@kindle-ui/shell/index.slint";
+import { KindleDetailShell, KindleTabStrip, KindleTabItem } from "@kindle-ui/shell/index.slint";
 import { Theme } from "theme.slint";
 import { Strings } from "strings.slint";
 import { ActionButton, IconButton, Icon, HeaderPager, PageHeader, ProgressTrack, SwipeTouchArea, FilterChip, DashedOutline, PressArea } from "widgets.slint";
@@ -665,158 +665,6 @@ component IntroductionLines inherits Rectangle {
     }
 }
 
-component DetailSideSummary inherits Rectangle {
-    background: Theme.paper;
-    clip: true;
-    cover := CoverArt {
-        x: (root.width - 214px) / 2; y: 0px;
-        width: 214px; height: 300px;
-        book: DetailModel.book; compact: true; detailed: true;
-    }
-    title-frame := Rectangle {
-        x: 0px; y: cover.y + cover.height + 22px; width: root.width;
-        height: min(144px, max(44px, side-title.preferred-height));
-        clip: true;
-        side-title := Text {
-            x: 0px; y: 0px; width: parent.width; height: parent.height;
-            text: DetailModel.book.title; font-family: Theme.serif-font; font-size: 34px;
-            font-weight: 700; wrap: word-wrap; overflow: elide; vertical-alignment: top;
-        }
-    }
-    author-frame := Rectangle {
-        x: 0px; y: title-frame.y + title-frame.height + 12px; width: root.width;
-        height: min(54px, max(27px, side-author.preferred-height)); clip: true;
-        side-author := Text {
-            x: 0px; y: 0px; width: parent.width; height: parent.height;
-            text: DetailModel.author; font-family: Theme.ui-font; font-size: 18px;
-            color: Theme.secondary; wrap: word-wrap; overflow: elide; vertical-alignment: top;
-        }
-    }
-    rating := Text {
-        x: 0px; y: author-frame.y + author-frame.height + 8px;
-        width: root.width; height: DetailModel.rating == "" ? 0px : 24px;
-        text: DetailModel.rating; font-family: Theme.ui-font; font-size: 16px;
-        color: Theme.secondary; vertical-alignment: center;
-    }
-    summary-frame := Rectangle {
-        x: 0px; y: rating.y + rating.height + 24px; width: root.width;
-        height: min(64px, max(26px, side-summary.preferred-height)); clip: true;
-        side-summary := Text {
-            x: 0px; y: 0px; width: parent.width; height: parent.height;
-            text: DetailModel.summary; font-family: Theme.ui-font; font-size: 17px;
-            wrap: word-wrap; overflow: elide; vertical-alignment: top;
-        }
-    }
-    progress := ProgressTrack {
-        x: 0px; y: summary-frame.y + summary-frame.height + 12px;
-        width: root.width; height: 8px; value: DetailModel.book.progress;
-    }
-    read-action := ActionButton {
-        x: 0px; y: progress.y + progress.height + 24px;
-        width: root.width; height: 48px;
-        text: DetailModel.book.progress > 0 || DetailModel.book.badge == Strings.finished ? Strings.continue-reading : Strings.start-reading; primary: true; enabled: DetailModel.can-read;
-        clicked => { DetailModel.event("read", ""); }
-    }
-    download-action := ActionButton {
-        x: 0px; y: read-action.y + read-action.height + 12px;
-        width: root.width; height: 48px; text-size: 16px;
-        text: DetailModel.access-needs-refresh ? Strings.refresh-content-access : Strings.download-all;
-        enabled: DetailModel.can-download;
-        clicked => { DetailModel.event(DetailModel.access-needs-refresh ? "refresh-access" : "download", ""); }
-    }
-    intro-block := Rectangle {
-        x: 0px; y: download-action.y + download-action.height + 24px;
-        width: root.width; height: max(0px, root.height - self.y);
-        clip: true;
-        property <length> body-top: 56px;
-        property <length> line-height: 30.6px;
-        property <bool> measured: DetailModel.intro-preview-lines.length > 0;
-        property <length> natural-height: self.measured ? DetailModel.intro-preview-lines.length * self.line-height : fallback.preferred-height;
-        property <length> available: max(0px, self.height - self.body-top - 24px);
-        property <bool> clipped: DetailModel.intro-available && (DetailModel.intro-prefix-truncated || self.natural-height > self.available);
-        property <length> text-room: max(0px, self.available - (self.clipped ? 60px : 0px));
-        Rectangle { x: 0px; y: 0px; width: parent.width; height: 1px; background: Theme.line; }
-        Text {
-            x: 0px; y: 16px; width: parent.width; height: 28px;
-            text: Strings.introduction; font-family: Theme.ui-font; font-size: 20px;
-            font-weight: 700; vertical-alignment: center;
-        }
-        preview := Rectangle {
-            x: 0px; y: intro-block.body-top; width: parent.width;
-            height: min(intro-block.natural-height, intro-block.measured ? floor(intro-block.text-room / intro-block.line-height) * intro-block.line-height : intro-block.text-room);
-            clip: true;
-            if intro-block.measured: IntroductionLines {
-                width: parent.width; height: parent.height;
-                lines: DetailModel.intro-preview-lines;
-                text-size: 18px; line-height: intro-block.line-height;
-            }
-        }
-        fallback := Text {
-            x: 0px; y: preview.y; width: parent.width; height: preview.height;
-            visible: !intro-block.measured;
-            text: DetailModel.intro-preview == "" ? Strings.no-introduction : DetailModel.intro-preview;
-            font-family: Theme.serif-font; font-size: 18px;
-            wrap: word-wrap; overflow: elide; vertical-alignment: top;
-        }
-        if intro-block.clipped: Rectangle {
-            x: 0px; y: preview.y + preview.height + 12px;
-            width: max(48px, link-caption.preferred-width); height: 48px;
-            background: intro-link.pressed ? Theme.ink : Theme.paper;
-            accessible-role: button;
-            accessible-label: Strings.full-text;
-            link-caption := Text {
-                x: 0px; y: 0px; width: parent.width; height: parent.height;
-                text: Strings.full-text + " ›";
-                font-family: Theme.ui-font; font-size: 18px; font-weight: 700;
-                color: intro-link.pressed ? Theme.paper : Theme.ink;
-                vertical-alignment: center;
-            }
-            Rectangle {
-                x: 0px; y: 38px; width: link-caption.preferred-width; height: 1px;
-                background: intro-link.pressed ? Theme.paper : Theme.ink;
-            }
-            intro-link := PressArea { clicked => { DetailModel.event("intro-open", ""); } }
-        }
-    }
-}
-
-component DetailStackedSummary inherits Rectangle {
-    height: 218px;
-    Rectangle {
-        x: 0px; y: 0px; width: root.width; height: 154px;
-        HorizontalLayout {
-            x: 0px; y: 0px; width: parent.width; height: parent.height;
-            padding-left: Theme.page-margin; padding-right: Theme.page-margin;
-            padding-top: 4px; padding-bottom: 16px; spacing: 18px;
-            CoverArt { book: DetailModel.book; compact: true; detailed: true; width: 96px; height: 134px; }
-            VerticalLayout {
-                spacing: 0px;
-                VerticalLayout {
-                    spacing: 6px;
-                    Text { height: 33px; text: DetailModel.book.title; font-family: Theme.serif-font; font-size: 26px; font-weight: 700; overflow: elide; }
-                    Text { height: 24px; text: DetailModel.author; font-family: Theme.ui-font; font-size: 16px; color: Theme.secondary; overflow: elide; }
-                    Text { height: 22px; text: DetailModel.rating; font-family: Theme.ui-font; font-size: 15px; color: Theme.secondary; overflow: elide; }
-                }
-                Rectangle { vertical-stretch: 1; }
-                VerticalLayout {
-                    spacing: 6px;
-                    Text { height: 23px; text: DetailModel.summary; font-family: Theme.ui-font; font-size: 15px; overflow: elide; }
-                    ProgressTrack { value: DetailModel.book.progress; }
-                }
-            }
-        }
-    }
-    Rectangle {
-        x: 0px; y: 154px; width: root.width; height: 64px;
-        HorizontalLayout {
-            x: 0px; y: 0px; width: parent.width; height: parent.height;
-            padding-left: Theme.page-margin; padding-right: Theme.page-margin; padding-bottom: 16px; spacing: 12px;
-            ActionButton { text: DetailModel.book.progress > 0 || DetailModel.book.badge == Strings.finished ? Strings.continue-reading : Strings.start-reading; primary: true; enabled: DetailModel.can-read; horizontal-stretch: 1.4; clicked => { DetailModel.event("read", ""); } }
-            ActionButton { text: DetailModel.access-needs-refresh ? Strings.refresh-content-access : Strings.download-all; enabled: DetailModel.can-download; horizontal-stretch: 1; clicked => { DetailModel.event(DetailModel.access-needs-refresh ? "refresh-access" : "download", ""); } }
-        }
-    }
-}
-
 component DetailIntroductionDialog inherits Rectangle {
     PressArea { clicked => { DetailModel.event("intro-close", ""); } }
     panel := Rectangle {
@@ -892,24 +740,37 @@ export component DetailScreen inherits Rectangle {
         }
         Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
     }
-    if Theme.scribe: Rectangle {
-        x: 0px; y: 52px; width: root.width; height: max(0px, root.height - 52px);
-        left-pane := Rectangle {
-            x: Theme.page-margin; y: 24px; width: 280px; height: max(0px, parent.height - self.y);
-            clip: true;
-            DetailSideSummary { x: 0px; y: 0px; width: parent.width - 24px; height: parent.height; }
-            Rectangle { x: parent.width - 1px; y: 0px; width: 1px; height: parent.height; background: Theme.line; }
-        }
+    KindleDetailShell {
+        x: 0px;
+        y: 52px;
+        width: root.width;
+        height: max(0px, root.height - 52px);
+        cover: DetailModel.book.cover;
+        cover-fallback-title: DetailModel.book.title;
+        title: DetailModel.book.title;
+        author: DetailModel.author;
+        meta: DetailModel.rating;
+        progress-label: DetailModel.summary;
+        progress: DetailModel.book.progress;
+        primary-action-label: DetailModel.book.progress > 0 || DetailModel.book.badge == Strings.finished ? Strings.continue-reading : Strings.start-reading;
+        primary-enabled: DetailModel.can-read;
+        secondary-action-label: DetailModel.access-needs-refresh ? Strings.refresh-content-access : Strings.download-all;
+        secondary-enabled: DetailModel.can-download;
+        description-title: Theme.scribe ? Strings.introduction : "";
+        description: Theme.scribe ? (DetailModel.intro-preview == "" ? Strings.no-introduction : DetailModel.intro-preview) : "";
+        description-action-label: Theme.scribe && DetailModel.intro-available ? (Strings.full-text + " ›") : "";
+        side-width: 304px;
+        pw-summary-height: 218px;
+        primary-clicked => { DetailModel.event("read", ""); }
+        secondary-clicked => { DetailModel.event(DetailModel.access-needs-refresh ? "refresh-access" : "download", ""); }
+        description-clicked => { DetailModel.event("intro-open", ""); }
+
         DetailContent {
-            x: left-pane.x + left-pane.width + 24px; y: 24px;
-            width: max(0px, parent.width - self.x - Theme.page-margin);
+            x: Theme.scribe ? 24px : 0px;
+            y: Theme.scribe ? 24px : 0px;
+            width: max(0px, parent.width - (Theme.scribe ? 24px + Theme.page-margin : 0px));
             height: max(0px, parent.height - self.y);
         }
-    }
-    if !Theme.scribe: Rectangle {
-        x: 0px; y: 52px; width: root.width; height: max(0px, root.height - 52px);
-        DetailStackedSummary { x: 0px; y: 0px; width: parent.width; }
-        DetailContent { x: 0px; y: 218px; width: parent.width; height: max(0px, parent.height - 218px); }
     }
     if Theme.scribe && DetailModel.intro-dialog-text != "": DetailIntroductionDialog {
         x: 0px; y: 0px; width: parent.width; height: parent.height;

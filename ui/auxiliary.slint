@@ -1,3 +1,4 @@
+import { KindleSettingsCategory, KindleSettingsShell } from "@kindle-ui/shell/index.slint";
 import { Theme } from "theme.slint";
 import { Strings } from "strings.slint";
 import { ActionButton, IconButton, Icon, HeaderPager, SegmentedControl, SegmentedOption, ProgressTrack, PressArea, SwipeTouchArea, DashedOutline } from "widgets.slint";
@@ -64,6 +65,7 @@ export global AuxiliaryModel {
     in-out property <bool> settings-account-active: false;
     in-out property <[SettingEntry]> settings-rows;
     in-out property <[SettingEntry]> settings-groups;
+    in-out property <[KindleSettingsCategory]> settings-categories;
     in-out property <string> settings-status;
     callback event(string, string);
 }
@@ -766,20 +768,6 @@ component SettingItem inherits Rectangle {
     Rectangle { x: 0px; y: parent.height - 1px; width: parent.width; height: 1px; background: Theme.fill; }
 }
 
-component SettingsTab inherits Rectangle {
-    in property <string> text;
-    in property <bool> selected;
-    callback clicked();
-    property <bool> inverted: touch.pressed && !root.selected;
-    background: root.inverted ? Theme.ink : Theme.paper;
-    accessible-role: tab;
-    accessible-label: root.text;
-    accessible-item-selected: root.selected;
-    Text { text: root.text; font-family: Theme.ui-font; font-size: Theme.scribe ? 19px : 18px; font-weight: root.selected ? 700 : 400; color: root.inverted ? Theme.paper : root.selected ? Theme.ink : Theme.secondary; horizontal-alignment: center; vertical-alignment: center; }
-    if root.selected: Rectangle { x: 0px; y: parent.height - 4px; width: parent.width; height: 4px; background: Theme.ink; }
-    touch := PressArea { enabled: !root.selected; clicked => { root.clicked(); } }
-}
-
 // "我的": the account, four tabs of settings, and the exit actions. The page
 // title is left out because the bottom navigation already names it. Each tab
 // fits one screen, so the page never pages; switching tabs redraws only the
@@ -813,24 +801,14 @@ export component SettingsScreen inherits Rectangle {
                 }
             }
         }
-        Rectangle {
-            height: Theme.scribe ? 56px : 52px;
-            Rectangle { x: Theme.page-margin; y: parent.height - 1px; width: parent.width - Theme.page-margin * 2; height: 1px; background: Theme.line; }
-            HorizontalLayout {
-                padding-left: Theme.page-margin;
-                padding-right: Theme.page-margin;
-                spacing: 0px;
-                for group in AuxiliaryModel.settings-groups: SettingsTab {
-                    horizontal-stretch: 1;
-                    text: group.title;
-                    selected: group.id == AuxiliaryModel.settings-subpage;
-                    clicked => { AuxiliaryModel.event("settings.open", group.id); }
-                }
-            }
-        }
-        Rectangle {
+        KindleSettingsShell {
             vertical-stretch: 1;
-            clip: true;
+            show-header: false;
+            layout-mode: "tabs";
+            active-id: AuxiliaryModel.settings-subpage;
+            categories: AuxiliaryModel.settings-categories;
+            category-selected(id) => { AuxiliaryModel.event("settings.open", id); }
+
             VerticalLayout {
                 padding-top: 8px;
                 padding-left: Theme.page-margin;
