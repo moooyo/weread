@@ -1,8 +1,6 @@
 //! Account-scoped recovery of the visible local Reader after a power cycle.
 
 use super::*;
-#[cfg(all(feature = "kindle", target_os = "linux"))]
-use anyhow::Context;
 use anyhow::ensure;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -11,106 +9,29 @@ const SESSION_KEY: &str = "reader.resume.v1";
 
 #[derive(Clone)]
 pub(super) struct LauncherContext {
-    directory: PathBuf,
-    generation: String,
-    token: String,
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum ManagedMarker {
-    SleepRequest,
-    SleepReady,
-    CoverRequest,
-    CoverReady,
-    WakeRequest,
-    WakeReady,
-}
-
-impl ManagedMarker {
-    fn name(self) -> &'static str {
-        match self {
-            Self::SleepRequest => "managed-sleep-request",
-            Self::SleepReady => "managed-sleep-ready",
-            Self::CoverRequest => "managed-cover-request",
-            Self::CoverReady => "managed-cover-ready",
-            Self::WakeRequest => "managed-wake-request",
-            Self::WakeReady => "managed-wake-ready",
-        }
-    }
+    inner: std::sync::Arc<kindle_hw::SupervisorContext>,
 }
 
 impl LauncherContext {
     pub(super) fn from_environment() -> Result<Option<Self>> {
-        if std::env::var_os("WEREAD_LAUNCH_GENERATION").is_none() {
+        let Some(inner) = kindle_hw::SupervisorContext::from_env()? else {
             return Ok(None);
-        }
-        Self::from_native_environment().map(Some)
-    }
-
-    #[cfg(not(all(feature = "kindle", target_os = "linux")))]
-    fn from_native_environment() -> Result<Self> {
-        anyhow::bail!("A managed launcher context requires the native Kindle build")
-    }
-
-    #[cfg(all(feature = "kindle", target_os = "linux"))]
-    fn from_native_environment() -> Result<Self> {
-        // The environment selects a generation, never an arbitrary output
-        // directory. The private lock and process ancestry prove its owner.
-        let directory = PathBuf::from("/tmp/weread-launcher.lock");
-        ensure!(
-            std::env::var_os("WEREAD_LAUNCH_CONTEXT_DIR").as_deref() == Some(directory.as_os_str()),
-            "The launcher context directory does not match the display lock"
-        );
-        validate_private_directory(&directory)?;
-        let generation = std::env::var("WEREAD_LAUNCH_GENERATION")?;
-        ensure!(
-            !generation.is_empty()
-                && generation.len() <= 20
-                && generation.bytes().all(|byte| byte.is_ascii_digit()),
-            "The launcher generation is invalid"
-        );
-        let token = std::env::var("WEREAD_LAUNCH_TOKEN")?;
-        ensure!(
-            token.len() == 32 && token.bytes().all(|byte| byte.is_ascii_hexdigit()),
-            "The launcher context token is invalid"
-        );
-        ensure!(
-            read_private_record(&directory.join("nonce"))?.as_deref() == Some(token.as_str()),
-            "The launcher context token does not match the display lock"
-        );
-        let context = Self {
-            directory,
-            generation,
-            token,
         };
-        ensure!(
-            context.matches("generation")?,
-            "The launcher generation is stale"
-        );
-        let launcher = read_private_record(&context.directory.join("pid"))?
-            .context("The launcher owner is missing")?
-            .parse::<u32>()?;
-        let application = read_private_record(&context.directory.join("application-pid"))?
-            .context("The launcher application owner is missing")?
-            .parse::<u32>()?;
-        ensure!(
-            application == std::process::id(),
-            "The launcher application owner does not match"
-        );
-        let runner = process_parent(application)?;
-        ensure!(
-            process_parent(runner)? == launcher,
-            "The launcher process ancestry does not match the display lock"
-        );
-        Ok(context)
+        Ok(Some(Self {
+            inner: std::sync::Arc::new(inner),
+        }))
     }
 
     fn record(&self) -> String {
-        format!("{}:{}", self.generation, self.token)
+        format!("{} {}", self.inner.generation(), self.inner.nonce())
+    }
+
+    fn directory(&self) -> &std::path::Path {
+        self.inner.dir_path()
     }
 
     pub(super) fn matches(&self, name: &str) -> Result<bool> {
-        Ok(read_private_record(&self.directory.join(name))?
+        Ok(read_private_record(&self.directory().join(name))?
             .is_some_and(|value| value == self.record()))
     }
 
@@ -121,8 +42,8 @@ impl LauncherContext {
     fn write_record(&self, name: &str, value: &str) -> Result<()> {
         use std::io::Write;
 
-        validate_private_directory(&self.directory)?;
-        let path = self.directory.join(name);
+        validate_private_directory(self.directory())?;
+        let path = self.directory().join(name);
         let pending = path.with_extension("pending");
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
@@ -136,243 +57,201 @@ impl LauncherContext {
         writeln!(file, "{value}")?;
         file.sync_all()?;
         drop(file);
-        #[cfg(windows)]
-        if path.exists() {
-            std::fs::remove_file(&path)?;
-        }
         std::fs::rename(pending, path)?;
         Ok(())
     }
 
-    fn validate_managed_owner(&self) -> Result<()> {
-        validate_private_directory(&self.directory)?;
-        ensure!(
-            read_private_record(&self.directory.join("nonce"))?.as_deref()
-                == Some(self.token.as_str())
-                && self.matches("generation")?,
-            "The managed launcher generation or owner has changed"
-        );
-        let application = read_private_record(&self.directory.join("application-pid"))?
-            .ok_or_else(|| anyhow::anyhow!("The managed application owner is missing"))?
-            .parse::<u32>()?;
-        ensure!(
-            application == std::process::id(),
-            "The managed application owner does not match"
-        );
-        #[cfg(all(feature = "kindle", target_os = "linux"))]
-        {
-            let launcher = read_private_record(&self.directory.join("pid"))?
-                .context("The managed launcher owner is missing")?
-                .parse::<u32>()?;
-            let runner = process_parent(application)?;
-            ensure!(
-                process_parent(runner)? == launcher,
-                "The managed launcher ancestry has changed"
-            );
-        }
+    pub(super) fn publish_lifecycle_ready(&self, framebuffer8_cap: bool) -> Result<()> {
+        self.inner.publish_lifecycle_ready(framebuffer8_cap)?;
         Ok(())
     }
 
-    pub(super) fn publish_managed_sleep(&self) -> Result<()> {
-        self.validate_managed_owner()?;
-        self.write("managed-sleep-available")
+    pub(super) fn read_sleep_request(&self) -> Result<Option<kindle_hw::SleepRequestRecord>> {
+        Ok(self.inner.read_sleep_request()?)
     }
 
-    pub(super) fn native_output_mode(&self) -> Result<Option<bool>> {
-        self.validate_managed_owner()?;
-        if self.matches("ordinary-exit")? {
-            return Ok(None);
-        }
-        self.native_mode_record("native-epdc-mode", &format!("{}:", self.record()))
-    }
-
-    pub(super) fn managed_native_output_mode(&self, cycle: u64) -> Result<Option<bool>> {
-        ensure!(cycle > 0, "The native output cycle must be positive");
-        self.validate_managed_owner()?;
+    pub(super) fn acknowledge_managed_sleep(&self, cycle: u64, cover_presented: bool) -> Result<()> {
         ensure!(
-            !self.matches("ordinary-exit")?
-                && self.managed_cycle(ManagedMarker::WakeRequest)? == Some(cycle),
-            "The native output snapshot is not authorized by the current wake cycle"
-        );
-        let Some(value) = read_private_record(&self.directory.join("managed-native-epdc-mode"))?
-        else {
-            return Ok(None);
-        };
-        let prefix = format!("{}:{cycle}:", self.record());
-        let mode = match value.strip_prefix(&prefix) {
-            Some("Y8") => Some(false),
-            Some("Y8INV") => Some(true),
-            _ => None,
-        };
-        ensure!(
-            mode.is_some(),
-            "The native output snapshot does not match the current wake cycle"
-        );
-        Ok(mode)
-    }
-
-    fn native_mode_record(&self, name: &'static str, prefix: &str) -> Result<Option<bool>> {
-        let Some(value) = read_private_record(&self.directory.join(name))? else {
-            return Ok(None);
-        };
-        Ok(match value.strip_prefix(prefix) {
-            Some("Y8") => Some(false),
-            Some("Y8INV") => Some(true),
-            _ => None,
-        })
-    }
-
-    pub(super) fn managed_native_portrait_calibration(
-        &self,
-        cycle: u64,
-    ) -> Result<Option<crate::platform::NativePortraitCalibration>> {
-        ensure!(cycle > 0, "The native portrait cycle must be positive");
-        self.validate_managed_owner()?;
-        if self.matches("ordinary-exit")?
-            || self.managed_cycle(ManagedMarker::WakeRequest)? != Some(cycle)
-        {
-            return Ok(None);
-        }
-        let path = self.directory.join("managed-native-portrait-calibration");
-        // Optional missing or invalid calibration keeps the previous mapping.
-        let Ok(Some(record)) = read_private_record(&path) else {
-            return Ok(None);
-        };
-        let prefix = format!("{}:{cycle}:", self.record());
-        let Some(payload) = record.strip_prefix(&prefix) else {
-            return Ok(None);
-        };
-        let Some(calibration) = crate::platform::NativePortraitCalibration::parse_payload(payload)
-        else {
-            return Ok(None);
-        };
-        self.validate_managed_owner()?;
-        if self.matches("ordinary-exit")?
-            || self.managed_cycle(ManagedMarker::WakeRequest)? != Some(cycle)
-            || read_private_record(&path).ok().flatten().as_deref() != Some(record.as_str())
-        {
-            return Ok(None);
-        }
-        Ok(Some(calibration))
-    }
-
-    fn native_dark_target(&self) -> Result<Option<bool>> {
-        self.validate_managed_owner()?;
-        let Some(value) = read_private_record(&self.directory.join("native-dark-target"))? else {
-            return Ok(None);
-        };
-        Ok(match value.strip_prefix(&format!("{}:", self.record())) {
-            Some("0") => Some(false),
-            Some("1") => Some(true),
-            _ => None,
-        })
-    }
-
-    pub(super) fn mark_explicit_exit(&self) -> Result<()> {
-        self.validate_managed_owner()?;
-        // Remove an owned record left by an older launcher protocol. App
-        // appearance must never become a native output target during exit.
-        self.remove_native_dark_target()?;
-        self.write("ordinary-exit")
-    }
-
-    pub(super) fn clear_explicit_exit(&self) -> Result<()> {
-        self.validate_managed_owner()?;
-        let ordinary = self.remove_matching("ordinary-exit");
-        let native = self.remove_native_dark_target();
-        ordinary.and(native)
-    }
-
-    fn remove_native_dark_target(&self) -> Result<()> {
-        if self.native_dark_target()?.is_some() {
-            std::fs::remove_file(self.directory.join("native-dark-target"))?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn managed_cycle(&self, marker: ManagedMarker) -> Result<Option<u64>> {
-        self.validate_managed_owner()?;
-        let Some(value) = read_private_record(&self.directory.join(marker.name()))? else {
-            return Ok(None);
-        };
-        let prefix = format!("{}:", self.record());
-        let Some(cycle) = value.strip_prefix(&prefix) else {
-            return Ok(None);
-        };
-        if cycle.is_empty()
-            || cycle.len() > 20
-            || !cycle.bytes().all(|byte| byte.is_ascii_digit())
-            || cycle.starts_with('0')
-        {
-            return Ok(None);
-        }
-        Ok(cycle.parse::<u64>().ok().filter(|cycle| *cycle > 0))
-    }
-
-    pub(super) fn write_managed_cycle(&self, marker: ManagedMarker, cycle: u64) -> Result<()> {
-        ensure!(cycle > 0, "The managed sleep cycle must be positive");
-        self.validate_managed_owner()?;
-        let request = match marker {
-            ManagedMarker::SleepReady => Some(ManagedMarker::SleepRequest),
-            ManagedMarker::CoverReady => Some(ManagedMarker::CoverRequest),
-            ManagedMarker::WakeReady => Some(ManagedMarker::WakeRequest),
-            ManagedMarker::SleepRequest
-            | ManagedMarker::CoverRequest
-            | ManagedMarker::WakeRequest => None,
-        };
-        if let Some(request) = request {
-            ensure!(
-                self.managed_cycle(request)? == Some(cycle) && !self.matches("ordinary-exit")?,
-                "The managed acknowledgement intent is no longer current"
-            );
-        }
-        if matches!(marker, ManagedMarker::CoverReady) {
-            ensure!(
-                self.managed_cycle(ManagedMarker::SleepRequest)? == Some(cycle)
-                    && self.matches("sleep-request")?,
-                "The cover acknowledgement has no current sleep intent"
-            );
-        }
-        self.write_record(marker.name(), &format!("{}:{cycle}", self.record()))
-    }
-
-    pub(super) fn acknowledge_managed_sleep(&self, cycle: u64) -> Result<()> {
-        ensure!(
-            self.managed_cycle(ManagedMarker::SleepRequest)? == Some(cycle)
-                && self.matches("sleep-request")?
-                && !self.matches("ordinary-exit")?,
+            self.read_sleep_request()?
+                .is_some_and(|req| req.cycle == cycle)
+                && !self.has_ordinary_exit()?,
             "The managed sleep request is no longer current"
         );
         // The cold-resume fallback requires the same durable save proof as a
         // successful shutdown. It is published only after the backend is paused.
         self.write("resume-ready")?;
-        self.write_managed_cycle(ManagedMarker::SleepReady, cycle)
+        self.inner.write_sleep_ack(cycle, cover_presented, true)?;
+        Ok(())
+    }
+
+    pub(super) fn read_wake_request(&self) -> Result<Option<kindle_hw::WakeRequestRecord>> {
+        Ok(self.inner.read_wake_request()?)
+    }
+
+    pub(super) fn write_wake_ack(&self, cycle: u64, ok: bool) -> Result<()> {
+        ensure!(
+            self.read_wake_request()?
+                .is_some_and(|req| req.cycle == cycle)
+                && !self.has_ordinary_exit()?,
+            "The managed wake request is no longer current"
+        );
+        self.inner.write_wake_ack(cycle, ok)?;
+        Ok(())
+    }
+
+    pub(super) fn managed_wake_snapshot(
+        &self,
+        cycle: u64,
+    ) -> Result<Option<kindle_hw::WakeSnapshotRecord>> {
+        ensure!(cycle > 0, "The wake snapshot cycle must be positive");
+        ensure!(
+            !self.has_ordinary_exit()?
+                && self
+                    .read_wake_request()?
+                    .is_some_and(|req| req.cycle == cycle),
+            "The wake snapshot is not authorized by the current wake cycle"
+        );
+        Ok(self.inner.read_wake_snapshot(cycle)?)
+    }
+
+    pub(super) fn mark_explicit_exit(&self) -> Result<()> {
+        self.inner.write_ordinary_exit()?;
+        Ok(())
+    }
+
+    pub(super) fn has_ordinary_exit(&self) -> Result<bool> {
+        let expected = format!(
+            "{} {} {}",
+            self.inner.generation(),
+            self.inner.nonce(),
+            std::process::id()
+        );
+        Ok(
+            read_private_record(&self.directory().join(kindle_hw::supervisor_protocol::REC_ORDINARY_EXIT))?
+                .is_some_and(|value| value == expected),
+        )
+    }
+
+    pub(super) fn clear_explicit_exit(&self) -> Result<()> {
+        validate_private_directory(self.directory())?;
+        if self.has_ordinary_exit()? {
+            std::fs::remove_file(self.directory().join(kindle_hw::supervisor_protocol::REC_ORDINARY_EXIT))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn is_native_return(&self) -> Result<bool> {
+        Ok(self.inner.mode() == kindle_hw::LaunchMode::NativeReturn
+            || self.matches("native-return")?)
     }
 
     #[cfg(test)]
     pub(super) fn managed_test_context(directory: PathBuf) -> Result<Self> {
-        let context = Self {
-            directory,
-            generation: "7".into(),
-            token: "0123456789abcdef0123456789abcdef".into(),
-        };
-        context.write_record("nonce", &context.token)?;
-        context.write_record("generation", &context.record())?;
-        context.write_record("application-pid", &std::process::id().to_string())?;
-        #[cfg(all(feature = "kindle", target_os = "linux"))]
-        context.write_record(
-            "pid",
-            &process_parent(process_parent(std::process::id())?)?.to_string(),
-        )?;
-        Ok(context)
+        Self::open_test_context(directory, 7, "0123456789abcdef0123456789abcdef")
     }
 
-    pub(super) fn remove_matching(&self, name: &str) -> Result<()> {
-        validate_private_directory(&self.directory)?;
-        if self.matches(name)? {
-            std::fs::remove_file(self.directory.join(name))?;
+    #[cfg(test)]
+    pub(super) fn open_test_context(
+        directory: PathBuf,
+        generation: u64,
+        nonce: &str,
+    ) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
         }
-        Ok(())
+        let write_init = |name: &str, value: &str| -> Result<()> {
+            use std::io::Write;
+            let path = directory.join(name);
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut file = options.open(&path)?;
+            writeln!(file, "{value}")?;
+            Ok(())
+        };
+        write_init(kindle_hw::supervisor_protocol::REC_PID, &std::process::id().to_string())?;
+        write_init(kindle_hw::supervisor_protocol::REC_NONCE, nonce)?;
+        write_init(kindle_hw::supervisor_protocol::REC_GENERATION, &format!("{generation} {nonce}"))?;
+        write_init(kindle_hw::supervisor_protocol::REC_APP_PID, &std::process::id().to_string())?;
+        let inner = kindle_hw::SupervisorContext::open(
+            &directory,
+            generation,
+            nonce,
+            kindle_hw::LaunchMode::Normal,
+            false,
+            false,
+        )?;
+        Ok(Self {
+            inner: std::sync::Arc::new(inner),
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn write_test_sleep_request(&self, cycle: u64, allow_cover: bool) -> Result<()> {
+        let cover = u8::from(allow_cover);
+        self.write_record(
+            kindle_hw::supervisor_protocol::REC_SLEEP_REQUEST,
+            &format!("{} {cycle} {cover}", self.record()),
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn read_test_sleep_ack(&self) -> Result<Option<kindle_hw::SleepAckRecord>> {
+        let Some(raw) = read_private_record(&self.directory().join(kindle_hw::supervisor_protocol::REC_SLEEP_ACK))?
+        else {
+            return Ok(None);
+        };
+        Ok(kindle_hw::SleepAckRecord::parse(&raw).filter(|rec| {
+            rec.generation == self.inner.generation() && rec.nonce == self.inner.nonce()
+        }))
+    }
+
+    #[cfg(test)]
+    pub(super) fn write_test_wake_request(&self, cycle: u64) -> Result<()> {
+        self.write_record(
+            kindle_hw::supervisor_protocol::REC_WAKE_REQUEST,
+            &format!("{} {cycle}", self.record()),
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn write_test_wake_snapshot(
+        &self,
+        cycle: u64,
+        epdc: &str,
+        portrait: &str,
+        rot: u32,
+    ) -> Result<()> {
+        self.write_record(
+            kindle_hw::supervisor_protocol::REC_WAKE_SNAPSHOT,
+            &format!("{} {cycle} {epdc} {portrait} {rot}", self.record()),
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn read_test_wake_ack(&self) -> Result<Option<kindle_hw::WakeAckRecord>> {
+        let Some(raw) = read_private_record(&self.directory().join(kindle_hw::supervisor_protocol::REC_WAKE_ACK))?
+        else {
+            return Ok(None);
+        };
+        Ok(kindle_hw::WakeAckRecord::parse(&raw).filter(|rec| {
+            rec.generation == self.inner.generation() && rec.nonce == self.inner.nonce()
+        }))
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_lifecycle_ready(&self) -> Result<bool> {
+        let expected = format!("{} framebuffer8", self.record());
+        Ok(
+            read_private_record(&self.directory().join(kindle_hw::supervisor_protocol::REC_LIFECYCLE_READY))?
+                .is_some_and(|value| value == expected),
+        )
     }
 }
 
@@ -430,18 +309,6 @@ fn read_private_record(path: &std::path::Path) -> Result<Option<String>> {
     let mut value = String::new();
     file.read_to_string(&mut value)?;
     Ok(Some(value.trim_end_matches('\n').to_owned()))
-}
-
-#[cfg(all(feature = "kindle", target_os = "linux"))]
-fn process_parent(pid: u32) -> Result<u32> {
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
-    status
-        .lines()
-        .find_map(|line| line.strip_prefix("PPid:"))
-        .context("The launcher process parent is unavailable")?
-        .trim()
-        .parse()
-        .context("The launcher process parent is invalid")
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -505,10 +372,10 @@ impl App {
         let Some(context) = LauncherContext::from_environment()? else {
             return Ok(());
         };
-        let requested = context.matches("sleep-request")?
+        let requested = context.read_sleep_request()?.is_some()
             || context.matches("native-wifi-request")?
             || context.matches("native-quick-request")?;
-        if requested && !context.matches("ordinary-exit")? {
+        if requested && !context.has_ordinary_exit()? {
             context.write("resume-ready")?;
         }
         Ok(())
@@ -840,36 +707,32 @@ mod tests {
     #[test]
     fn launcher_markers_are_atomic_and_bound_to_one_generation() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))?;
-        }
-        let current = LauncherContext {
-            directory: directory.path().to_path_buf(),
-            generation: "2".into(),
-            token: "0123456789abcdef0123456789abcdef".into(),
-        };
-        let previous = LauncherContext {
-            directory: directory.path().to_path_buf(),
-            generation: "1".into(),
-            token: "0123456789abcdef0123456789abcdef".into(),
-        };
+        let previous = LauncherContext::open_test_context(
+            directory.path().to_path_buf(),
+            1,
+            "0123456789abcdef0123456789abcdef",
+        )?;
+        let current = LauncherContext::open_test_context(
+            directory.path().to_path_buf(),
+            2,
+            "0123456789abcdef0123456789abcdef",
+        )?;
         assert!(!current.matches("resume-ready")?);
         previous.write("resume-ready")?;
         assert!(!current.matches("resume-ready")?);
         current.write("resume-ready")?;
         assert!(current.matches("resume-ready")?);
         assert!(!directory.path().join("resume-ready.pending").exists());
-        current.write("ordinary-exit")?;
-        assert!(current.matches("ordinary-exit")?);
+        current.mark_explicit_exit()?;
+        assert!(current.has_ordinary_exit()?);
         current.write("state-open")?;
         assert!(current.matches("state-open")?);
-        let different_launch = LauncherContext {
-            directory: directory.path().to_path_buf(),
-            generation: "2".into(),
-            token: "fedcba9876543210fedcba9876543210".into(),
-        };
+        let other_dir = tempfile::tempdir()?;
+        let different_launch = LauncherContext::open_test_context(
+            other_dir.path().to_path_buf(),
+            2,
+            "fedcba9876543210fedcba9876543210",
+        )?;
         assert!(!different_launch.matches("resume-ready")?);
         Ok(())
     }

@@ -435,16 +435,16 @@ static int application_frozen(struct guard *guard, const struct request *request
     if (!owner_current(guard) || process_identity(request->application, &identity) ||
         identity.birth != request->birth || identity.parent != request->parent ||
         (identity.state != 'T' && identity.state != 't')) { return 0; }
-    snprintf(expected, sizeof(expected), "%" PRIu64 ":%s", request->generation, guard->token);
+    snprintf(expected, sizeof(expected), "%" PRIu64 " %s", request->generation, guard->token);
     if (context_record(guard, "generation", record, sizeof(record)) || strcmp(record, expected)) {
         return 0;
     }
     snprintf(expected, sizeof(expected), "%ld", (long)request->application);
-    if (context_record(guard, "application-pid", record, sizeof(record)) || strcmp(record, expected)) {
+    if (context_record(guard, "app-pid", record, sizeof(record)) || strcmp(record, expected)) {
         return 0;
     }
     snprintf(expected, sizeof(expected), "%" PRIu64, request->birth);
-    return !context_record(guard, "application-birth", record, sizeof(record)) && !strcmp(record, expected);
+    return !context_record(guard, "app-birth", record, sizeof(record)) && !strcmp(record, expected);
 }
 static int write_bytes(int descriptor, const void *data, size_t bytes) {
     const unsigned char *cursor = data;

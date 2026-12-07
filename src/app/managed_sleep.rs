@@ -1,6 +1,6 @@
 //! Nonce-bound cooperative handoff to the launcher's resident sleep supervisor.
 
-use super::session_restore::{LauncherContext, ManagedMarker};
+use super::session_restore::LauncherContext;
 use super::*;
 use crate::platform::ManagedSleepState;
 use anyhow::{bail, ensure};
@@ -233,7 +233,7 @@ impl ManagedSleep {
             // supervisor merely by receiving a process signal.
             return Ok(false);
         };
-        if context.matches("ordinary-exit")? {
+        if context.has_ordinary_exit()? {
             return Ok(true);
         }
 
@@ -246,14 +246,17 @@ impl ManagedSleep {
             if state != ManagedSleepState::Running {
                 return Ok(false);
             }
-            context.publish_managed_sleep()?;
+            context.publish_lifecycle_ready(true)?;
             self.advertised = true;
         }
         if resume_requested {
             if let Some(cycle) = self.phase.cycle() {
                 // Signals are hints. Only the matching private cycle record can
                 // authorize display/input acquisition after native dismissal.
-                if context.managed_cycle(ManagedMarker::WakeRequest)? == Some(cycle) {
+                if context
+                    .read_wake_request()?
+                    .is_some_and(|req| req.cycle == cycle)
+                {
                     self.pending_wake = true;
                 }
             }
@@ -268,21 +271,16 @@ impl ManagedSleep {
                 if !suspend_requested {
                     return Ok(false);
                 }
-                let Some(cycle) = context.managed_cycle(ManagedMarker::SleepRequest)? else {
+                let Some(req) = context.read_sleep_request()? else {
                     return Ok(false);
                 };
-                if cycle <= self.last_cycle {
+                if req.cycle <= self.last_cycle {
                     return Ok(false);
                 }
-                ensure!(
-                    context.matches("sleep-request")?,
-                    "The managed sleep request has no cold-resume checkpoint intent"
-                );
+                let cycle = req.cycle;
                 self.last_cycle = cycle;
                 self.pending_wake = false;
-                if host.cover_enabled()
-                    && context.managed_cycle(ManagedMarker::CoverRequest)? == Some(cycle)
-                {
+                if host.cover_enabled() && req.allow_cover {
                     let token = host.present_cover()?;
                     self.phase = Phase::Presenting {
                         cycle,
@@ -311,9 +309,9 @@ impl ManagedSleep {
                 );
                 ensure!(
                     state == ManagedSleepState::Running
-                        && context.managed_cycle(ManagedMarker::SleepRequest)? == Some(cycle)
-                        && context.managed_cycle(ManagedMarker::CoverRequest)? == Some(cycle)
-                        && context.matches("sleep-request")?,
+                        && context
+                            .read_sleep_request()?
+                            .is_some_and(|req| req.cycle == cycle && req.allow_cover),
                     "The sleep cover presentation intent is no longer current"
                 );
                 if host.cover_presented(token)? {
@@ -345,10 +343,7 @@ impl ManagedSleep {
                 match state {
                     ManagedSleepState::Running | ManagedSleepState::Suspending => {}
                     ManagedSleepState::Suspended => {
-                        if cover {
-                            context.write_managed_cycle(ManagedMarker::CoverReady, cycle)?;
-                        }
-                        context.acknowledge_managed_sleep(cycle)?;
+                        context.acknowledge_managed_sleep(cycle, cover)?;
                         self.phase = Phase::Suspended { cycle, cover };
                     }
                     ManagedSleepState::Resuming | ManagedSleepState::Terminated => {
@@ -364,11 +359,18 @@ impl ManagedSleep {
                 );
                 if self.pending_wake {
                     ensure!(
-                        context.managed_cycle(ManagedMarker::WakeRequest)? == Some(cycle),
+                        context
+                            .read_wake_request()?
+                            .is_some_and(|req| req.cycle == cycle),
                         "The resident wake request is no longer current"
                     );
                     self.pending_wake = false;
-                    let native_base = context.managed_native_output_mode(cycle)?;
+                    let snapshot = context.managed_wake_snapshot(cycle)?;
+                    let native_base = snapshot.as_ref().and_then(|snap| match snap.epdc {
+                        kindle_hw::SnapshotEpdc::Y8 => Some(false),
+                        kindle_hw::SnapshotEpdc::Y8Inv => Some(true),
+                        kindle_hw::SnapshotEpdc::None | kindle_hw::SnapshotEpdc::Framebuffer => None,
+                    });
                     // A self-observing backend reads the fresh kernel base as
                     // it resumes. Present launcher records remain validated.
                     ensure!(
@@ -382,10 +384,26 @@ impl ManagedSleep {
                         // preference before the full frame and input restore.
                         host.set_native_base(inverted)?;
                     }
-                    if let Some(observation) = context.managed_native_portrait_calibration(cycle)? {
-                        // Fresh holding/scanout metadata is staged while input
-                        // and display are still suspended, before the full draw.
-                        host.prepare_native_portrait_resume(observation)?;
+                    if let Some(snap) = snapshot.as_ref() {
+                        let direction = match snap.portrait {
+                            kindle_hw::SnapshotPortrait::Direction(
+                                kindle_hw::NativePortraitOrientation::Up,
+                            ) => Some(crate::platform::NativePortraitDirection::Up),
+                            kindle_hw::SnapshotPortrait::Direction(
+                                kindle_hw::NativePortraitOrientation::Down,
+                            ) => Some(crate::platform::NativePortraitDirection::Down),
+                            _ => None,
+                        };
+                        if let Some(direction) = direction
+                            && snap.fb_rotate <= 3
+                        {
+                            host.prepare_native_portrait_resume(
+                                crate::platform::NativePortraitCalibration {
+                                    direction,
+                                    framebuffer_rotation: snap.fb_rotate,
+                                },
+                            )?;
+                        }
                     }
                     if cover {
                         // The backend renders updated Slint state before its
@@ -411,12 +429,14 @@ impl ManagedSleep {
                     ManagedSleepState::Suspended | ManagedSleepState::Resuming => Ok(true),
                     ManagedSleepState::Running => {
                         ensure!(
-                            context.managed_cycle(ManagedMarker::WakeRequest)? == Some(cycle)
-                                && !context.matches("ordinary-exit")?,
+                            context
+                                .read_wake_request()?
+                                .is_some_and(|req| req.cycle == cycle)
+                                && !context.has_ordinary_exit()?,
                             "The resident wake request changed before completion"
                         );
                         host.resume()?;
-                        context.write_managed_cycle(ManagedMarker::WakeReady, cycle)?;
+                        context.write_wake_ack(cycle, true)?;
                         self.phase = Phase::Running;
                         self.pending_wake = false;
                         Ok(false)

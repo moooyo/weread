@@ -320,7 +320,7 @@ impl App {
         let context = LauncherContext::from_environment()?
             .context("The native return has no managed launcher context")?;
         ensure!(
-            context.matches("native-return")?,
+            context.is_native_return()?,
             "The native return generation is stale"
         );
         let saved = self

@@ -476,7 +476,10 @@ fn run(arguments: Arguments) -> Result<()> {
     let actions = load_actions(arguments.actions.as_deref())?;
     let deadline = automatic_deadline(&arguments, &actions)?;
     let wait_display_ready = arguments.kindle
-        && std::env::var("WEREAD_DISPLAY_READY_WAIT").ok().as_deref() == Some("1");
+        && std::env::var(kindle_hw::supervisor_protocol::ENV_SUP_WAIT_DISPLAY)
+            .ok()
+            .as_deref()
+            == Some("1");
     #[cfg(all(feature = "kindle", target_os = "linux"))]
     let mut frame_request = if wait_display_ready {
         None
@@ -488,7 +491,8 @@ fn run(arguments: Arguments) -> Result<()> {
     };
     let platform = Arc::new(Platform::new(arguments.device, arguments.kindle)?);
     startup_mark("platform_ready");
-    install_shutdown_signals()?;
+    #[cfg(unix)]
+    kindle_hw::SignalBridge::install(None).context("Install SignalBridge handlers")?;
     let startup_data_dir = if arguments.demo {
         data_dir.join("demo")
     } else {
@@ -507,7 +511,7 @@ fn run(arguments: Arguments) -> Result<()> {
     };
     let fonts = BundledFonts::load()?;
     startup_mark("fonts_loaded");
-    if STOP_REQUESTED.load(Ordering::Relaxed) {
+    if stop_requested() {
         return Ok(());
     }
 
@@ -570,13 +574,13 @@ fn run(arguments: Arguments) -> Result<()> {
         bail!("This build requires --kindle; the desktop backend is disabled");
     }
 
+    let sup_mode = std::env::var(kindle_hw::supervisor_protocol::ENV_SUP_MODE).ok();
     let initial_screen = if arguments.kindle
-        && std::env::var("WEREAD_NATIVE_RETURN").ok().as_deref() == Some("1")
+        && (sup_mode.as_deref() == Some("native-return")
+            || std::env::var("WEREAD_NATIVE_RETURN").ok().as_deref() == Some("1"))
     {
         "native-return".to_string()
-    } else if arguments.kindle
-        && std::env::var("WEREAD_RESUME_SESSION").ok().as_deref() == Some("1")
-    {
+    } else if arguments.kindle && sup_mode.as_deref() == Some("resume") {
         "resume".to_string()
     } else {
         arguments.screen.clone()
@@ -620,7 +624,7 @@ fn run(arguments: Arguments) -> Result<()> {
         None
     };
     startup_mark("fonts_registered");
-    if STOP_REQUESTED.load(Ordering::Relaxed) {
+    if stop_requested() {
         return Ok(());
     }
     let runtime = Arc::new(weread::jobs::LazyTokioRuntime::new());
@@ -810,7 +814,7 @@ fn run(arguments: Arguments) -> Result<()> {
     let timer_quitting = quitting.clone();
     let timer_ui = ui.as_weak();
     let profile = arguments.device;
-    if STOP_REQUESTED.load(Ordering::Relaxed) {
+    if stop_requested() {
         return Ok(());
     }
     #[cfg(unix)]
@@ -821,8 +825,7 @@ fn run(arguments: Arguments) -> Result<()> {
             .map(|backend| backend.lifecycle_handle().signal_wakeup_fd());
         #[cfg(not(all(feature = "kindle", target_os = "linux")))]
         let wakeup_fd = None;
-        kindle_hw::SignalBridge::install(wakeup_fd)
-            .context("Install SignalBridge event-loop handlers")?;
+        kindle_hw::SignalBridge::set_wakeup_fd(wakeup_fd);
     }
     let native = arguments.kindle;
     let fixed_capture_geometry = arguments.capture.is_some();
@@ -1822,26 +1825,16 @@ fn request_quit(quitting: &Cell<bool>, failures: &RefCell<FailureLog>) {
     }
 }
 
-#[cfg(unix)]
-fn install_shutdown_signals() -> Result<()> {
-    extern "C" fn stop(_: libc::c_int) {
+fn stop_requested() -> bool {
+    if STOP_REQUESTED.load(Ordering::Relaxed) {
+        return true;
+    }
+    #[cfg(unix)]
+    if kindle_hw::SignalBridge::peek_pending().terminate {
         STOP_REQUESTED.store(true, Ordering::Relaxed);
+        return true;
     }
-    // SAFETY: the handler only stores a lock-free atomic flag; it touches no UI state.
-    unsafe {
-        if libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t) == libc::SIG_ERR
-            || libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t) == libc::SIG_ERR
-        {
-            return Err(std::io::Error::last_os_error())
-                .context("Install shutdown signal handlers");
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn install_shutdown_signals() -> Result<()> {
-    Ok(())
+    false
 }
 
 #[cfg(test)]

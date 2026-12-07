@@ -137,6 +137,8 @@ fi
     "$REPO_ROOT/packaging/kindle/weread_supervisor.c" \
     "$REPO_ROOT/third_party/kindle-dev-kit/c/hot_pages/kindle_hot_pages.c" \
     "$REPO_ROOT/third_party/kindle-dev-kit/c/launcher/kindle_launcher.c" \
+    "$REPO_ROOT/third_party/kindle-dev-kit/c/launcher/kindle_supervisor.c" \
+    "$REPO_ROOT/third_party/kindle-dev-kit/c/launcher/kindle_supervisor_runner.c" \
     "$REPO_ROOT/third_party/kindle-dev-kit/c/launcher/kindle_display_ctl.c" \
     "$REPO_ROOT/third_party/kindle-dev-kit/c/launcher/kindle_cover_sleep.c" \
     "$REPO_ROOT/third_party/kindle-dev-kit/c/dbus_lipc/kindle_dbus.c" \

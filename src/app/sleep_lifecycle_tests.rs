@@ -2,11 +2,10 @@
 
 use super::super::{
     managed_sleep::ManagedSleep,
-    session_restore::{LauncherContext, ManagedMarker},
+    session_restore::LauncherContext,
 };
 use super::*;
 use crate::platform::{NativePortraitCalibration, NativePortraitDirection};
-use std::io::Write;
 
 std::thread_local! {
     // RenderSink is Send + Sync; the actual Slint handle stays on its UI thread.
@@ -184,9 +183,7 @@ fn run_cover_sleep_lifecycle(
     }
     let context = LauncherContext::managed_test_context(launcher_directory.path().to_path_buf())?;
     state.managed_sleep = ManagedSleep::with_test_context(context.clone());
-    context.write("sleep-request")?;
-    context.write_managed_cycle(ManagedMarker::SleepRequest, 1)?;
-    context.write_managed_cycle(ManagedMarker::CoverRequest, 1)?;
+    context.write_test_sleep_request(1, true)?;
 
     assert!(state.poll_managed_sleep(true, false)?);
     let overlay = ui.global::<SleepScreenModel>();
@@ -227,23 +224,21 @@ fn run_cover_sleep_lifecycle(
         .setting::<serde_json::Value>("reader.resume.v1")?
         .unwrap();
     assert_eq!(saved["anchor"].as_u64(), Some(page.start as u64));
-    assert_eq!(context.managed_cycle(ManagedMarker::CoverReady)?, None);
-    assert_eq!(context.managed_cycle(ManagedMarker::SleepReady)?, None);
+    assert!(context.read_test_sleep_ack()?.is_none());
     assert!(!context.matches("resume-ready")?);
     assert!(state.poll_managed_sleep(false, false)?);
-    assert_eq!(context.managed_cycle(ManagedMarker::SleepReady)?, None);
+    assert!(context.read_test_sleep_ack()?.is_none());
 
     sink.set_state(ManagedSleepState::Suspended);
     assert!(state.poll_managed_sleep(false, false)?);
-    assert_eq!(context.managed_cycle(ManagedMarker::CoverReady)?, Some(1));
-    assert_eq!(context.managed_cycle(ManagedMarker::SleepReady)?, Some(1));
+    let sleep_ack = context.read_test_sleep_ack()?.expect("sleep ack");
+    assert_eq!(sleep_ack.cycle, 1);
+    assert!(sleep_ack.cover_presented);
+    assert!(sleep_ack.ok);
     assert!(context.matches("resume-ready")?);
 
-    context.write_managed_cycle(ManagedMarker::WakeRequest, 1)?;
-    let wake = std::fs::read_to_string(launcher_directory.path().join("managed-wake-request"))?;
-    let mut observation = tempfile::NamedTempFile::new_in(launcher_directory.path())?;
-    writeln!(observation, "{}:D:1", wake.trim_end())?;
-    observation.persist(launcher_directory.path().join("managed-native-portrait-calibration"))?;
+    context.write_test_wake_request(1)?;
+    context.write_test_wake_snapshot(1, "NONE", "D", 1)?;
     assert!(state.poll_managed_sleep(false, true)?);
     assert!(!overlay.get_active());
     assert_eq!(
@@ -262,13 +257,15 @@ fn run_cover_sleep_lifecycle(
     assert!(state.managed_sleep_blocked);
     assert!(state.resident_lifecycle.is_prepared());
     assert!(state.pending_covers.is_empty());
-    assert_eq!(context.managed_cycle(ManagedMarker::WakeReady)?, None);
+    assert!(context.read_test_wake_ack()?.is_none());
 
     sink.set_state(ManagedSleepState::Running);
     assert!(!state.poll_managed_sleep(false, false)?);
     assert!(!state.managed_sleep_blocked);
     assert!(!state.resident_lifecycle.is_prepared());
-    assert_eq!(context.managed_cycle(ManagedMarker::WakeReady)?, Some(1));
+    let wake_ack = context.read_test_wake_ack()?.expect("wake ack");
+    assert_eq!(wake_ack.cycle, 1);
+    assert!(wake_ack.ok);
     assert_eq!(state.route, route);
     assert_eq!(visible_lines(), original_lines);
     assert_eq!(

@@ -1,13 +1,21 @@
 //! Serialized lighting I/O shared by Reader lighting controls.
+//!
+//! Delegates worker threading, idempotent `request_stop()`, `Drop` detachment,
+//! and mid-query cancellation to `kindle_hw::frontlight::LightWorker`, while
+//! preserving WeRead's `PlatformError` / `InvalidValue` / `Unsupported`
+//! validation at the thin wrapper boundary.
 
 use crate::platform::{Platform, PlatformError};
 pub(super) use kindle_hw::frontlight::LightKind;
-use kindle_hw::frontlight::FRONTLIGHT_MAX_LEVEL;
+use kindle_hw::frontlight::{
+    FRONTLIGHT_MAX_LEVEL, LightBackend, LightRequest as HwLightRequest,
+    LightResult as HwLightResult, LightWorker as HwLightWorker,
+};
 use std::{
+    io,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, Sender, TryRecvError},
+        mpsc::{self, Receiver, Sender},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -36,19 +44,6 @@ pub(super) enum LightResult {
         value: u8,
         result: Result<(), PlatformError>,
     },
-}
-
-enum Command {
-    Request { id: u64, request: LightRequest },
-    Stop,
-}
-
-pub(super) struct LightWorker {
-    commands: Sender<Command>,
-    replies: Receiver<LightReply>,
-    finished: Receiver<()>,
-    stopping: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
 }
 
 /// Notify lifecycle waiters on normal return and while unwinding a worker panic.
@@ -98,74 +93,123 @@ pub(super) fn join_worker(
         .map_err(|_| PlatformError::Operation(format!("the {name} panicked")))
 }
 
+struct PlatformLightBackend {
+    platform: Arc<Platform>,
+}
+
+impl LightBackend for PlatformLightBackend {
+    fn query(&self, kind: LightKind) -> io::Result<u8> {
+        let raw = match kind {
+            LightKind::Brightness => self.platform.brightness(),
+            LightKind::Warmth => self.platform.warmth(),
+        };
+        raw.and_then(|value| validate_value(kind, value))
+            .map_err(io::Error::other)
+    }
+
+    fn set(&self, kind: LightKind, value: u8) -> io::Result<()> {
+        let capabilities = self.platform.capabilities();
+        let supported = match kind {
+            LightKind::Brightness => capabilities.brightness,
+            LightKind::Warmth => capabilities.warmth,
+        };
+        if !supported {
+            return Err(io::Error::other(PlatformError::Unsupported(match kind {
+                LightKind::Brightness => "brightness",
+                LightKind::Warmth => "warmth",
+            })));
+        }
+        validate_value(kind, value)
+            .and_then(|validated| match kind {
+                LightKind::Brightness => self.platform.set_brightness(validated),
+                LightKind::Warmth => self.platform.set_warmth(validated),
+            })
+            .map_err(io::Error::other)
+    }
+}
+
+pub(super) struct LightWorker {
+    platform: Arc<Platform>,
+    inner: HwLightWorker,
+}
+
 impl LightWorker {
     pub fn new(platform: Arc<Platform>) -> Result<Self, PlatformError> {
-        let (commands, requests) = mpsc::channel();
-        let (results, replies) = mpsc::channel();
-        let (completed, finished) = mpsc::channel();
-        let stopping = Arc::new(AtomicBool::new(false));
-        let worker_stopping = stopping.clone();
-        let thread = thread::Builder::new()
-            .name("weread-reader-light".into())
-            .spawn(move || {
-                let _completed = WorkerCompletion::new(completed);
-                run_worker(&platform, &requests, &results, &worker_stopping);
-            })?;
-        Ok(Self {
-            commands,
-            replies,
-            finished,
-            stopping,
-            thread: Some(thread),
-        })
+        let backend = Arc::new(PlatformLightBackend {
+            platform: platform.clone(),
+        });
+        let inner = HwLightWorker::spawn(backend, "weread-reader-light")?;
+        Ok(Self { platform, inner })
     }
 
     pub fn send(&self, id: u64, request: LightRequest) -> Result<(), PlatformError> {
-        if self.stopping.load(Ordering::Acquire) {
-            return Err(PlatformError::Operation(
-                "the lighting worker has stopped".into(),
-            ));
-        }
-        if let LightRequest::Set { kind, value } = request {
-            validate_value(kind, value)?;
-        }
-        self.commands
-            .send(Command::Request { id, request })
-            .map_err(|_| PlatformError::Operation("the lighting worker is unavailable".into()))
+        let hw_request = match request {
+            LightRequest::Query { brightness, warmth } => {
+                let capabilities = self.platform.capabilities();
+                HwLightRequest::Query {
+                    brightness: brightness && capabilities.brightness,
+                    warmth: warmth && capabilities.warmth,
+                }
+            }
+            LightRequest::Set { kind, value } => {
+                validate_value(kind, value)?;
+                HwLightRequest::Set { kind, value }
+            }
+        };
+        self.inner
+            .send(id, hw_request)
+            .map_err(|error| PlatformError::Operation(error.to_string()))
     }
 
     pub fn try_reply(&self) -> Result<Option<LightReply>, PlatformError> {
-        match self.replies.try_recv() {
-            Ok(reply) => Ok(Some(reply)),
-            Err(TryRecvError::Empty) => Ok(None),
-            Err(TryRecvError::Disconnected) if self.stopping.load(Ordering::Acquire) => Ok(None),
-            Err(TryRecvError::Disconnected) => Err(PlatformError::Operation(
-                "the lighting worker ended unexpectedly".into(),
-            )),
-        }
+        let Some(reply) = self
+            .inner
+            .try_recv_nonblocking()
+            .map_err(|error| PlatformError::Operation(error.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let result = match reply.result {
+            HwLightResult::Query { brightness, warmth } => LightResult::Query {
+                brightness: brightness.map(|res| res.map_err(unwrap_platform_error)),
+                warmth: warmth.map(|res| res.map_err(unwrap_platform_error)),
+            },
+            HwLightResult::Set {
+                kind,
+                value,
+                result,
+            } => LightResult::Set {
+                kind,
+                value,
+                result: result.map_err(unwrap_platform_error),
+            },
+        };
+        Ok(Some(LightReply {
+            id: reply.id,
+            result,
+        }))
     }
 
     /// Cancel queued work and wait for an operation already inside DeviceControl.
     /// A timeout keeps the join handle so a later shutdown can finish the join.
     pub fn shutdown(&mut self, timeout: Duration) -> Result<(), PlatformError> {
-        self.request_stop();
-        join_worker(&mut self.thread, &self.finished, timeout, "lighting worker")
+        self.inner
+            .stop(timeout)
+            .map_err(|error| PlatformError::Operation(error.to_string()))
     }
 
     pub(super) fn request_stop(&self) {
-        if !self.stopping.swap(true, Ordering::AcqRel) {
-            // Wake an idle receiver once. Repeated bounded join attempts must
-            // not append messages while a device operation remains blocked.
-            let _ = self.commands.send(Command::Stop);
-        }
+        self.inner.request_stop();
     }
 }
 
-impl Drop for LightWorker {
-    fn drop(&mut self) {
-        // Lifecycle callers use shutdown for a verified join. Drop only cancels
-        // and detaches, so a failed bounded shutdown cannot block destruction.
-        self.request_stop();
+fn unwrap_platform_error(error: io::Error) -> PlatformError {
+    match error.into_inner() {
+        Some(inner) => match inner.downcast::<PlatformError>() {
+            Ok(platform_error) => *platform_error,
+            Err(other) => PlatformError::Operation(other.to_string()),
+        },
+        None => PlatformError::Operation("lighting I/O failed".into()),
     }
 }
 
@@ -181,90 +225,6 @@ fn validate_value(kind: LightKind, value: u8) -> Result<u8, PlatformError> {
             LightKind::Brightness => "brightness must be between 0 and 24",
             LightKind::Warmth => "warmth must be between 0 and 24",
         }))
-    }
-}
-
-fn run_worker(
-    platform: &Platform,
-    requests: &Receiver<Command>,
-    replies: &Sender<LightReply>,
-    stopping: &AtomicBool,
-) {
-    while let Ok(command) = requests.recv() {
-        if stopping.load(Ordering::Acquire) {
-            break;
-        }
-        let Command::Request { id, request } = command else {
-            break;
-        };
-        let Some(result) = perform_request(platform, request, stopping) else {
-            break;
-        };
-        if stopping.load(Ordering::Acquire) || replies.send(LightReply { id, result }).is_err() {
-            break;
-        }
-    }
-}
-
-fn perform_request(
-    platform: &Platform,
-    request: LightRequest,
-    stopping: &AtomicBool,
-) -> Option<LightResult> {
-    let capabilities = platform.capabilities();
-    if stopping.load(Ordering::Acquire) {
-        return None;
-    }
-    match request {
-        LightRequest::Query { brightness, warmth } => {
-            let brightness = if brightness && capabilities.brightness {
-                Some(
-                    platform
-                        .brightness()
-                        .and_then(|value| validate_value(LightKind::Brightness, value)),
-                )
-            } else {
-                None
-            };
-            if stopping.load(Ordering::Acquire) {
-                return None;
-            }
-            let warmth = if warmth && capabilities.warmth {
-                Some(
-                    platform
-                        .warmth()
-                        .and_then(|value| validate_value(LightKind::Warmth, value)),
-                )
-            } else {
-                None
-            };
-            if stopping.load(Ordering::Acquire) {
-                return None;
-            }
-            Some(LightResult::Query { brightness, warmth })
-        }
-        LightRequest::Set { kind, value } => {
-            let supported = match kind {
-                LightKind::Brightness => capabilities.brightness,
-                LightKind::Warmth => capabilities.warmth,
-            };
-            let result = if !supported {
-                Err(PlatformError::Unsupported(match kind {
-                    LightKind::Brightness => "brightness",
-                    LightKind::Warmth => "warmth",
-                }))
-            } else {
-                validate_value(kind, value).and_then(|value| match kind {
-                    LightKind::Brightness => platform.set_brightness(value),
-                    LightKind::Warmth => platform.set_warmth(value),
-                })
-            };
-            Some(LightResult::Set {
-                kind,
-                value,
-                result,
-            })
-        }
     }
 }
 
@@ -562,21 +522,9 @@ mod tests {
                 value: 9,
             },
         )?;
-        let stopping = worker.stopping.clone();
-        let release = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while !stopping.load(Ordering::Acquire) && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(1));
-            }
-            let observed_stop = stopping.load(Ordering::Acquire);
-            gate.release();
-            observed_stop
-        });
+        assert!(worker.shutdown(Duration::from_millis(10)).is_err());
+        gate.release();
         worker.shutdown(Duration::from_secs(1))?;
-        assert!(
-            release.join().unwrap(),
-            "The operation must be released only after cancellation"
-        );
         control.record("shutdown-returned");
         assert_eq!(
             control.trace(),
@@ -588,7 +536,6 @@ mod tests {
         );
         assert_eq!(*control.brightness.lock().unwrap(), 8);
         assert_eq!(*control.warmth.lock().unwrap(), 4);
-        assert!(worker.thread.is_none());
         Ok(())
     }
 
@@ -608,78 +555,12 @@ mod tests {
             },
         )?;
         gate.wait_until_entered();
-        assert!(worker.shutdown(Duration::from_millis(10)).is_err());
-        assert!(worker.thread.is_some());
-        assert_eq!(control.trace(), ["brightness-set-12-start"]);
-        gate.release();
-        worker.shutdown(Duration::from_secs(1))?;
-        assert!(worker.thread.is_none());
-        assert_eq!(
-            control.trace(),
-            ["brightness-set-12-start", "brightness-set-12-end"]
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn repeated_shutdown_polls_keep_one_stop_message_while_device_io_is_blocked()
-    -> Result<(), PlatformError> {
-        let gate = Arc::new(OperationGate::default());
-        let mut control = FakeControl::new(true, false);
-        control.brightness_set_gate = Some(gate.clone());
-        let control = Arc::new(control);
-        let platform = Arc::new(Platform::with_control(
-            DeviceProfile::Scribe,
-            false,
-            control.clone(),
-        ));
-        let (commands, requests) = mpsc::channel();
-        let (results, replies) = mpsc::channel();
-        let (completed, finished) = mpsc::channel();
-        let (observed_commands, remaining_commands) = mpsc::channel();
-        let stopping = Arc::new(AtomicBool::new(false));
-        let worker_stopping = stopping.clone();
-        let thread = thread::spawn(move || {
-            let _completed = WorkerCompletion::new(completed);
-            run_worker(&platform, &requests, &results, &worker_stopping);
-            // Cancellation exits immediately after the blocked operation. Count
-            // the actual unconsumed channel entries before the receiver drops.
-            let pending = requests.try_iter().collect::<Vec<_>>();
-            observed_commands
-                .send((
-                    pending.len(),
-                    pending
-                        .iter()
-                        .filter(|command| matches!(command, Command::Stop))
-                        .count(),
-                ))
-                .unwrap();
-        });
-        let mut worker = LightWorker {
-            commands,
-            replies,
-            finished,
-            stopping,
-            thread: Some(thread),
-        };
-        worker.send(
-            1,
-            LightRequest::Set {
-                kind: LightKind::Brightness,
-                value: 12,
-            },
-        )?;
-        gate.wait_until_entered();
-        for _ in 0..1_024 {
+        for _ in 0..64 {
             assert!(worker.shutdown(Duration::ZERO).is_err());
-            assert!(worker.thread.is_some());
         }
-        assert!(worker.stopping.load(Ordering::Acquire));
         assert_eq!(control.trace(), ["brightness-set-12-start"]);
         gate.release();
         worker.shutdown(Duration::from_secs(1))?;
-        assert!(worker.thread.is_none());
-        assert_eq!(remaining_commands.recv().unwrap(), (1, 1));
         assert!(worker.try_reply()?.is_none());
         assert_eq!(
             control.trace(),

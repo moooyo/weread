@@ -1,4 +1,4 @@
-use super::super::session_restore::{LauncherContext, ManagedMarker};
+use super::super::session_restore::LauncherContext;
 use super::*;
 use crate::platform::{DeviceControl, ManagedSleepState, PlatformCapabilities, RenderSink};
 use slint::{
@@ -858,17 +858,6 @@ fn launcher_context_fixture(directory: &std::path::Path) -> Result<LauncherConte
     LauncherContext::managed_test_context(directory.to_path_buf())
 }
 
-fn write_launcher_record(directory: &std::path::Path, name: &str, value: &str) -> Result<()> {
-    let path = directory.join(name);
-    std::fs::write(&path, value)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
-}
-
 fn launcher_records(directory: &std::path::Path) -> Result<BTreeMap<String, Vec<u8>>> {
     let mut records = BTreeMap::new();
     for entry in std::fs::read_dir(directory)? {
@@ -1120,34 +1109,34 @@ fn managed_wake_preserves_app_appearance() -> Result<()> {
                 observe_on_resume
             );
             assert!(!app.poll_managed_sleep(false, false)?);
-            context.write("sleep-request")?;
-            context.write_managed_cycle(ManagedMarker::SleepRequest, 1)?;
+            context.write_test_sleep_request(1, false)?;
             assert!(app.poll_managed_sleep(true, false)?);
             assert!(app.managed_sleep_blocked);
-            assert!(!launcher_directory.join("managed-sleep-ready").exists());
+            assert!(!launcher_directory.join(kindle_hw::supervisor_protocol::REC_SLEEP_ACK).exists());
             *display.sleep.lock().unwrap() = Some(ManagedSleepState::Suspended);
             assert!(app.poll_managed_sleep(false, false)?);
-            assert_eq!(context.managed_cycle(ManagedMarker::SleepReady)?, Some(1));
+            let sleep_ack = context.read_test_sleep_ack()?.expect("sleep ack");
+            assert_eq!(sleep_ack.cycle, 1);
+            assert!(!sleep_ack.cover_presented);
+            assert!(sleep_ack.ok);
             assert!(context.matches("resume-ready")?);
             let database = rusqlite::Connection::open(directory.path().join("library.sqlite"))?;
             database.execute_batch("CREATE TRIGGER reject_wake_preferences BEFORE INSERT ON settings WHEN NEW.key = 'preferences' BEGIN SELECT RAISE(FAIL, 'fixture unexpected wake preference write'); END;")?;
             let fresh_base = !desired;
-            context.write_managed_cycle(ManagedMarker::WakeRequest, 1)?;
+            context.write_test_wake_request(1)?;
             if !observe_on_resume {
-                write_launcher_record(
-                    &launcher_directory,
-                    "managed-native-epdc-mode",
-                    &format!(
-                        "7:0123456789abcdef0123456789abcdef:1:{}\n",
-                        if fresh_base { "Y8INV" } else { "Y8" }
-                    ),
+                context.write_test_wake_snapshot(
+                    1,
+                    if fresh_base { "Y8INV" } else { "Y8" },
+                    "NONE",
+                    0,
                 )?;
             } else {
-                assert!(!launcher_directory.join("managed-native-epdc-mode").exists());
+                assert!(!launcher_directory.join(kindle_hw::supervisor_protocol::REC_WAKE_SNAPSHOT).exists());
             }
             assert!(app.poll_managed_sleep(false, true)?);
             assert!(app.managed_sleep_blocked);
-            assert_eq!(context.managed_cycle(ManagedMarker::WakeReady)?, None);
+            assert!(context.read_test_wake_ack()?.is_none());
             assert_eq!(
                 *display.restored_frames.lock().unwrap().last().unwrap(),
                 (desired, Some(fresh_base), desired ^ fresh_base)
@@ -1165,7 +1154,9 @@ fn managed_wake_preserves_app_appearance() -> Result<()> {
             );
             *display.sleep.lock().unwrap() = Some(ManagedSleepState::Running);
             assert!(!app.poll_managed_sleep(false, false)?);
-            assert_eq!(context.managed_cycle(ManagedMarker::WakeReady)?, Some(1));
+            let wake_ack = context.read_test_wake_ack()?.expect("wake ack");
+            assert_eq!(wake_ack.cycle, 1);
+            assert!(wake_ack.ok);
             assert!(!app.managed_sleep_blocked);
             assert_eq!(app.prefs.dark_mode, desired);
             assert_eq!(display.dark.load(Ordering::Acquire), desired);
