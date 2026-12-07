@@ -1,3 +1,4 @@
+import { KindleDashedOutline } from "@kindle-ui/base/index.slint";
 import { KindleActionButton, KindleHeaderPager, KindleIconButton, KindleProgressTrack, KindleToggleRow } from "@kindle-ui/base/widgets.slint";
 import { KindlePageHeader, KindleFilterChip, KindleRadioRow, KindleChoiceTile, KindleSwipeArea, KindleToast } from "@kindle-ui/shell/index.slint";
 import { Theme } from "theme.slint";
@@ -37,32 +38,10 @@ export component Icon inherits Image {
         @image-url("../assets/icons/book.svg");
 }
 
-component DashedRule inherits Rectangle {
-    in property <color> line-color: Theme.line;
-    in property <length> stroke: 2px;
-    in property <bool> vertical;
-    property <int> count: ceil((root.vertical ? root.height : root.width) / 10px);
-    background: transparent;
-    clip: true;
-    for index in root.count: Rectangle {
-        x: root.vertical ? 0px : index * 10px;
-        y: root.vertical ? index * 10px : 0px;
-        width: root.vertical ? root.stroke : 6px;
-        height: root.vertical ? 6px : root.stroke;
-        background: root.line-color;
-    }
-}
-
-export component DashedOutline inherits Rectangle {
-    in property <color> stroke-color: Theme.line;
-    in property <length> stroke: 2px;
+export component DashedOutline inherits KindleDashedOutline {
     in property <length> radius: 0px;
-    background: transparent;
-    clip: true;
-    DashedRule { x: root.radius / 2; y: 0px; width: root.width - root.radius; height: root.stroke; line-color: root.stroke-color; stroke: root.stroke; }
-    DashedRule { x: root.radius / 2; y: root.height - root.stroke; width: root.width - root.radius; height: root.stroke; line-color: root.stroke-color; stroke: root.stroke; }
-    DashedRule { x: 0px; y: root.radius / 2; width: root.stroke; height: root.height - root.radius; line-color: root.stroke-color; stroke: root.stroke; vertical: true; }
-    DashedRule { x: root.width - root.stroke; y: root.radius / 2; width: root.stroke; height: root.height - root.radius; line-color: root.stroke-color; stroke: root.stroke; vertical: true; }
+    stroke-color: Theme.line;
+    stroke: 2px;
 }
 
 // Every tappable surface requests the fast waveform when pressed and a UI
