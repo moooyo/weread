@@ -140,6 +140,7 @@ fi
     "$REPO_ROOT/third_party/kindle-dev-kit/c/launcher/kindle_display_ctl.c" \
     "$REPO_ROOT/third_party/kindle-dev-kit/c/launcher/kindle_cover_sleep.c" \
     "$REPO_ROOT/third_party/kindle-dev-kit/c/dbus_lipc/kindle_dbus.c" \
+    "$REPO_ROOT/third_party/kindle-dev-kit/c/dbus_lipc/kindle_power_observer.c" \
     "$REPO_ROOT/third_party/kindle-dev-kit/c/native_query/kindle_native_query.c" \
     "$REPO_ROOT/third_party/kindle-dev-kit/c/native_query/kindle_evdev_probe.c" \
     "$REPO_ROOT/third_party/kindle-dev-kit/c/native_query/kindle_startup_snapshot.c" \

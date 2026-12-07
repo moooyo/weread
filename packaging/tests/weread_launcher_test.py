@@ -24,6 +24,7 @@ KIT_DISPLAY_CTL_C = KIT_LAUNCHER_DIR / "kindle_display_ctl.c"
 KIT_COVER_SLEEP_C = KIT_LAUNCHER_DIR / "kindle_cover_sleep.c"
 KIT_DBUS_DIR = ROOT / "third_party/kindle-dev-kit/c/dbus_lipc"
 KIT_DBUS_C = KIT_DBUS_DIR / "kindle_dbus.c"
+KIT_POWER_OBS_C = KIT_DBUS_DIR / "kindle_power_observer.c"
 KIT_NQ_DIR = ROOT / "third_party/kindle-dev-kit/c/native_query"
 KIT_NQ_C = KIT_NQ_DIR / "kindle_native_query.c"
 KIT_EVDEV_C = KIT_NQ_DIR / "kindle_evdev_probe.c"
@@ -75,6 +76,7 @@ class WereadLauncherTests(unittest.TestCase):
                 str(KIT_DISPLAY_CTL_C),
                 str(KIT_COVER_SLEEP_C),
                 str(KIT_DBUS_C),
+                str(KIT_POWER_OBS_C),
                 str(KIT_NQ_C),
                 str(KIT_EVDEV_C),
                 str(KIT_SS_C),

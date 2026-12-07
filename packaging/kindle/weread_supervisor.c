@@ -15,6 +15,7 @@
 #include "kindle_display_ctl.h"
 #include "kindle_hot_pages.h"
 #include "kindle_launcher.h"
+#include "kindle_power_observer.h"
 #include "kindle_startup_snapshot.h"
 
 #include <ctype.h>
@@ -142,8 +143,7 @@ struct sup_state {
     char native_portrait[16];
 
     /* Power / sleep / wake state */
-    bool use_dbus;
-    struct kindle_dbus_client dbus;
+    struct kindle_power_observer power_obs;
     pid_t lipc_pid;
     uint64_t lipc_birth;
     int lipc_fd;
@@ -735,11 +735,12 @@ static void clear_generation_records(const struct sup_state *st) {
 static bool query_lipc_str(struct sup_state *st, const char *service, const char *prop,
                            char *out, size_t cap) {
     out[0] = '\0';
-    if (st->use_dbus && st->dbus.fd >= 0) {
+    struct kindle_dbus_client *dbus = kindle_power_observer_dbus(&st->power_obs);
+    if (dbus) {
         uint64_t deadline = kindle_dbus_monotonic_ms();
         if (deadline != UINT64_MAX) deadline += DBUS_OP_TIMEOUT_MS;
         size_t len = 0;
-        if (kindle_dbus_lipc_get_string(&st->dbus, service, prop, true, deadline,
+        if (kindle_dbus_lipc_get_string(dbus, service, prop, true, deadline,
                                         out, cap, &len)) {
             return true;
         }
@@ -756,10 +757,11 @@ static bool query_lipc_str(struct sup_state *st, const char *service, const char
 }
 
 static bool set_lipc_int(struct sup_state *st, const char *service, const char *prop, int32_t val) {
-    if (st->use_dbus && st->dbus.fd >= 0) {
+    struct kindle_dbus_client *dbus = kindle_power_observer_dbus(&st->power_obs);
+    if (dbus) {
         uint64_t deadline = kindle_dbus_monotonic_ms();
         if (deadline != UINT64_MAX) deadline += DBUS_OP_TIMEOUT_MS;
-        if (kindle_dbus_lipc_set_int(&st->dbus, service, prop, val, deadline)) {
+        if (kindle_dbus_lipc_set_int(dbus, service, prop, val, deadline)) {
             return true;
         }
     }
@@ -770,23 +772,14 @@ static bool set_lipc_int(struct sup_state *st, const char *service, const char *
 }
 
 static bool start_power_observer(struct sup_state *st) {
-    static const char *const rules[] = {
-        "type='signal',interface='com.lab126.powerd',member='goingToScreenSaver'",
-        "type='signal',interface='com.lab126.powerd',member='outOfScreenSaver'",
-        "type='signal',interface='com.lab126.powerd',member='exitingScreenSaver'",
-        "type='signal',interface='com.lab126.powerd',member='usbConfigured'",
-    };
-
     uint64_t deadline = kindle_dbus_monotonic_ms();
     if (deadline != UINT64_MAX) deadline += DBUS_OP_TIMEOUT_MS;
 
-    if (kindle_dbus_connect(&st->dbus, cfg_dbus_socket(), deadline) &&
-        kindle_dbus_add_match_batch(&st->dbus, rules, 4, deadline)) {
-        st->use_dbus = true;
+    if (kindle_power_observer_connect(&st->power_obs, cfg_dbus_socket(),
+                                      KINDLE_POWER_MASK_DEFAULT, deadline)) {
         return true;
     }
-    kindle_dbus_close(&st->dbus);
-    st->use_dbus = false;
+    kindle_power_observer_close(&st->power_obs);
 
     /* Fallback: spawn lipc-wait-event into a nonblocking pipe. */
     char lipc_path[PATH_MAX];
@@ -834,10 +827,7 @@ static bool start_power_observer(struct sup_state *st) {
 }
 
 static void stop_power_observer(struct sup_state *st) {
-    if (st->use_dbus) {
-        kindle_dbus_close(&st->dbus);
-        st->use_dbus = false;
-    }
+    kindle_power_observer_close(&st->power_obs);
     close_fd_slot(&st->lipc_fd);
     if (st->lipc_pid > 1) {
         (void)kindle_signal_owned_child(st->lipc_pid, st->master_pid, SIGTERM);
@@ -1378,7 +1368,8 @@ static bool take_display(struct sup_state *st, bool is_startup) {
     /* Run the read-only startup snapshot in-process over our already-open D-Bus
      * socket WHILE weread-frame-guard initializes X11. Fall back to external
      * `weread-native-query` only when D-Bus is unavailable. */
-    if (st->use_dbus && !cfg_force_external_snapshot()) {
+    struct kindle_dbus_client *dbus = kindle_power_observer_dbus(&st->power_obs);
+    if (dbus && !cfg_force_external_snapshot()) {
         struct kindle_startup_snapshot_opts ss_opts;
         memset(&ss_opts, 0, sizeof(ss_opts));
         ss_opts.profile = st->profile;
@@ -1401,7 +1392,7 @@ static bool take_display(struct sup_state *st, bool is_startup) {
 #endif
         uint64_t deadline = kindle_dbus_monotonic_ms();
         if (deadline != UINT64_MAX) deadline += SNAPSHOT_TIMEOUT_MS;
-        if (kindle_startup_snapshot_run(&st->dbus, &ss_opts, deadline, &snap)) {
+        if (kindle_startup_snapshot_run(dbus, &ss_opts, deadline, &snap)) {
             snap_ready = true;
             launcher_mark(st, "snapshot_done");
         }
@@ -1905,20 +1896,12 @@ static bool attempt_managed_sleep(struct sup_state *st) {
     return false;
 }
 
-/* Check whether a newer sleep or USB signal has been queued in `st->dbus`
+/* Check whether a newer sleep or USB signal has been queued in `st->power_obs`
  * during synchronous D-Bus queries before committing a managed/cover wake. */
 static bool has_queued_power_interrupt(const struct sup_state *st) {
-    if (!st->use_dbus || st->dbus.sig_count == 0) return false;
-    for (size_t i = 0; i < st->dbus.sig_count; ++i) {
-        size_t idx = (st->dbus.sig_head + i) % KINDLE_DBUS_SIGNAL_QUEUE_CAP;
-        const struct kindle_dbus_signal *sig = &st->dbus.sig_queue[idx];
-        if (strcmp(sig->interface, "com.lab126.powerd") == 0 &&
-            (strcmp(sig->member, "goingToScreenSaver") == 0 ||
-             strcmp(sig->member, "usbConfigured") == 0)) {
-            return true;
-        }
-    }
-    return false;
+    return kindle_power_observer_has_queued_mask(
+        &st->power_obs,
+        KINDLE_POWER_MASK_GOING_TO_SCREEN_SAVER | KINDLE_POWER_MASK_USB_CONFIGURED);
 }
 
 static bool resume_managed_application(struct sup_state *st) {
@@ -2872,13 +2855,12 @@ static int run_detached_supervisor(struct sup_state *st, bool managed_logs) {
         if (g_term_signal != 0) cleanup_and_exit(st, 128 + (int)g_term_signal);
 
         /* Drain any D-Bus signals queued during synchronous queries. */
-        while (st->use_dbus && st->dbus.sig_count > 0) {
-            struct kindle_dbus_signal sig;
-            int r = kindle_dbus_poll_signal(&st->dbus, 0, &sig);
+        while (kindle_power_observer_has_queued(&st->power_obs)) {
+            enum kindle_power_event ev = KINDLE_POWER_EVENT_NONE;
+            int r = kindle_power_observer_poll(&st->power_obs, 0, &ev);
             if (r == 1) {
-                if (strcmp(sig.interface, "com.lab126.powerd") == 0) {
-                    handle_power_event(st, sig.member);
-                }
+                const char *name = kindle_power_event_name(ev);
+                if (name) handle_power_event(st, name);
             } else if (r < 0) {
                 launcher_log(st, "weread: Power event observation ended unexpectedly.\n");
                 cleanup_and_exit(st, 1);
@@ -2894,7 +2876,7 @@ static int run_detached_supervisor(struct sup_state *st, bool managed_logs) {
         idx_sig = (int)nfds;
         pfds[nfds++] = (struct pollfd){ .fd = g_sig_pipe[0], .events = POLLIN, .revents = 0 };
 
-        int power_fd = st->use_dbus ? st->dbus.fd : st->lipc_fd;
+        int power_fd = st->power_obs.connected ? kindle_power_observer_fd(&st->power_obs) : st->lipc_fd;
         if (power_fd >= 0) {
             idx_power = (int)nfds;
             pfds[nfds++] = (struct pollfd){ .fd = power_fd, .events = POLLIN, .revents = 0 };
@@ -2954,16 +2936,19 @@ static int run_detached_supervisor(struct sup_state *st, bool managed_logs) {
         }
 
         if (idx_power >= 0 && (pfds[idx_power].revents & (POLLIN | POLLHUP | POLLERR))) {
-            if (st->use_dbus) {
-                struct kindle_dbus_signal sig;
-                int r = kindle_dbus_poll_signal(&st->dbus, 0, &sig);
-                if (r == 1) {
-                    if (strcmp(sig.interface, "com.lab126.powerd") == 0) {
-                        handle_power_event(st, sig.member);
+            if (st->power_obs.connected) {
+                for (;;) {
+                    enum kindle_power_event ev = KINDLE_POWER_EVENT_NONE;
+                    int r = kindle_power_observer_poll(&st->power_obs, 0, &ev);
+                    if (r == 1) {
+                        const char *name = kindle_power_event_name(ev);
+                        if (name) handle_power_event(st, name);
+                    } else if (r < 0) {
+                        launcher_log(st, "weread: Power event observation ended unexpectedly.\n");
+                        cleanup_and_exit(st, 1);
+                    } else {
+                        break;
                     }
-                } else if (r < 0) {
-                    launcher_log(st, "weread: Power event observation ended unexpectedly.\n");
-                    cleanup_and_exit(st, 1);
                 }
             } else {
                 handle_lipc_stream(st);
@@ -3008,7 +2993,7 @@ int weread_supervisor_main(int argc, char **argv) {
     st.display_ready_fd = -1;
     st.fg_cmd_fd = -1;
     st.fg_life_fd = -1;
-    st.dbus.fd = -1;
+    kindle_power_observer_init(&st.power_obs);
     st.lipc_fd = -1;
     kindle_display_ctl_init(&st.disp);
     const char *timing_env = getenv("WEREAD_LAUNCHER_TIMING");
