@@ -10,9 +10,9 @@ fn snapshot(
     InputLanguage,
     bool,
     usize,
-    InputLanguage,
     InputPurpose,
     u64,
+    Option<usize>,
 ) {
     (
         input.query.clone(),
@@ -20,9 +20,9 @@ fn snapshot(
         input.language,
         input.caps,
         input.candidate_page,
-        input.previous_language,
-        input.purpose,
+        input.purpose(),
         input.query_revision(),
+        input.scalar_limit(),
     )
 }
 

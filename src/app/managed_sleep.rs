@@ -4,56 +4,22 @@ use super::session_restore::LauncherContext;
 use super::*;
 use crate::platform::ManagedSleepState;
 use anyhow::{bail, ensure};
+#[cfg(test)]
+use kindle_hw::sleep_runtime::{
+    DEFAULT_RESUME_TIMEOUT as RESUME_TIMEOUT, DEFAULT_SUSPEND_TIMEOUT as SUSPEND_TIMEOUT,
+};
+use kindle_hw::sleep_runtime::{ManagedSleepCoordinator, SleepPhase};
 
-const SUSPEND_TIMEOUT: Duration = Duration::from_secs(7);
+#[cfg(test)]
 const PRESENTATION_TIMEOUT: Duration = SUSPEND_TIMEOUT;
-const RESUME_TIMEOUT: Duration = Duration::from_secs(5);
-
-#[derive(Default)]
-enum Phase {
-    #[default]
-    Running,
-    Presenting {
-        cycle: u64,
-        token: u64,
-        started: Instant,
-    },
-    Suspending {
-        cycle: u64,
-        started: Instant,
-        cover: bool,
-    },
-    Suspended {
-        cycle: u64,
-        cover: bool,
-    },
-    Resuming {
-        cycle: u64,
-        started: Instant,
-    },
-    Failed,
-}
-
-impl Phase {
-    fn cycle(&self) -> Option<u64> {
-        match self {
-            Self::Presenting { cycle, .. }
-            | Self::Suspending { cycle, .. }
-            | Self::Suspended { cycle, .. }
-            | Self::Resuming { cycle, .. } => Some(*cycle),
-            Self::Running | Self::Failed => None,
-        }
-    }
-}
 
 #[derive(Default)]
 pub(super) struct ManagedSleep {
     initialized: bool,
     context: Option<LauncherContext>,
     advertised: bool,
-    phase: Phase,
-    last_cycle: u64,
-    pending_wake: bool,
+    coordinator: ManagedSleepCoordinator,
+    failed: bool,
 }
 
 /// Keeps the protocol testable without a framebuffer, signals, or an account.
@@ -199,7 +165,7 @@ impl ManagedSleep {
     ) -> Result<bool> {
         let result = self.poll_inner(host, suspend_requested, resume_requested, now);
         if result.is_err() {
-            self.phase = Phase::Failed;
+            self.failed = true;
         }
         result
     }
@@ -211,7 +177,7 @@ impl ManagedSleep {
         resume_requested: bool,
         now: Instant,
     ) -> Result<bool> {
-        if matches!(self.phase, Phase::Failed) {
+        if self.failed || self.coordinator.phase() == SleepPhase::Failed {
             bail!("The resident sleep protocol has already failed");
         }
         if host.closing() {
@@ -219,7 +185,7 @@ impl ManagedSleep {
         }
         if !host.supported() {
             ensure!(
-                matches!(self.phase, Phase::Running),
+                self.coordinator.phase() == SleepPhase::Running,
                 "Managed rendering became unavailable during a sleep handoff"
             );
             return Ok(false);
@@ -249,21 +215,30 @@ impl ManagedSleep {
             context.publish_lifecycle_ready(true)?;
             self.advertised = true;
         }
+
+        let mut immediate_wake = false;
         if resume_requested {
-            if let Some(cycle) = self.phase.cycle() {
+            if let Some(cycle) = self.coordinator.phase().cycle() {
                 // Signals are hints. Only the matching private cycle record can
                 // authorize display/input acquisition after native dismissal.
                 if context
                     .read_wake_request()?
                     .is_some_and(|req| req.cycle == cycle)
                 {
-                    self.pending_wake = true;
+                    if matches!(
+                        self.coordinator.phase(),
+                        SleepPhase::Presenting { .. } | SleepPhase::Suspending { .. }
+                    ) {
+                        let _ = self.coordinator.request_wake(now);
+                    } else if matches!(self.coordinator.phase(), SleepPhase::Suspended { .. }) {
+                        immediate_wake = true;
+                    }
                 }
             }
         }
 
-        match self.phase {
-            Phase::Running => {
+        match self.coordinator.phase() {
+            SleepPhase::Running => {
                 ensure!(
                     state == ManagedSleepState::Running,
                     "The renderer changed ownership without a managed sleep request"
@@ -274,37 +249,29 @@ impl ManagedSleep {
                 let Some(req) = context.read_sleep_request()? else {
                     return Ok(false);
                 };
-                if req.cycle <= self.last_cycle {
+                if req.cycle <= self.coordinator.last_cycle() {
                     return Ok(false);
                 }
                 let cycle = req.cycle;
-                self.last_cycle = cycle;
-                self.pending_wake = false;
                 if host.cover_enabled() && req.allow_cover {
                     let token = host.present_cover()?;
-                    self.phase = Phase::Presenting {
-                        cycle,
-                        token,
-                        started: now,
-                    };
+                    let admitted = self.coordinator.begin_suspend(cycle, Some(token), now);
+                    debug_assert!(admitted);
                     return Ok(true);
                 }
-                self.phase = Phase::Suspending {
-                    cycle,
-                    started: now,
-                    cover: false,
-                };
+                let admitted = self.coordinator.begin_suspend(cycle, None, now);
+                debug_assert!(admitted);
                 host.prepare()?;
                 host.set_sleeping(true)?;
                 Ok(true)
             }
-            Phase::Presenting {
+            SleepPhase::Presenting {
                 cycle,
                 token,
                 started,
             } => {
                 ensure!(
-                    now.saturating_duration_since(started) < PRESENTATION_TIMEOUT,
+                    !self.coordinator.check_timeout(now),
                     "The resident renderer did not present the sleep cover in time"
                 );
                 ensure!(
@@ -321,30 +288,28 @@ impl ManagedSleep {
                     );
                     // Persistence and worker joins begin only after checked
                     // panel completion. Their original freeze barrier remains.
-                    self.phase = Phase::Suspending {
-                        cycle,
-                        started,
-                        cover: true,
-                    };
+                    let advanced = self.coordinator.complete_cover(token, started);
+                    debug_assert!(advanced);
                     host.prepare()?;
                     host.set_sleeping(true)?;
                 }
                 Ok(true)
             }
-            Phase::Suspending {
+            SleepPhase::Suspending {
                 cycle,
-                started,
-                cover,
+                cover_presented,
+                ..
             } => {
                 ensure!(
-                    now.saturating_duration_since(started) < SUSPEND_TIMEOUT,
+                    !self.coordinator.check_timeout(now),
                     "The resident renderer did not release display and input in time"
                 );
                 match state {
                     ManagedSleepState::Running | ManagedSleepState::Suspending => {}
                     ManagedSleepState::Suspended => {
-                        context.acknowledge_managed_sleep(cycle, cover)?;
-                        self.phase = Phase::Suspended { cycle, cover };
+                        context.acknowledge_managed_sleep(cycle, cover_presented)?;
+                        let confirmed = self.coordinator.confirm_suspended();
+                        debug_assert!(confirmed);
                     }
                     ManagedSleepState::Resuming | ManagedSleepState::Terminated => {
                         bail!("The renderer could not complete its managed sleep release");
@@ -352,19 +317,21 @@ impl ManagedSleep {
                 }
                 Ok(true)
             }
-            Phase::Suspended { cycle, cover } => {
+            SleepPhase::Suspended {
+                cycle,
+                cover_presented,
+            } => {
                 ensure!(
                     state == ManagedSleepState::Suspended,
                     "The suspended renderer changed ownership without a wake request"
                 );
-                if self.pending_wake {
+                if self.coordinator.has_pending_wake() || immediate_wake {
                     ensure!(
                         context
                             .read_wake_request()?
                             .is_some_and(|req| req.cycle == cycle),
                         "The resident wake request is no longer current"
                     );
-                    self.pending_wake = false;
                     let snapshot = context.managed_wake_snapshot(cycle)?;
                     let native_base = snapshot.as_ref().and_then(|snap| match snap.epdc {
                         kindle_hw::SnapshotEpdc::Y8 => Some(false),
@@ -405,7 +372,7 @@ impl ManagedSleep {
                             )?;
                         }
                     }
-                    if cover {
+                    if cover_presented {
                         // The backend renders updated Slint state before its
                         // first full wake refresh, so that frame is the Reader.
                         host.hide_cover()?;
@@ -413,16 +380,14 @@ impl ManagedSleep {
                         host.restore_image_processing()?;
                     }
                     host.set_sleeping(false)?;
-                    self.phase = Phase::Resuming {
-                        cycle,
-                        started: now,
-                    };
+                    let resuming = self.coordinator.request_wake(now);
+                    debug_assert!(resuming);
                 }
                 Ok(true)
             }
-            Phase::Resuming { cycle, started } => {
+            SleepPhase::Resuming { cycle, .. } => {
                 ensure!(
-                    now.saturating_duration_since(started) < RESUME_TIMEOUT,
+                    !self.coordinator.check_timeout(now),
                     "The resident renderer did not restore display and input in time"
                 );
                 match state {
@@ -437,8 +402,8 @@ impl ManagedSleep {
                         );
                         host.resume()?;
                         context.write_wake_ack(cycle, true)?;
-                        self.phase = Phase::Running;
-                        self.pending_wake = false;
+                        let resumed = self.coordinator.confirm_resumed();
+                        debug_assert!(resumed);
                         Ok(false)
                     }
                     ManagedSleepState::Suspending | ManagedSleepState::Terminated => {
@@ -446,7 +411,7 @@ impl ManagedSleep {
                     }
                 }
             }
-            Phase::Failed => unreachable!("A failed protocol is rejected before polling"),
+            SleepPhase::Failed => unreachable!("A failed protocol is rejected before polling"),
         }
     }
 }

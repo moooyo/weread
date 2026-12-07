@@ -25,8 +25,12 @@ weread = { path = "../.." }
 
 [patch.crates-io]
 i-slint-core = { path = "../../third_party/kindle-dev-kit/vendor/i-slint-core" }
+i-slint-renderer-software = { path = "../../third_party/kindle-dev-kit/vendor/i-slint-renderer-software" }
+image-webp = { path = "../../third_party/kindle-dev-kit/vendor/image-webp" }
+png = { path = "../../third_party/kindle-dev-kit/vendor/png" }
 swash = { path = "../../third_party/kindle-dev-kit/vendor/swash" }
 zeno = { path = "../../third_party/kindle-dev-kit/vendor/zeno" }
+zune-jpeg = { path = "../../third_party/kindle-dev-kit/vendor/zune-jpeg" }
 
 [profile.dev]
 debug = 0

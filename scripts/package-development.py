@@ -6,24 +6,31 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib.util
-import os
 from pathlib import Path
 import stat
 import zipfile
 
 
-BYTE_VERIFIED_ZIP_MODULE = (
-    Path(__file__).resolve().parents[1] / "third_party/kindle-dev-kit/tools/byte_verified_zip.py"
-)
+KIT_TOOLS_DIR = Path(__file__).resolve().parents[1] / "third_party/kindle-dev-kit/tools"
+BYTE_VERIFIED_ZIP_MODULE = KIT_TOOLS_DIR / "byte_verified_zip.py"
+PACKAGE_DEV_BUNDLE_MODULE = KIT_TOOLS_DIR / "package_dev_bundle.py"
 
 
-def _load_byte_verified_zip():
-    spec = importlib.util.spec_from_file_location("kindle_dev_kit_byte_verified_zip", BYTE_VERIFIED_ZIP_MODULE)
+def _load_kit_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
     if spec is None or spec.loader is None:
-        raise ImportError(f"Unable to load shared verifier module: {BYTE_VERIFIED_ZIP_MODULE}")
+        raise ImportError(f"Unable to load shared kit module: {path}")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _load_byte_verified_zip():
+    return _load_kit_module("kindle_dev_kit_byte_verified_zip", BYTE_VERIFIED_ZIP_MODULE)
+
+
+def _load_package_dev_bundle():
+    return _load_kit_module("kindle_dev_kit_package_dev_bundle", PACKAGE_DEV_BUNDLE_MODULE)
 
 
 REQUIRED = (
@@ -71,15 +78,7 @@ def verify_archive_bytes(
 
 def archive(staged: Path, output: Path, *, byte_verified: bool = False) -> dict[str, str]:
     staged = staged.resolve(strict=True)
-    if os.environ.get("KINDLE_CARGO_PROFILE", "release") != "release":
-        raise ValueError("Official packaging requires Cargo profile 'release', not 'release-fast'")
-    if any(part in ("release-fast", "kindle-fast") for part in staged.parts):
-        raise ValueError(f"Refusing to package non-release staging directory: {staged}")
-    profile_marker = staged / ".kindle-build-profile"
-    if profile_marker.exists():
-        marked = profile_marker.read_text(encoding="utf-8", errors="replace").strip()
-        if marked != "release":
-            raise ValueError(f"Refusing to package staging tree built with non-release profile '{marked}'")
+    _load_package_dev_bundle().assert_official_release_staging(staged, output)
     paths = [staged / name for name in REQUIRED]
     required_paths = set(paths)
     for path in paths:

@@ -1,4 +1,5 @@
 import { KindleTheme } from "@kindle-ui/base/theme.slint";
+import { KindleDashedRule } from "@kindle-ui/base/widgets.slint";
 import { KindleSleepScreen, KindleSleepModel } from "@kindle-ui/base/sleep-screen.slint";
 import { KindleModalDialog, KindlePopoverMenu, KindleSelectionBar } from "@kindle-ui/shell/index.slint";
 import { Theme } from "theme.slint";
@@ -6,7 +7,7 @@ import { Strings } from "strings.slint";
 import { ActionButton, IconButton, Icon, RadioChoiceRow, ProgressTrack, PressArea, Toast } from "widgets.slint";
 import { LibraryScreen, LibraryModel, DetailScreen, DetailModel } from "bookstore.slint";
 import { LoginScreen, LoginModel, SearchScreen, SearchModel } from "auth.slint";
-import { ReaderScreen, ReaderModel, ReaderLine, ReaderImage, DashedUnderline, ArticleScreen, ArticleModel } from "reader.slint";
+import { ReaderScreen, ReaderModel, ReaderLine, ReaderImage, ArticleScreen, ArticleModel } from "reader.slint";
 import { PublicationScreen, StatisticsScreen, SettingsScreen, AuxiliaryModel } from "auxiliary.slint";
 
 export { KindleTheme }
@@ -298,7 +299,7 @@ export component ReaderPrerenderWindow inherits Window {
                         x: max(0px, parent.width - 3px); y: -5px; width: 3px; height: 8px;
                         background: Theme.ink;
                     }
-                    if !mark.selected && !mark.mine && root.popular: DashedUnderline { }
+                    if !mark.selected && !mark.mine && root.popular: KindleDashedRule { height: 1px; dash: 6px; step: 10px; stroke-color: Theme.ink; }
                     if !mark.selected && !mark.mine && root.popular && mark.count > 0: Text {
                         x: max(0px, parent.width - 36px);
                         y: -(line.height > 0 ? line.height * 1px : root.font-size * root.line-height * 1px) + 5px;

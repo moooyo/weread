@@ -1,5 +1,5 @@
 import { KindleTheme } from "@kindle-ui/base/theme.slint";
-import { KindleActionButton, KindleIconButton, KindleProgressTrack, KindleToggleRow, KindleSegmentedOption } from "@kindle-ui/base/widgets.slint";
+import { KindleActionButton, KindleDashedRule, KindleIconButton, KindleProgressTrack, KindleToggleRow, KindleSegmentedOption } from "@kindle-ui/base/widgets.slint";
 import { KindleQrCard } from "@kindle-ui/shell/index.slint";
 import { KindleReaderHeader, KindleReaderToolbar, KindleReaderBottomSheet, KindleReaderToolItem } from "@kindle-ui/reader/common/chrome.slint";
 import { KindleSettingRow } from "@kindle-ui/reader/common/settings-primitives.slint";
@@ -277,18 +277,6 @@ component ToolButton inherits Rectangle {
     touch := PressArea { enabled: root.enabled; clicked => { root.clicked(); } }
 }
 
-export component DashedUnderline inherits Rectangle {
-    in property <color> line-color: Theme.ink;
-    height: 1px;
-    clip: true;
-    for dash in max(0, ceil(root.width / 10px)): Rectangle {
-        x: dash * 10px;
-        width: 6px;
-        height: 1px;
-        background: root.line-color;
-    }
-}
-
 component ThoughtCard inherits Rectangle {
     in property <ThoughtEntry> entry;
     in property <bool> side-panel: Theme.scribe;
@@ -312,7 +300,7 @@ component ThoughtCard inherits Rectangle {
                     width: min(parent.width, quote-text.preferred-width);
                     height: root.entry.mine ? 2px : 1px;
                     if root.entry.mine: Rectangle { background: touch.pressed ? Theme.paper : Theme.ink; }
-                    if !root.entry.mine: DashedUnderline { line-color: touch.pressed ? Theme.paper : Theme.ink; }
+                    if !root.entry.mine: KindleDashedRule { height: 1px; dash: 6px; step: 10px; stroke-color: touch.pressed ? Theme.paper : Theme.ink; }
                 }
             }
         }
@@ -993,7 +981,7 @@ export component ReaderScreen inherits Rectangle {
                         x: max(0px, parent.width - 3px); y: -5px; width: 3px; height: 8px;
                         background: Theme.ink;
                     }
-                    if !mark.selected && !mark.mine && ReaderModel.popular: DashedUnderline { }
+                    if !mark.selected && !mark.mine && ReaderModel.popular: KindleDashedRule { height: 1px; dash: 6px; step: 10px; stroke-color: Theme.ink; }
                     if !mark.selected && !mark.mine && ReaderModel.popular && mark.count > 0: Text {
                         x: max(0px, parent.width - 36px);
                         y: -(line.height > 0 ? line.height * 1px : ReaderModel.font-size * ReaderModel.line-height * 1px) + 5px;

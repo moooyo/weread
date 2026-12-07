@@ -3,6 +3,7 @@
 #include "kindle_dbus.h"
 #include "kindle_evdev_probe.h"
 #include "kindle_native_query.h"
+#include "kindle_startup_snapshot.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -627,8 +628,9 @@ static int parse_cover_sleep_reply(const char *reply) {
 }
 
 static const char *parse_epdc_mode_reply(const char *reply) {
-    if (strcmp(reply, "Y8") == 0) return "Y8";
-    if (strcmp(reply, "Y8INV") == 0) return "Y8INV";
+    int mode = kindle_nq_parse_epdc_mode(reply);
+    if (mode == 0) return "Y8";
+    if (mode == 1) return "Y8INV";
     return "unknown";
 }
 
@@ -820,23 +822,91 @@ static int run_startup_snapshot(struct LipcSession *session,
     return write_all(output, (size_t)n) == 0 ? 0 : 74;
 }
 
+#ifndef WEREAD_QUERY_TEST_FIXTURE
+static int run_startup_snapshot_shared(struct LipcSession *session,
+                                       const char *profile,
+                                       int with_cover_sleep,
+                                       int with_native_theme) {
+    struct kindle_startup_snapshot_opts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.profile = profile;
+    opts.with_cover_sleep = (with_cover_sleep != 0);
+    opts.with_native_theme = (with_native_theme != 0);
+    opts.fb_rotate_override = -1;
+
+    struct kindle_startup_snapshot_result res;
+    if (!kindle_startup_snapshot_run(&session->dbus, &opts, dbus_deadline_from_now(), &res)) {
+        return 1;
+    }
+
+    char pids_buf[KINDLE_SS_MAX_WM_PIDS * 12 + 8];
+    if (res.wm_count == 0) {
+        strcpy(pids_buf, "none");
+    } else {
+        size_t pos = 0;
+        for (size_t i = 0; i < res.wm_count; ++i) {
+            int written = snprintf(pids_buf + pos, sizeof(pids_buf) - pos,
+                                   "%s%lu", i ? " " : "", (unsigned long)res.wm_pids[i]);
+            if (written <= 0 || (size_t)written >= sizeof(pids_buf) - pos) return 1;
+            pos += (size_t)written;
+        }
+    }
+
+    int need_theme = (with_native_theme && strcmp(res.wm_state, "running") == 0);
+    const char *cover_sleep = !with_cover_sleep ? "skipped" : (res.cover_sleep == 1 ? "1" : "0");
+    const char *epdc = !need_theme ? "skipped" : (res.epdc[0] ? res.epdc : "unavailable");
+    const char *portrait = !need_theme ? "skipped" : (res.portrait[0] ? res.portrait : "unavailable");
+
+    char output[512];
+    int n = snprintf(output, sizeof(output),
+                     "wm_state=%s\nwm_pids=%s\ncover_sleep=%s\nepdc=%s\nportrait=%s\n",
+                     res.wm_state, pids_buf, cover_sleep, epdc, portrait);
+    if (n <= 0 || (size_t)n >= sizeof(output)) return 74;
+    return write_all(output, (size_t)n) == 0 ? 0 : 74;
+}
+
+static int calibrate_portrait_shared(struct LipcSession *session,
+                                     const char *profile,
+                                     char out[16]) {
+    struct kindle_startup_snapshot_opts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.profile = profile;
+    opts.with_native_theme = true;
+    opts.skip_wm_scan = true;
+    opts.fb_rotate_override = -1;
+
+    struct kindle_startup_snapshot_result res;
+    if (!kindle_startup_snapshot_run(&session->dbus, &opts, dbus_deadline_from_now(), &res) ||
+        res.portrait[0] == '\0') {
+        return -1;
+    }
+    size_t len = strnlen(res.portrait, 15);
+    memcpy(out, res.portrait, len);
+    out[len] = '\0';
+    return 0;
+}
+#endif
+
 int main(int argc, char **argv) {
     int mode_calibrate = 0;
     int mode_snapshot = 0;
     int with_cover_sleep = 0;
     int with_native_theme = 0;
     int is_scribe = 0;
+    const char *profile = NULL;
 
     if (argc == 4 &&
         strcmp(argv[1], "--calibrate-portrait") == 0 &&
         strcmp(argv[2], "--device") == 0 &&
         parse_device_profile(argv[3], &is_scribe) == 0) {
         mode_calibrate = 1;
+        profile = argv[3];
     } else if (argc >= 4 && argc <= 6 &&
                strcmp(argv[1], "--startup-snapshot") == 0 &&
                strcmp(argv[2], "--device") == 0 &&
                parse_device_profile(argv[3], &is_scribe) == 0) {
         mode_snapshot = 1;
+        profile = argv[3];
         for (int i = 4; i < argc; ++i) {
             if (strcmp(argv[i], "--with-cover-sleep") == 0 && !with_cover_sleep) {
                 with_cover_sleep = 1;
@@ -859,7 +929,15 @@ int main(int argc, char **argv) {
     int exit_code = 1;
     if (mode_calibrate) {
         char portrait[16];
-        if (calibrate_portrait_with_session(&session, is_scribe, 0, NULL, portrait) == 0) {
+#ifndef WEREAD_QUERY_TEST_FIXTURE
+        int cal_rc = session.use_dbus
+                         ? calibrate_portrait_shared(&session, profile, portrait)
+                         : calibrate_portrait_with_session(&session, is_scribe, 0, NULL, portrait);
+#else
+        (void)profile;
+        int cal_rc = calibrate_portrait_with_session(&session, is_scribe, 0, NULL, portrait);
+#endif
+        if (cal_rc == 0) {
             char output[20];
             int n = snprintf(output, sizeof(output), "%s\n", portrait);
             if (n > 0 && (size_t)n < sizeof(output) && write_all(output, (size_t)n) == 0) {
@@ -869,7 +947,13 @@ int main(int argc, char **argv) {
             }
         }
     } else if (mode_snapshot) {
+#ifndef WEREAD_QUERY_TEST_FIXTURE
+        exit_code = session.use_dbus
+                        ? run_startup_snapshot_shared(&session, profile, with_cover_sleep, with_native_theme)
+                        : run_startup_snapshot(&session, is_scribe, with_cover_sleep, with_native_theme);
+#else
         exit_code = run_startup_snapshot(&session, is_scribe, with_cover_sleep, with_native_theme);
+#endif
     }
 
     close_lipc_session(&session);

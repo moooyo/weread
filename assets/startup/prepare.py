@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import argparse
-import gzip
 import hashlib
-import io
+import importlib.util
 import json
-import struct
 from pathlib import Path
+import sys
 
 import PIL
-from PIL import Image, ImageDraw, ImageFont
 
+
+SPLASH_TOOL_MODULE = (
+    Path(__file__).resolve().parents[2]
+    / "third_party/kindle-dev-kit/tools/prepare_startup_splash.py"
+)
 
 LABELS = (
     ("app-name", "app_name", 54, 0),
@@ -23,29 +26,38 @@ LABELS = (
 )
 
 
+def _load_splash_tool():
+    spec = importlib.util.spec_from_file_location(
+        "kindle_dev_kit_prepare_startup_splash", SPLASH_TOOL_MODULE
+    )
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load shared startup splash tool: {SPLASH_TOOL_MODULE}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 def prepare(font_path: Path, strings_path: Path, output_dir: Path) -> None:
+    splash_tool = _load_splash_tool()
     strings = json.loads(strings_path.read_text(encoding="utf-8"))
     compressed_font = font_path.read_bytes()
-    font_data = gzip.decompress(compressed_font)
+    font_data = splash_tool.load_font_bytes(font_path)
     records = []
     output_dir.mkdir(parents=True, exist_ok=True)
     for name, key, size, shade in LABELS:
         label = strings[key]
         if not isinstance(label, str) or not label.strip():
             raise ValueError(f"Startup translation must contain text: {key}")
-        font = ImageFont.truetype(io.BytesIO(font_data), size=size)
-        bounds = font.getbbox(label)
-        padding = 6
-        width = bounds[2] - bounds[0] + padding * 2
-        height = bounds[3] - bounds[1] + padding * 2
-        if not 0 < width <= 2_048 or not 0 < height <= 256:
-            raise ValueError(f"Startup artwork is outside its supported dimensions: {key}")
-        image = Image.new("L", (width, height), 255)
-        ImageDraw.Draw(image).text(
-            (padding - bounds[0], padding - bounds[1]), label, font=font, fill=shade
+        spec = splash_tool.SplashItemSpec(
+            name=name,
+            text=label,
+            font_size=size,
+            padding=6,
+            foreground=shade,
+            background=255,
         )
-        pixels = image.tobytes()
-        asset = struct.pack("<II", width, height) + pixels
+        width, height, asset = splash_tool.render_text_to_gray(font_data, spec)
         path = output_dir / f"{name}.gray"
         path.write_bytes(asset)
         records.append(
@@ -61,7 +73,7 @@ def prepare(font_path: Path, strings_path: Path, output_dir: Path) -> None:
             }
         )
     manifest = {
-        "format_version": 1,
+        "format_version": splash_tool.FORMAT_VERSION,
         "encoding": "little-endian u32 width, u32 height, then row-major grayscale u8 pixels",
         "source_font": font_path.name,
         "source_font_sha256": hashlib.sha256(compressed_font).hexdigest(),

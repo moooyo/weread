@@ -125,7 +125,8 @@ fi
     "$REPO_ROOT/packaging/kindle/native_query.c" \
     "$REPO_ROOT/third_party/kindle-dev-kit/c/dbus_lipc/kindle_dbus.c" \
     "$REPO_ROOT/third_party/kindle-dev-kit/c/native_query/kindle_native_query.c" \
-    "$REPO_ROOT/third_party/kindle-dev-kit/c/native_query/kindle_evdev_probe.c" -ldl \
+    "$REPO_ROOT/third_party/kindle-dev-kit/c/native_query/kindle_evdev_probe.c" \
+    "$REPO_ROOT/third_party/kindle-dev-kit/c/native_query/kindle_startup_snapshot.c" -ldl \
     -o "$PROFILE_DIR/weread-native-query"
 "$ZIG_BIN" cc -target arm-linux-musleabihf -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-abi=hard \
     -static -Os -std=c11 -Wall -Wextra -Werror -pthread -s \
@@ -206,8 +207,8 @@ if [ "$CARGO_PROFILE" = "release" ]; then
         --require-notices-dir weread/app/licenses/kindle-dev-kit \
         --static-arm weread/app/weread \
         --static-arm weread/app/weread-launcher \
-        --static-arm weread/app/weread-frame-guard \
-        --static-arm weread/app/weread-native-query
+        --dynamic-arm weread/app/weread-frame-guard \
+        --dynamic-arm weread/app/weread-native-query
     printf '%s\n' "Staged development bundle: $STAGING_ROOT"
     printf '%s\n' 'No KPM release archive was created. Device and license acceptance remain required.'
 else

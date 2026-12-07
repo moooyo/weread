@@ -350,16 +350,16 @@ fn opaque_gray(decoded: DynamicImage, cancelled: &AtomicBool) -> Result<GrayImag
     }
 }
 
-fn quantize(value: u8, x: u32, y: u32, software: bool) -> u8 {
-    const BAYER: [[i16; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
-    let bias = if software {
-        BAYER[(y & 3) as usize][(x & 3) as usize] - 8
-    } else {
-        0
-    };
-    let value = (i16::from(value) + bias).clamp(0, 255) as u16;
-    (((value + 8) / 17).min(15) * 17) as u8
-}
+// 4x4 Bayer 16-level ordered-dither thresholds (`17 - BAYER4[y][x]`), matching
+// `kindle_imaging::BAYER4_TONE_TABLES` bit-for-bit via 16-lane NEON quantization.
+const BAYER4_ROW_THRESH16: [[u8; 16]; 4] = [
+    [17, 9, 15, 7, 17, 9, 15, 7, 17, 9, 15, 7, 17, 9, 15, 7],
+    [5, 13, 3, 11, 5, 13, 3, 11, 5, 13, 3, 11, 5, 13, 3, 11],
+    [14, 6, 16, 8, 14, 6, 16, 8, 14, 6, 16, 8, 14, 6, 16, 8],
+    [2, 10, 4, 12, 2, 10, 4, 12, 2, 10, 4, 12, 2, 10, 4, 12],
+];
+
+const OFF_THRESH16: [u8; 16] = [9; 16];
 
 fn picture_pixels(
     gray: &GrayImage,
@@ -368,70 +368,52 @@ fn picture_pixels(
 ) -> Result<PreparedPixels> {
     check_cancelled(cancelled)?;
     let (width, height) = gray.dimensions();
+    let row_width = width as usize;
     let mut primary = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(width, height);
     let mut fallback = (method == ImageDithering::Hardware)
         .then(|| slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(width, height));
+    let mut quantized = vec![0u8; row_width];
     if let Some(fallback) = fallback.as_mut() {
-        for (y, ((primary, software), source)) in primary
-            .make_mut_slice()
-            .chunks_exact_mut(width as usize)
-            .zip(fallback.make_mut_slice().chunks_exact_mut(width as usize))
-            .zip(gray.as_raw().chunks_exact(width as usize))
+        for (y, ((primary_row, software_row), source)) in primary
+            .make_mut_bytes()
+            .chunks_exact_mut(row_width * 3)
+            .zip(fallback.make_mut_bytes().chunks_exact_mut(row_width * 3))
+            .zip(gray.as_raw().chunks_exact(row_width))
             .enumerate()
         {
             check_cancelled(cancelled)?;
-            for (x, ((primary, software), source)) in primary
-                .iter_mut()
-                .zip(software.iter_mut())
-                .zip(source.iter().copied())
-                .enumerate()
-            {
-                *primary = slint::Rgb8Pixel {
-                    r: source,
-                    g: source,
-                    b: source,
-                };
-                let value = quantize(source, x as u32, y as u32, true);
-                *software = slint::Rgb8Pixel {
-                    r: value,
-                    g: value,
-                    b: value,
-                };
-            }
+            kindle_imaging::gray8_to_rgb8_into(primary_row, source);
+            kindle_imaging::quantize_row_with_thresholds(
+                source,
+                &mut quantized,
+                &BAYER4_ROW_THRESH16[y & 3],
+            );
+            kindle_imaging::gray8_to_rgb8_into(software_row, &quantized);
         }
     } else if method == ImageDithering::Off {
-        const OFF_THRESH16: [u8; 16] = [9; 16];
-        let mut quantized = vec![0u8; width as usize];
         for (destination, source) in primary
             .make_mut_bytes()
-            .chunks_exact_mut(width as usize * 3)
-            .zip(gray.as_raw().chunks_exact(width as usize))
+            .chunks_exact_mut(row_width * 3)
+            .zip(gray.as_raw().chunks_exact(row_width))
         {
             check_cancelled(cancelled)?;
             kindle_imaging::quantize_row_with_thresholds(source, &mut quantized, &OFF_THRESH16);
             kindle_imaging::gray8_to_rgb8_into(destination, &quantized);
         }
     } else {
-        let software = method == ImageDithering::Software;
         for (y, (destination, source)) in primary
-            .make_mut_slice()
-            .chunks_exact_mut(width as usize)
-            .zip(gray.as_raw().chunks_exact(width as usize))
+            .make_mut_bytes()
+            .chunks_exact_mut(row_width * 3)
+            .zip(gray.as_raw().chunks_exact(row_width))
             .enumerate()
         {
             check_cancelled(cancelled)?;
-            for (x, (destination, source)) in destination
-                .iter_mut()
-                .zip(source.iter().copied())
-                .enumerate()
-            {
-                let value = quantize(source, x as u32, y as u32, software);
-                *destination = slint::Rgb8Pixel {
-                    r: value,
-                    g: value,
-                    b: value,
-                };
-            }
+            kindle_imaging::quantize_row_with_thresholds(
+                source,
+                &mut quantized,
+                &BAYER4_ROW_THRESH16[y & 3],
+            );
+            kindle_imaging::gray8_to_rgb8_into(destination, &quantized);
         }
     }
     check_cancelled(cancelled)?;
@@ -800,8 +782,10 @@ mod tests {
             ImageDithering::Software,
             &mut software_budget,
         )?;
-        let expected = (0..4)
-            .flat_map(|y| (0..4).map(move |x| quantize(8, x, y, true)))
+        let expected = (0..4usize)
+            .flat_map(|y| {
+                (0..4usize).map(move |x| kindle_imaging::BAYER4_TONE_TABLES[(y & 3) * 4 + (x & 3)][8])
+            })
             .collect::<Vec<_>>();
         assert_eq!(luminances(&software.primary), expected);
         assert_ne!(luminances(&software.primary), luminances(&off.primary));

@@ -1,3 +1,4 @@
+use std::ops::{Deref, DerefMut};
 use std::sync::OnceLock;
 
 pub use kindle_ime::{Candidate, InputIntent, InputLanguage, InputLimitError, MAX_COMPOSITION};
@@ -36,15 +37,8 @@ fn bundled_dictionary() -> &'static kindle_ime::Dictionary {
 
 #[derive(Clone, Debug)]
 pub struct PinyinInput {
-    pub query: String,
-    pub composition: String,
-    pub language: InputLanguage,
-    pub caps: bool,
-    pub candidate_page: usize,
-    previous_language: InputLanguage,
+    inner: kindle_ime::PinyinInput,
     purpose: InputPurpose,
-    scalar_limit: usize,
-    query_revision: u64,
     initialization_rejected: bool,
 }
 
@@ -54,10 +48,18 @@ impl Default for PinyinInput {
     }
 }
 
-struct CompositionCommit {
-    first: Option<Candidate>,
-    suffix_start: usize,
-    scalars: usize,
+impl Deref for PinyinInput {
+    type Target = kindle_ime::PinyinInput;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl DerefMut for PinyinInput {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
 }
 
 impl PinyinInput {
@@ -72,28 +74,26 @@ impl PinyinInput {
     }
 
     pub fn empty(purpose: InputPurpose) -> Self {
+        let inner = kindle_ime::PinyinInput::new_with_limit("", purpose.maximum_scalars())
+            .with_page_size(PAGE_SIZE);
         Self {
-            query: String::new(),
-            composition: String::new(),
-            language: InputLanguage::default(),
-            caps: false,
-            candidate_page: 0,
-            previous_language: InputLanguage::default(),
+            inner,
             purpose,
-            scalar_limit: purpose.maximum_scalars(),
-            query_revision: 0,
             initialization_rejected: false,
         }
     }
 
     /// Inspect a borrowed source before materializing the editable field.
     pub fn for_purpose(query: &str, purpose: InputPurpose) -> Result<Self, InputLimitError> {
-        let mut input = Self::empty(purpose);
-        if !input.set_query(query) {
+        let maximum = purpose.maximum_scalars();
+        if checked_scalar_count(query, maximum).is_none() {
             return Err(InputLimitError {
-                maximum_scalars: input.scalar_limit,
+                maximum_scalars: maximum,
             });
         }
+        let mut input = Self::empty(purpose);
+        let admitted = input.set_query(query);
+        debug_assert!(admitted);
         Ok(input)
     }
 
@@ -102,26 +102,29 @@ impl PinyinInput {
     }
 
     pub fn set_purpose(&mut self, purpose: InputPurpose) -> bool {
+        if self.initialization_rejected {
+            return false;
+        }
         let maximum = if self.purpose == purpose {
-            self.scalar_limit
+            self.inner
+                .scalar_limit()
+                .unwrap_or_else(|| purpose.maximum_scalars())
         } else {
             purpose.maximum_scalars()
         };
-        if self.initialization_rejected || checked_scalar_count(&self.query, maximum).is_none() {
+        if !self.inner.set_scalar_limit(Some(maximum)) {
             return false;
         }
         self.purpose = purpose;
-        self.scalar_limit = maximum;
         true
     }
 
     pub fn is_admitted(&self) -> bool {
-        !self.initialization_rejected
-            && checked_scalar_count(&self.query, self.scalar_limit).is_some()
+        !self.initialization_rejected && self.inner.is_admitted()
     }
 
     pub fn query_revision(&self) -> u64 {
-        self.query_revision
+        self.inner.query_revision()
     }
 
     /// Rejection keeps the previous draft, composition and candidate page.
@@ -131,273 +134,86 @@ impl PinyinInput {
 
     pub fn set_query_for_purpose(&mut self, value: &str, purpose: InputPurpose) -> bool {
         let maximum = if self.purpose == purpose {
-            self.scalar_limit
+            self.inner
+                .scalar_limit()
+                .unwrap_or_else(|| purpose.maximum_scalars())
         } else {
             purpose.maximum_scalars()
         };
         if checked_scalar_count(value, maximum).is_none() {
             return false;
         }
-        if self.query != value {
-            self.query = value.to_owned();
-            self.query_revision = self.query_revision.wrapping_add(1);
-        }
-        self.composition.clear();
-        self.candidate_page = 0;
+        let _ = self.inner.set_scalar_limit(None);
+        let admitted = self.inner.set_query(value);
+        debug_assert!(admitted);
+        let limit_ok = self.inner.set_scalar_limit(Some(maximum));
+        debug_assert!(limit_ok);
         self.purpose = purpose;
-        self.scalar_limit = maximum;
         self.initialization_rejected = false;
         true
     }
 
     pub fn clear(&mut self) {
-        if !self.query.is_empty() {
-            self.query_revision = self.query_revision.wrapping_add(1);
-        }
-        self.query.clear();
-        self.composition.clear();
-        self.candidate_page = 0;
+        self.inner.clear();
         self.initialization_rejected = false;
     }
 
     pub fn all_candidates(&self) -> Vec<Candidate> {
-        if self.composition.is_empty() || self.composition.len() > MAX_COMPOSITION {
-            return Vec::new();
-        }
-        bundled_dictionary().suggestions(&self.composition)
+        self.inner.all_candidates(bundled_dictionary())
     }
 
     pub fn candidates(&self) -> Vec<String> {
-        self.all_candidates()
-            .into_iter()
-            .skip(self.candidate_page * PAGE_SIZE)
-            .take(PAGE_SIZE)
-            .map(|candidate| candidate.text)
-            .collect()
+        self.inner.candidates(bundled_dictionary())
     }
 
     pub fn candidate_page_count(&self) -> usize {
-        self.all_candidates().len().div_ceil(PAGE_SIZE).max(1)
+        self.inner.candidate_page_count(bundled_dictionary())
     }
 
     pub fn choose(&mut self, text: &str) -> bool {
-        let Some(candidate) = self
-            .all_candidates()
-            .into_iter()
-            .find(|candidate| candidate.text == text)
-        else {
-            return false;
-        };
-        if !self.can_append(candidate.text.chars().count()) {
+        if self.initialization_rejected {
             return false;
         }
-        self.query.push_str(&candidate.text);
-        self.query_revision = self.query_revision.wrapping_add(1);
-        self.composition = self.composition.chars().skip(candidate.consumed).collect();
-        while self.composition.starts_with('\'') {
-            self.composition.remove(0);
-        }
-        self.candidate_page = 0;
-        true
+        self.inner.choose(text, bundled_dictionary())
     }
 
     pub fn commit_first(&mut self) -> bool {
-        self.commit_with_character(None, false)
-    }
-
-    fn can_append(&self, scalars: usize) -> bool {
-        !self.initialization_rejected
-            && checked_scalar_count(&self.query, self.scalar_limit)
-                .and_then(|current| current.checked_add(scalars))
-                .is_some_and(|total| total <= self.scalar_limit)
-    }
-
-    fn composition_commit(&self) -> Option<CompositionCommit> {
-        if self.composition.len() > MAX_COMPOSITION {
-            return None;
-        }
-        if self.composition.is_empty() {
-            return Some(CompositionCommit {
-                first: None,
-                suffix_start: 0,
-                scalars: 0,
-            });
-        }
-        let first = self.all_candidates().into_iter().next();
-        let consumed = first.as_ref().map_or(0, |first| first.consumed);
-        let suffix_start = self
-            .composition
-            .char_indices()
-            .nth(consumed)
-            .map_or(self.composition.len(), |(byte, _)| byte);
-        let scalars = first
-            .as_ref()
-            .map_or(0, |first| first.text.chars().count())
-            .checked_add(self.composition[suffix_start..].chars().count())?;
-        Some(CompositionCommit {
-            first,
-            suffix_start,
-            scalars,
-        })
-    }
-
-    /// Price the complete candidate, unknown suffix and expanded uppercase
-    /// character together. A failed period/mode/submit action consumes nothing.
-    fn commit_with_character(&mut self, character: Option<char>, uppercase: bool) -> bool {
-        let Some(commit) = self.composition_commit() else {
-            return false;
-        };
-        let added = character.map_or(0, |character| {
-            if uppercase {
-                character.to_uppercase().count()
-            } else {
-                1
-            }
-        });
-        let Some(scalars) = commit.scalars.checked_add(added) else {
-            return false;
-        };
-        if !self.can_append(scalars) {
+        if self.initialization_rejected {
             return false;
         }
-        if let Some(first) = commit.first {
-            self.query.push_str(&first.text);
-        }
-        // Preserve the original unconvertible spelling only after admitting
-        // its entire suffix. No successful submit represents truncated input.
-        self.query
-            .push_str(&self.composition[commit.suffix_start..]);
-        if let Some(character) = character {
-            if uppercase {
-                self.query.extend(character.to_uppercase());
-            } else {
-                self.query.push(character);
-            }
-        }
-        if scalars > 0 {
-            self.query_revision = self.query_revision.wrapping_add(1);
-        }
-        self.composition.clear();
-        self.candidate_page = 0;
-        true
+        self.inner.commit_first(bundled_dictionary())
     }
 
     #[cfg(test)]
     pub(crate) fn set_test_scalar_limit(&mut self, maximum: usize) {
-        self.scalar_limit = maximum.min(self.purpose.maximum_scalars());
+        let limit = maximum.min(self.purpose.maximum_scalars());
+        let ok = self.inner.set_scalar_limit(Some(limit));
+        debug_assert!(ok, "test scalar limit must admit existing query");
     }
 
     pub fn press(&mut self, key: &str) -> InputIntent {
-        match key {
-            "backspace" | "delete" => {
-                if !self.composition.is_empty() {
-                    self.composition.pop();
-                } else if self.query.pop().is_some() {
-                    self.query_revision = self.query_revision.wrapping_add(1);
+        if self.initialization_rejected {
+            return match key {
+                "clear" => {
+                    self.clear();
+                    InputIntent::Changed
                 }
-                self.candidate_page = 0;
-            }
-            "shift" => {
-                self.caps = !self.caps;
-            }
-            "pinyin" | "zh" | "english" | "en" => {
-                if !self.commit_first() {
-                    return InputIntent::Rejected;
+                "backspace" | "delete" | "shift" | "candidate-next" | "next_candidates"
+                | "candidate-prev" | "previous_candidates" => {
+                    self.inner.press(key, bundled_dictionary())
                 }
-                self.language = InputLanguage::from_mode(key);
-                self.caps = false;
-            }
-            "language" => {
-                if !self.commit_first() {
-                    return InputIntent::Rejected;
-                }
-                self.language = if self.language == InputLanguage::English {
-                    InputLanguage::Chinese
-                } else {
-                    InputLanguage::English
-                };
-                self.caps = false;
-            }
-            "numeric" | "numbers" => {
-                if !self.commit_first() {
-                    return InputIntent::Rejected;
-                }
-                if self.language == InputLanguage::Numeric {
-                    self.language = self.previous_language;
-                } else {
-                    self.previous_language = self.language;
-                    self.language = InputLanguage::Numeric;
-                }
-                self.caps = false;
-            }
-            "space" => {
-                if self.composition.is_empty() {
-                    if !self.commit_with_character(Some(' '), false) {
-                        return InputIntent::Rejected;
-                    }
-                } else if let Some(candidate) = self.candidates().into_iter().next() {
-                    if !self.choose(&candidate) {
-                        return InputIntent::Rejected;
-                    }
-                }
-            }
-            "period" => {
-                let character = if self.language == InputLanguage::Chinese {
-                    '\u{3002}'
-                } else {
-                    '.'
-                };
-                if !self.commit_with_character(Some(character), false) {
-                    return InputIntent::Rejected;
-                }
-            }
-            "submit" | "enter" | "search" => {
-                return if self.commit_first() {
-                    InputIntent::Submit
-                } else {
-                    InputIntent::Rejected
-                };
-            }
-            "candidate-next" | "next_candidates" => {
-                if self.candidate_page + 1 < self.candidate_page_count() {
-                    self.candidate_page += 1;
-                }
-            }
-            "candidate-prev" | "previous_candidates" => {
-                self.candidate_page = self.candidate_page.saturating_sub(1);
-            }
-            "clear" => self.clear(),
-            _ => {
-                let mut characters = key.chars();
-                let Some(character) = characters.next() else {
-                    return InputIntent::None;
-                };
-                if characters.next().is_some() {
-                    return InputIntent::None;
-                }
-                if self.language == InputLanguage::Chinese
-                    && !self.caps
-                    && (character.is_ascii_alphabetic()
-                        || character == '\''
-                        || character == '\u{00fc}')
-                {
-                    if !self.is_admitted() || self.composition.len() >= MAX_COMPOSITION {
-                        return InputIntent::Rejected;
-                    }
-                    self.composition.push(if character == '\u{00fc}' {
-                        'v'
+                "pinyin" | "zh" | "english" | "en" | "language" | "numeric" | "numbers"
+                | "space" | "period" | "submit" | "enter" | "search" => InputIntent::Rejected,
+                _ => {
+                    if key.chars().count() == 1 {
+                        InputIntent::Rejected
                     } else {
-                        character.to_ascii_lowercase()
-                    });
-                } else {
-                    if !self.commit_with_character(Some(character), self.caps) {
-                        return InputIntent::Rejected;
+                        InputIntent::None
                     }
                 }
-                self.candidate_page = 0;
-            }
+            };
         }
-        InputIntent::Changed
+        self.inner.press(key, bundled_dictionary())
     }
 }
 

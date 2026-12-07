@@ -1,5 +1,5 @@
 import { KindleDashedOutline } from "@kindle-ui/base/index.slint";
-import { KindleActionButton, KindleHeaderPager, KindleIconButton, KindleProgressTrack, KindleToggleRow } from "@kindle-ui/base/widgets.slint";
+import { KindleActionButton, KindleHeaderPager, KindleIconButton, KindleProgressTrack, KindleSegmentedControl, KindleSegmentedOption, KindleToggleRow } from "@kindle-ui/base/widgets.slint";
 import { KindlePageHeader, KindleFilterChip, KindleRadioRow, KindleChoiceTile, KindleSwipeArea, KindleToast } from "@kindle-ui/shell/index.slint";
 import { Theme } from "theme.slint";
 import { Strings } from "strings.slint";
@@ -195,32 +195,30 @@ export component FilterChip inherits Rectangle {
     }
 }
 
-export struct SegmentedOption { id: string, label: string }
+export { KindleSegmentedOption as SegmentedOption }
 
 export component SegmentedControl inherits Rectangle {
-    in property <[SegmentedOption]> options;
+    in property <[KindleSegmentedOption]> options;
     in property <string> value;
     in property <bool> enabled: true;
     in property <length> radius: 0px;
     callback chosen(string);
     height: 48px;
     min-width: root.options.length * 48px;
-    border-radius: 0px;
-    background: Theme.paper;
-    clip: true;
-    HorizontalLayout {
-        spacing: 0px;
-        for option[index] in root.options: Rectangle {
-            min-width: 48px; horizontal-stretch: 1;
-            property <color> fill: root.enabled && (root.value == option.id || touch.pressed) ? Theme.ink : Theme.paper;
-            background: transparent;
-            Rectangle { x: 0px; y: 0px; width: parent.width; height: parent.height; border-radius: 0px; background: parent.fill; }
-            Text { text: option.label; font-family: Theme.ui-font; font-size: 16px; font-weight: root.value == option.id ? 700 : 400; color: !root.enabled ? Theme.muted : root.value == option.id || touch.pressed ? Theme.paper : Theme.ink; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
-            if index > 0: Rectangle { x: 0px; y: 0px; width: 1px; height: parent.height; background: root.enabled ? Theme.ink : Theme.line; }
-            touch := PressArea { enabled: root.enabled; clicked => { root.chosen(option.id); } }
-        }
+    background: transparent;
+    KindleSegmentedControl {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        options: root.options;
+        value: root.value;
+        enabled: root.enabled;
+        paused: !root.enabled;
+        cell-height: 48px;
+        text-size: 16px;
+        chosen(id) => { root.chosen(id); }
     }
-    if root.enabled: Rectangle { x: 0px; y: 0px; width: parent.width; height: parent.height; background: transparent; border-width: 2px; border-color: Theme.ink; border-radius: 0px; }
     if !root.enabled: DashedOutline { x: 0px; y: 0px; width: parent.width; height: parent.height; }
 }
 

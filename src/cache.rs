@@ -2661,14 +2661,23 @@ impl FileCache {
         let thumbnail = decoded.thumbnail(width, height);
         drop(decoded);
         check_preparation_cancelled(cancelled)?;
-        let mut grayscale = thumbnail.into_luma8();
-        for row in grayscale.rows_mut() {
-            check_preparation_cancelled(cancelled)?;
-            for pixel in row {
-                pixel[0] = (((pixel[0] as u16 + 8) / 17).min(15) * 17) as u8;
+        const OFF_THRESH16: [u8; 16] = [9; 16];
+        let grayscale = thumbnail.into_luma8();
+        let (out_w, out_h) = grayscale.dimensions();
+        let row_width = out_w as usize;
+        let mut quantized = vec![0u8; grayscale.as_raw().len()];
+        if row_width > 0 {
+            for (src_row, dst_row) in grayscale
+                .as_raw()
+                .chunks_exact(row_width)
+                .zip(quantized.chunks_exact_mut(row_width))
+            {
+                check_preparation_cancelled(cancelled)?;
+                kindle_imaging::quantize_row_with_thresholds(src_row, dst_row, &OFF_THRESH16);
             }
         }
-        Ok(grayscale)
+        image::GrayImage::from_raw(out_w, out_h, quantized)
+            .context("build quantized cover grayscale image")
     }
 
     /// Prepare a raw 8bpp cover thumbnail on a worker without borrowing the cache.
