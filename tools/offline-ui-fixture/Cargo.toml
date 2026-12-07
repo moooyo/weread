@@ -24,9 +24,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"
 weread = { path = "../.." }
 
 [patch.crates-io]
-i-slint-core = { path = "../../vendor/i-slint-core" }
-swash = { path = "../../vendor/swash" }
-zeno = { path = "../../vendor/zeno" }
+i-slint-core = { path = "../../third_party/kindle-dev-kit/vendor/i-slint-core" }
+swash = { path = "../../third_party/kindle-dev-kit/vendor/swash" }
+zeno = { path = "../../third_party/kindle-dev-kit/vendor/zeno" }
 
 [profile.dev]
 debug = 0

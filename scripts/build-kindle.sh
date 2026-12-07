@@ -181,19 +181,19 @@ for notice in LICENSE-MIT LICENSE-APACHE UPSTREAM_REVISION PATCHES.md; do
     install -m 644 "$REPO_ROOT/third_party/kindle-dev-kit/crates/slint-backend-kindle/$notice" "$STAGED_APP/licenses/backend/$notice"
 done
 for notice in LICENSE UPSTREAM_REVISION PATCHES.md; do
-    install -m 644 "$REPO_ROOT/vendor/zip/$notice" "$STAGED_APP/licenses/zip/$notice"
+    install -m 644 "$REPO_ROOT/third_party/kindle-dev-kit/vendor/zip/$notice" "$STAGED_APP/licenses/zip/$notice"
 done
 for notice in NOTICE.md UPSTREAM_REVISION PATCHES.md SOURCE_PROVENANCE.json; do
-    install -m 644 "$REPO_ROOT/vendor/i-slint-core/$notice" "$STAGED_APP/licenses/core/$notice"
+    install -m 644 "$REPO_ROOT/third_party/kindle-dev-kit/vendor/i-slint-core/$notice" "$STAGED_APP/licenses/core/$notice"
 done
 for notice in NOTICE.md UPSTREAM_REVISION PATCHES.md; do
     install -m 644 "$REPO_ROOT/third_party/kindle-dev-kit/vendor/i-slint-renderer-software/$notice" "$STAGED_APP/licenses/renderer/$notice"
 done
 for notice in LICENSE-MIT LICENSE-APACHE UPSTREAM_REVISION PATCHES.md SOURCE_PROVENANCE.json; do
-    install -m 644 "$REPO_ROOT/vendor/swash/$notice" "$STAGED_APP/licenses/swash/$notice"
+    install -m 644 "$REPO_ROOT/third_party/kindle-dev-kit/vendor/swash/$notice" "$STAGED_APP/licenses/swash/$notice"
 done
 for notice in LICENSE-MIT LICENSE-APACHE UPSTREAM_REVISION PATCHES.md SOURCE_PROVENANCE.json; do
-    install -m 644 "$REPO_ROOT/vendor/zeno/$notice" "$STAGED_APP/licenses/zeno/$notice"
+    install -m 644 "$REPO_ROOT/third_party/kindle-dev-kit/vendor/zeno/$notice" "$STAGED_APP/licenses/zeno/$notice"
 done
 kindle_stage_notices "$REPO_ROOT/third_party/kindle-dev-kit" "$STAGED_APP/licenses/kindle-dev-kit"
 # Fonts, icons, dictionary and interface strings are embedded in the binary.
