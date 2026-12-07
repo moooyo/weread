@@ -331,20 +331,6 @@ impl ReaderState {
         }
     }
 
-    fn set_chapter_index(&mut self, chapter_index: u32) {
-        if self.chapter_index != chapter_index {
-            self.chapter_index = chapter_index;
-            self.chapter_cache = None;
-            self.pending_next_chapter_preload = None;
-            self.pending_prev_chapter_preload = None;
-            self.clear_prerendered_frames();
-            self.underline_body_revision = self.underline_body_revision.wrapping_add(1);
-            self.underline_projection.clear();
-            self.thought_context = None;
-            self.note_edit_context = None;
-        }
-    }
-
     fn replace_body(&mut self, body: String) {
         if self.body != body {
             self.chapter_cache = None;

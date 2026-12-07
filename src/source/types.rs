@@ -160,11 +160,6 @@ pub struct ReadingPositionUsage {
     pub nodes: usize,
 }
 
-#[cfg(test)]
-pub(crate) use super::client::position_budget_tests::{
-    ObservationScope as ReadingPositionObservationScope, Stats as ReadingPositionObservationStats,
-};
-
 #[derive(Debug, thiserror::Error)]
 pub enum ReadingPositionSettingError {
     #[error(transparent)]

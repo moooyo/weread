@@ -1,6 +1,6 @@
 import { KindleTheme } from "@kindle-ui/base/theme.slint";
 import { KindleSleepScreen, KindleSleepModel } from "@kindle-ui/base/sleep-screen.slint";
-import { KindleModalDialog } from "@kindle-ui/shell/index.slint";
+import { KindleModalDialog, KindlePopoverMenu, KindleSelectionBar } from "@kindle-ui/shell/index.slint";
 import { Theme } from "theme.slint";
 import { Strings } from "strings.slint";
 import { ActionButton, IconButton, Icon, RadioChoiceRow, ProgressTrack, PressArea, Toast } from "widgets.slint";
@@ -72,46 +72,6 @@ component NavigationItem inherits Rectangle {
     touch := PressArea { clicked => { root.clicked(); } }
 }
 
-component MoreMenuItem inherits Rectangle {
-    in property <string> text;
-    callback clicked();
-    height: max(Theme.scribe ? 60px : 56px, caption.preferred-height + 24px);
-    vertical-stretch: 0;
-    background: touch.pressed ? Theme.ink : Theme.paper;
-    accessible-role: button;
-    accessible-label: root.text;
-    caption := Text {
-        x: 20px;
-        width: parent.width - 40px;
-        height: parent.height;
-        text: root.text;
-        color: touch.pressed ? Theme.paper : Theme.ink;
-        font-family: Theme.ui-font;
-        font-size: 18px;
-        horizontal-alignment: left;
-        vertical-alignment: center;
-        wrap: word-wrap;
-    }
-    touch := PressArea { clicked => { root.clicked(); } }
-}
-
-component MoreMenu inherits Rectangle {
-    height: more-content.preferred-height;
-    background: Theme.paper;
-    border-width: 2px;
-    border-color: Theme.ink;
-    border-radius: 0px;
-    TouchArea { }
-    more-content := VerticalLayout {
-        padding-top: 10px; padding-bottom: 10px;
-        padding-left: 2px; padding-right: 2px;
-        spacing: 0px;
-        MoreMenuItem { text: Strings.refresh-book; clicked => { ShellModel.event("more-refresh", ""); } }
-        MoreMenuItem { text: Strings.clear-book-cache; clicked => { ShellModel.event("more-clear", ""); } }
-        MoreMenuItem { text: Strings.remove; clicked => { ShellModel.event("more-remove", ""); } }
-    }
-}
-
 export component AppWindow inherits Window {
     title: Strings.app-name;
     preferred-width: 632px;
@@ -177,16 +137,16 @@ export component AppWindow inherits Window {
                 NavigationItem { text: Strings.settings; icon: "user"; active: ShellModel.active-tab == "settings"; clicked => { ShellModel.event("tab", "settings"); } }
             }
         }
-        if ShellModel.route == "library" && LibraryModel.selecting: Rectangle {
+        if ShellModel.route == "library" && LibraryModel.selecting: KindleSelectionBar {
             height: Theme.nav-height;
-            Rectangle { x: 0px; y: 0px; height: 2px; background: Theme.ink; }
-            HorizontalLayout {
-                y: (parent.height - 48px) / 2; height: 48px;
-                padding-left: Theme.page-margin; padding-right: Theme.page-margin; spacing: 12px;
-                Text { text: ShellModel.selection-label; font-family: Theme.ui-font; font-size: 18px; vertical-alignment: center; horizontal-stretch: 1; }
-                ActionButton { text: Strings.remove; enabled: ShellModel.selection-count > 0; clicked => { ShellModel.event("remove-selected", ""); } }
-                ActionButton { text: Strings.download; primary: true; enabled: ShellModel.can-download && ShellModel.selection-count > 0; clicked => { ShellModel.event("download-selected", ""); } }
-            }
+            edge: Theme.page-margin;
+            summary: ShellModel.selection-label;
+            done-label: "";
+            actions: [
+                { id: "remove-selected", label: Strings.remove, enabled: ShellModel.selection-count > 0, primary: false },
+                { id: "download-selected", label: Strings.download, enabled: ShellModel.can-download && ShellModel.selection-count > 0, primary: true },
+            ];
+            action-clicked(id) => { ShellModel.event(id, ""); }
         }
     }
     if !root.reading && ShellModel.toast != "": Toast {
@@ -194,16 +154,21 @@ export component AppWindow inherits Window {
         width: parent.width - Theme.page-margin * 2;
         message: ShellModel.toast;
     }
-    if ShellModel.dialog-kind == "more": Rectangle {
-        x: 0px; y: 0px; width: parent.width; height: parent.height;
-        background: transparent;
-        TouchArea { clicked => { ShellModel.event("dialog-outside", ""); } }
-        MoreMenu {
-            x: max(8px, parent.width - self.width - 8px);
-            // The status bar and detail header occupy the first 80 logical pixels.
-            y: max(8px, min(88px, parent.height - self.height - 8px));
-            width: min(parent.width - 16px, Theme.scribe ? 344px : 264px);
-        }
+    if ShellModel.dialog-kind == "more": KindlePopoverMenu {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        anchor-top: 88px;
+        anchor-right: 8px;
+        menu-width: Theme.scribe ? 344px : 264px;
+        items: [
+            { id: "more-refresh", label: Strings.refresh-book, detail: "", enabled: true },
+            { id: "more-clear", label: Strings.clear-book-cache, detail: "", enabled: true },
+            { id: "more-remove", label: Strings.remove, detail: "", enabled: true },
+        ];
+        item-selected(id) => { ShellModel.event(id, ""); }
+        dismissed => { ShellModel.event("dialog-outside", ""); }
     }
     if ShellModel.dialog-kind != "" && ShellModel.dialog-kind != "more": KindleModalDialog {
         x: 0px; y: 0px; width: parent.width; height: parent.height;

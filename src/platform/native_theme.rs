@@ -21,7 +21,7 @@ pub(super) fn startup_native_portrait_calibration() -> Option<super::NativePortr
     None
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "kindle", target_os = "linux"))]
 pub(super) fn startup_native_output_inverted() -> Option<bool> {
     let generation = std::env::var("WEREAD_LAUNCH_GENERATION").ok()?;
     let nonce = std::env::var("WEREAD_LAUNCH_TOKEN").ok()?;

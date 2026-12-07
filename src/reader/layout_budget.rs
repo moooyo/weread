@@ -394,18 +394,29 @@ impl LayoutModelRegistry {
         &self,
         bytes: usize,
     ) -> Result<LayoutModelRegistration, LayoutLimitError> {
-        let used = self.live_metadata();
-        self.live
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |live| {
-                live.checked_add(bytes)
-                    .filter(|next| *next <= DEFAULT_LAYOUT_METADATA_BYTES)
-            })
-            .map_err(|_| LayoutLimitError {
-                kind: LayoutLimitKind::Metadata,
-                used,
-                requested: bytes,
-                limit: DEFAULT_LAYOUT_METADATA_BYTES,
-            })?;
+        let mut live = self.live.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = live
+                .checked_add(bytes)
+                .filter(|next| *next <= DEFAULT_LAYOUT_METADATA_BYTES)
+            else {
+                return Err(LayoutLimitError {
+                    kind: LayoutLimitKind::Metadata,
+                    used: live,
+                    requested: bytes,
+                    limit: DEFAULT_LAYOUT_METADATA_BYTES,
+                });
+            };
+            match self.live.compare_exchange_weak(
+                live,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(observed) => live = observed,
+            }
+        }
         Ok(LayoutModelRegistration {
             live: self.live.clone(),
             bytes,
@@ -812,11 +823,6 @@ pub(crate) fn with_layout_test_limits<T>(limits: LayoutLimits, operation: impl F
     let _restore = Restore(TEST_LIMITS.with(|current| current.replace(Some(limits))));
     LAST_USAGE.with(|usage| usage.set(LayoutUsage::default()));
     operation()
-}
-
-#[cfg(test)]
-pub(crate) fn last_layout_usage() -> LayoutUsage {
-    LAST_USAGE.with(std::cell::Cell::get)
 }
 
 fn observe(usage: LayoutUsage) {

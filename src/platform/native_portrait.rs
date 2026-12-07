@@ -48,6 +48,7 @@ impl NativePortraitCalibration {
 
     /// Resolve only a portrait transition relative to this exact startup pair.
     /// A raw kernel code has no universal upright/upside-down interpretation.
+    #[cfg(any(test, all(feature = "kindle", target_os = "linux")))]
     pub(crate) fn scanout_at(self, observed_rotation: u32) -> Option<NativePortraitDirection> {
         if observed_rotation > 3 || self.framebuffer_rotation > 3 {
             return None;

@@ -770,7 +770,7 @@ pub(crate) fn check_anchor_preparation_work(document: &Html) -> Result<(), Artic
                 images.record()?;
                 let value = element.value();
                 let source = admitted_anchor_source(value, &mut images)?;
-                if let Some(source) = source {
+                if source.is_some() {
                     images.caption(value.attr("alt").map_or(0, str::len))?;
                 }
                 true

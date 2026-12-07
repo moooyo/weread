@@ -1,4 +1,4 @@
-import { KindleDetailShell, KindleTabStrip, KindleTabItem } from "@kindle-ui/shell/index.slint";
+import { KindleDetailShell, KindleEmptyState, KindleTabStrip, KindleTabItem } from "@kindle-ui/shell/index.slint";
 import { Theme } from "theme.slint";
 import { Strings } from "strings.slint";
 import { ActionButton, IconButton, Icon, HeaderPager, PageHeader, ProgressTrack, SwipeTouchArea, FilterChip, DashedOutline, PressArea } from "widgets.slint";
@@ -344,16 +344,17 @@ export component LibraryScreen inherits Rectangle {
             vertical-stretch: 1;
             clip: true;
             SwipeTouchArea { swiped(delta) => { LibraryModel.event("page", delta); } }
-            if LibraryModel.books.length == 0: VerticalLayout {
-                x: Theme.page-margin; width: parent.width - Theme.page-margin * 2;
+            if LibraryModel.books.length == 0: KindleEmptyState {
+                x: Theme.page-margin;
                 y: max(0px, (Theme.scribe ? 420px : 280px) - 28px - content.y);
-                height: self.preferred-height;
-                alignment: start; spacing: 24px;
-                Text { text: Strings.empty-library; font-family: Theme.serif-font; font-size: 24px; font-weight: 700; horizontal-alignment: center; }
-                HorizontalLayout { alignment: center; spacing: 16px;
-                    ActionButton { text: Strings.browse-store; primary: true; clicked => { LibraryModel.event("search", "store"); } }
-                    ActionButton { text: Strings.import-book; clicked => { LibraryModel.event("import", ""); } }
-                }
+                width: max(0px, parent.width - Theme.page-margin * 2);
+                height: 160px;
+                title: Strings.empty-library;
+                action-label: Strings.browse-store;
+                primary-action: true;
+                secondary-action-label: Strings.import-book;
+                action-clicked => { LibraryModel.event("search", "store"); }
+                secondary-action-clicked => { LibraryModel.event("import", ""); }
             }
             if LibraryModel.view-mode == "cover": Rectangle {
                 width: parent.width; height: parent.height;

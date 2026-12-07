@@ -10,19 +10,19 @@ use anyhow::ensure;
 pub(super) use outbox::{AllocationCapacity, AllocationLimits};
 use outbox::{
     AllocationExtra, AllocationInput, BatchState, ReportInputPhase, ReportOutbox,
-    allocation_encoded_bytes, allocation_limits, observe_report_input, report_input_limits,
+    allocation_encoded_bytes, allocation_limits, observe_report_input,
     report_settlement_limits,
 };
 #[cfg(test)]
-pub(super) use outbox::{AllocationStats, allocation_test_stats, with_allocation_test_limits};
+pub(super) use outbox::{allocation_test_stats, with_allocation_test_limits};
+pub(super) use outbox::ReportInputCapacity;
 #[cfg(test)]
-use outbox::{ReportBatch, canonical_session_id};
-pub(super) use outbox::{ReportInputCapacity, ReportInputLimits};
-#[cfg(test)]
-pub(super) use outbox::{ReportInputStats, report_input_test_stats, with_report_input_test_limits};
+pub(super) use outbox::{
+    ReportInputLimits, report_input_test_stats, with_report_input_test_limits,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use source::report::{ReadReportFailure, ReadReportReceipt, ReadReportRequest};
+use source::report::{ReadReportFailure, ReadReportReceipt};
 
 const OUTBOX_KEY: &str = "report.outbox.v1";
 const ACTIVE_KEY: &str = "report.active.v1";

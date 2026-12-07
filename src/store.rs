@@ -205,10 +205,6 @@ pub(crate) fn inventory_test_read_stats() -> InventoryReadStats {
 pub(crate) fn reset_inventory_test_read_stats() {
     inventory_budget_tests::reset()
 }
-#[cfg(test)]
-pub(crate) fn annotation_body_test_borrow_count() -> usize {
-    annotation_body_budget_tests::borrowed_count()
-}
 
 #[cfg(test)]
 thread_local! { static INVENTORY_TEST_LIMITS: std::cell::Cell<Option<StoreInventoryLimits>> = const { std::cell::Cell::new(None) }; }
@@ -3442,31 +3438,6 @@ impl Store {
         self.commit_cached_checkpoint(
             task,
             chapter_uid,
-            chapter_index,
-            next_index,
-            current_account_key,
-            updated_at,
-        )
-    }
-
-    /// Keep image reuse separate from the text-only cached entry point. The
-    /// private proof fields can only come from actual resource verification.
-    pub(crate) fn commit_verified_cached_image_download_checkpoint(
-        &self,
-        task: &DownloadTask,
-        proof: crate::book_assets::VerifiedChapterImages,
-        chapter_index: u32,
-        next_index: usize,
-        current_account_key: &str,
-        updated_at: i64,
-    ) -> Result<()> {
-        ensure!(
-            task.include_images && proof.book_id() == task.book_id,
-            "verified image checkpoint has a mismatched task or book"
-        );
-        self.commit_cached_checkpoint(
-            task,
-            proof.chapter_uid(),
             chapter_index,
             next_index,
             current_account_key,

@@ -162,7 +162,7 @@ fn seed_and_open(app: &mut App, automatic: bool, marker: &str) -> Result<()> {
         image.url = format!("file:///synthetic-article-{index}.png");
     }
     app.article.image_work.reset(ARTICLE_ID);
-    app.article.image_work.install(metadata);
+    app.article.image_work.install(metadata)?;
     for index in 0..IMAGE_COUNT {
         app.article.image_work.mark_cache_checked(index);
     }

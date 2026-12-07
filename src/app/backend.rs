@@ -2749,7 +2749,8 @@ mod tests {
                     id: "busy-image".into(),
                     url: "file:///fixture.png".into(),
                     caption: String::new(),
-                }]);
+                }])
+                .unwrap();
             assert!(app.article.image_work.admit(0, 46));
             app.pending_article_images.insert(image_key.into());
             ui.global::<ShellModel>().set_toast("".into());

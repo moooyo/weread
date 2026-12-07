@@ -54,36 +54,6 @@ mod search_metadata_snapshot {
 
 const RETURN_CONTEXT_KEY: &str = "native.return.v1";
 
-#[derive(Clone, Copy)]
-enum SettingsKind {
-    Wifi,
-    Quick,
-}
-
-impl SettingsKind {
-    fn parse(value: &str) -> Option<Self> {
-        match value {
-            "wifi" => Some(Self::Wifi),
-            "quick" => Some(Self::Quick),
-            _ => None,
-        }
-    }
-
-    fn capability(self) -> &'static str {
-        match self {
-            Self::Wifi => "native-wifi-available",
-            Self::Quick => "native-quick-available",
-        }
-    }
-
-    fn request(self) -> &'static str {
-        match self {
-            Self::Wifi => "native-wifi-request",
-            Self::Quick => "native-quick-request",
-        }
-    }
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "screen", rename_all = "snake_case", deny_unknown_fields)]
 enum ReturnScreen {
@@ -136,6 +106,7 @@ struct SavedReturnContext {
 }
 
 impl ReturnScreen {
+    #[cfg(test)]
     fn from_route(route: &Route) -> Self {
         match route {
             Route::Login => Self::Login,
@@ -264,69 +235,7 @@ fn default_search_keyboard_visible() -> bool {
 }
 
 impl App {
-    pub(super) fn system_settings_available(&self) -> bool {
-        self.native_settings_available(SettingsKind::Quick)
-    }
-
-    pub(super) fn wifi_settings_available(&self) -> bool {
-        self.native_settings_available(SettingsKind::Wifi)
-    }
-
-    fn native_settings_available(&self, kind: SettingsKind) -> bool {
-        LauncherContext::from_environment()
-            .and_then(|context| {
-                context.map_or(Ok(false), |context| context.matches(kind.capability()))
-            })
-            .unwrap_or(false)
-    }
-
-    /// The stock UI is opened only by the supervisor after this process exits.
-    /// A valid checkpoint acknowledgment is required before it releases ownership.
-    pub(super) fn request_system_settings(&mut self, value: &str) -> Result<()> {
-        let Some(kind) = SettingsKind::parse(value) else {
-            return Ok(());
-        };
-        if !self.native_settings_available(kind) {
-            self.show_toast("native_settings_unavailable");
-            return Ok(());
-        }
-        if self.native_settings_editing_active() {
-            // Restarting the process cannot safely retain an unfinished note,
-            // selection or secret input. Keep the editor open for save/cancel.
-            self.show_toast("native_settings_finish_editing");
-            return Ok(());
-        }
-        let context = LauncherContext::from_environment()?
-            .context("A native settings handoff requires the managed Kindle launcher")?;
-        let result = (|| -> Result<()> {
-            self.save_system_return_context()?;
-            context.write(kind.request())?;
-            self.shutdown()?;
-            self.closing.set(true);
-            slint::quit_event_loop()?;
-            Ok(())
-        })();
-        if let Err(error) = result {
-            self.closing.set(false);
-            self.resume_reader_after_failed_exit();
-            if let Err(cleanup_error) = context.remove_matching(kind.request()) {
-                crate::diagnostic!(
-                    "Clear an unsuccessful native handoff failed: {cleanup_error:#}"
-                );
-            }
-            if !context.matches("sleep-request").unwrap_or(false) {
-                if let Err(cleanup_error) = context.remove_matching("resume-ready") {
-                    crate::diagnostic!(
-                        "Clear an unsuccessful native acknowledgment failed: {cleanup_error:#}"
-                    );
-                }
-            }
-            self.show_toast("native_settings_failed");
-            return Err(error);
-        }
-        Ok(())
-    }
-
+    #[cfg(test)]
     fn native_settings_editing_active(&self) -> bool {
         // Selection modes and their entries can survive navigation to Search
         // or another screen. A process handoff must keep them in this App.
@@ -346,11 +255,13 @@ impl App {
                     .is_some_and(|ui| ui.global::<ReaderModel>().get_writing_thought()))
     }
 
+    #[cfg(test)]
     fn save_system_return_context(&self) -> Result<()> {
         self.store
             .set_setting(RETURN_CONTEXT_KEY, &self.capture_system_return_context()?)
     }
 
+    #[cfg(test)]
     fn capture_system_return_context(&self) -> Result<SavedReturnContext> {
         Ok(SavedReturnContext {
             version: 1,

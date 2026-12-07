@@ -429,7 +429,7 @@ fn cached_raw_gray8_thumbnail_projection_preserves_pixels_and_rejects_tampering(
     let rows = state.get_books();
     let (width, height) = (32_u32, 48_u32);
     let source: Vec<u8> = (0..(width * height) as usize)
-        .map(|i| (((i as u8) % 16) * 17))
+        .map(|i| ((i as u8) % 16) * 17)
         .collect();
     let make_g8 = |pixels: &[u8]| -> Vec<u8> {
         let mut raw = Vec::with_capacity(12 + pixels.len());

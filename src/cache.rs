@@ -1102,12 +1102,16 @@ impl FileCache {
     }
 
     pub(crate) fn inventory_budget(&self) -> InventoryBudget {
-        let mut budget = InventoryBudget::new();
         #[cfg(test)]
         {
+            let mut budget = InventoryBudget::new();
             budget.observer = Some(Rc::clone(&self.inventory_reads));
+            budget
         }
-        budget
+        #[cfg(not(test))]
+        {
+            InventoryBudget::new()
+        }
     }
 
     pub(crate) fn inventory_revision(&self) -> Result<(u64, u64)> {
@@ -3330,10 +3334,6 @@ impl FileCache {
         ensure!(removed == 1, "cache retirement evidence changed");
         transaction.commit()?;
         Ok(())
-    }
-
-    fn cleanup_pending(&self) -> Result<()> {
-        self.cleanup_pending_using_protection(None)
     }
 
     fn cleanup_pending_using_protection(

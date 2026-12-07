@@ -2087,19 +2087,6 @@ impl App {
         chapter_content_status_for_access_owner(source, entry, owner.as_deref())
     }
 
-    pub(super) fn chapter_metadata_content_label(
-        &self,
-        book: &BookMetadata,
-        chapter: &Chapter,
-        current: bool,
-    ) -> String {
-        chapter_content_label_for_status(
-            self.chapter_metadata_content_status(book, chapter),
-            chapter.body.is_some(),
-            current,
-        )
-    }
-
     /// Borrow this identity throughout one operation; do not cache it across
     /// account replacement, cookie rotation, navigation or subsequent renders.
     pub(super) fn chapter_content_owner(&self) -> Option<String> {
@@ -2117,29 +2104,6 @@ impl App {
     pub(super) fn synchronize_content_owner(&self) -> Result<()> {
         let owner = self.chapter_content_owner();
         self.store.invalidate_content_ownership(owner.as_deref())
-    }
-
-    pub(super) fn chapter_content_label(
-        &self,
-        book: &Book,
-        chapter: &Chapter,
-        current: bool,
-    ) -> String {
-        self.chapter_content_label_with_presence(book, chapter, chapter.body.is_some(), current)
-    }
-
-    pub(super) fn chapter_content_label_with_presence(
-        &self,
-        book: &Book,
-        chapter: &Chapter,
-        body_present: bool,
-        current: bool,
-    ) -> String {
-        chapter_content_label_for_status(
-            self.chapter_content_status(book, chapter),
-            body_present,
-            current,
-        )
     }
 
     /// Explicitly resume permission-blocked work after the user updates access elsewhere.

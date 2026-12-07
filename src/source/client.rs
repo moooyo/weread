@@ -1863,6 +1863,7 @@ impl WeReadClient {
             )?;
             #[cfg(test)]
             reader_resource_budget_tests::observe_url_copy(current.as_str().len());
+            #[cfg(not(test))]
             let target = current.clone();
             #[cfg(test)]
             let target = self.resource_test_destination(&current)?;
@@ -1981,6 +1982,7 @@ impl WeReadClient {
         };
         #[cfg(test)]
         reader_resource_budget_tests::observe_url_copy(url.as_str().len());
+        #[cfg(not(test))]
         let request_url = url.clone();
         #[cfg(test)]
         let request_url = self.resource_test_destination(url)?;
