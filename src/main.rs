@@ -124,7 +124,7 @@ impl FailureLog {
     }
 }
 
-#[derive(Debug, Parser)]
+#[derive(Debug, PartialEq, Eq, Parser)]
 #[command(
     name = "weread",
     version,
@@ -278,6 +278,110 @@ fn query_native_portrait_probe() -> Result<(bool, u32)> {
     }
 }
 
+/// Fast zero-`clap` CLI parser for routine Kindle launches so cold start avoids
+/// touching `clap`'s builder/help code and `.rodata` on the hot path.
+/// Returns `None` for any unknown, complex, duplicate, or invalid flag so
+/// `Arguments::parse()` handles help/version/diagnostics identically.
+fn try_parse_arguments_fast<I, T>(args: I) -> Option<Arguments>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString>,
+{
+    let mut iter = args.into_iter();
+    let _bin = iter.next()?;
+
+    let mut device: Option<DeviceProfile> = None;
+    let mut kindle = false;
+    let mut data_dir: Option<PathBuf> = None;
+    let mut demo = false;
+    let mut offline = false;
+    let mut screen: Option<String> = None;
+    let mut exit_after_ms: Option<u64> = None;
+    let mut actions: Option<PathBuf> = None;
+
+    let take_value = |inline: Option<&str>, iter: &mut I::IntoIter| -> Option<String> {
+        if let Some(value) = inline {
+            return Some(value.to_owned());
+        }
+        let next = iter.next()?.into().into_string().ok()?;
+        if next.starts_with('-') {
+            return None;
+        }
+        Some(next)
+    };
+
+    while let Some(raw) = iter.next() {
+        let arg = raw.into().into_string().ok()?;
+        let (flag, inline) = match arg.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (arg.as_str(), None),
+        };
+        match flag {
+            "--kindle" if inline.is_none() && !kindle => kindle = true,
+            "--demo" if inline.is_none() && !demo => demo = true,
+            "--offline" if inline.is_none() && !offline => offline = true,
+            "--device" if device.is_none() => {
+                let value = take_value(inline, &mut iter)?;
+                device = Some(DeviceProfile::parse(&value)?);
+            }
+            "--data-dir" if data_dir.is_none() => {
+                let value = take_value(inline, &mut iter)?;
+                data_dir = Some(PathBuf::from(value));
+            }
+            "--screen" if screen.is_none() => {
+                let value = take_value(inline, &mut iter)?;
+                if !matches!(
+                    value.as_str(),
+                    "" | "login"
+                        | "library"
+                        | "search"
+                        | "detail"
+                        | "reader"
+                        | "mp"
+                        | "stats"
+                        | "settings"
+                        | "article"
+                ) {
+                    return None;
+                }
+                screen = Some(value);
+            }
+            "--actions" if actions.is_none() => {
+                let value = take_value(inline, &mut iter)?;
+                actions = Some(PathBuf::from(value));
+            }
+            "--exit-after-ms" if exit_after_ms.is_none() => {
+                let value = take_value(inline, &mut iter)?;
+                exit_after_ms = Some(value.parse::<u64>().ok()?);
+            }
+            _ => return None,
+        }
+    }
+
+    Some(Arguments {
+        device: device.unwrap_or(DeviceProfile::Paperwhite6),
+        kindle,
+        #[cfg(all(
+            feature = "kindle",
+            feature = "startup-orientation-reuse",
+            target_os = "linux"
+        ))]
+        startup_draw_trace_policy: false,
+        probe_native_portrait_framebuffer: false,
+        data_dir,
+        demo,
+        offline,
+        screen: screen.unwrap_or_default(),
+        capture: None,
+        exit_after_ms,
+        actions,
+    })
+}
+
+fn parse_arguments() -> Arguments {
+    try_parse_arguments_fast(std::env::args_os()).unwrap_or_else(Arguments::parse)
+}
+
 fn main() -> std::process::ExitCode {
     startup_mark("main_enter");
     #[cfg(all(feature = "kindle", target_os = "linux"))]
@@ -290,7 +394,7 @@ fn main() -> std::process::ExitCode {
             libc::setpriority(libc::PRIO_PROCESS, 0, 15);
         }
     }
-    let arguments = Arguments::parse();
+    let arguments = parse_arguments();
     #[cfg(all(
         feature = "kindle",
         feature = "startup-orientation-reuse",
@@ -407,6 +511,85 @@ mod native_portrait_probe_tests {
             .unwrap()
             .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod fast_cli_parser_tests {
+    use super::*;
+
+    #[test]
+    fn fast_parser_matches_clap_for_routine_kindle_launches() {
+        let cases: &[&[&str]] = &[
+            &["weread"],
+            &["weread", "--kindle"],
+            &["weread", "--kindle", "--device", "scribe"],
+            &[
+                "weread",
+                "--kindle",
+                "--device=scribe",
+                "--data-dir=/mnt/us/extensions/weread/data",
+            ],
+            &[
+                "weread",
+                "--kindle",
+                "--device",
+                "pw6",
+                "--data-dir",
+                "/tmp/weread-data",
+                "--offline",
+                "--demo",
+                "--screen",
+                "library",
+                "--actions",
+                "/tmp/actions.json",
+                "--exit-after-ms",
+                "2500",
+            ],
+            &[
+                "weread",
+                "--device=pw5",
+                "--screen=",
+                "--exit-after-ms=0",
+                "--actions=/tmp/a.json",
+            ],
+            &["weread", "--device", "scribe2025", "--screen=reader"],
+        ];
+
+        for &argv in cases {
+            let fast = try_parse_arguments_fast(argv)
+                .unwrap_or_else(|| panic!("expected fast parser to accept {argv:?}"));
+            let clap_parsed = Arguments::try_parse_from(argv)
+                .unwrap_or_else(|e| panic!("expected clap to accept {argv:?}: {e}"));
+            assert_eq!(fast, clap_parsed, "mismatch for argv {argv:?}");
+        }
+    }
+
+    #[test]
+    fn fast_parser_falls_back_to_clap_for_complex_or_invalid_flags() {
+        let fallback_cases: &[&[&str]] = &[
+            &["weread", "--help"],
+            &["weread", "--version"],
+            &["weread", "--capture", "/tmp/out.png"],
+            &["weread", "--kindle", "--probe-native-portrait-framebuffer"],
+            &["weread", "--startup-draw-trace-policy"],
+            &["weread", "--unknown-flag"],
+            &["weread", "--kindle", "--kindle"],
+            &["weread", "--device", "pw6", "--device", "scribe"],
+            &["weread", "--device", "unknown-device"],
+            &["weread", "--screen", "nonexistent"],
+            &["weread", "--exit-after-ms", "not-a-number"],
+            &["weread", "--data-dir"],
+            &["weread", "--data-dir", "--offline"],
+            &["weread", "--kindle=true"],
+        ];
+
+        for &argv in fallback_cases {
+            assert!(
+                try_parse_arguments_fast(argv).is_none(),
+                "expected fast parser to fall back to clap for {argv:?}"
+            );
+        }
     }
 }
 

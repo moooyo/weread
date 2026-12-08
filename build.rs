@@ -107,7 +107,7 @@ fn prepare_bundled_fonts(output: &Path) {
         if cold_deferred {
             writeln!(
                 declarations,
-                "#[cfg_attr(target_os = \"linux\", unsafe(link_section = \".cold_deferred_rodata\"))]"
+                "#[cfg_attr(target_os = \"linux\", unsafe(link_section = \".rodata.cold_deferred\"))]"
             )
             .unwrap();
         }
