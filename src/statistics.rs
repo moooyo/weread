@@ -10,6 +10,10 @@ use serde_json::Value;
 #[path = "statistics_remote_projection_tests.rs"]
 mod remote_projection_tests;
 
+#[cfg(test)]
+#[path = "statistics_year_budget_tests.rs"]
+mod year_budget_tests;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocalStatisticsLimitKind {
     DaySteps,

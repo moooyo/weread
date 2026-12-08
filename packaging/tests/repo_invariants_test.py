@@ -31,7 +31,6 @@ def create_minimal_valid_repo(root: Path) -> None:
     png_bytes = b"\x89PNG\r\n\x1a\nfixture"
     b64 = base64.b64encode(png_bytes).decode("ascii")
     write_file(root, "Cargo.toml", '[package]\nname = "weread"\nversion = "0.2.0"\n')
-    write_file(root, "ui/crate/Cargo.toml", '[package]\nname = "weread-ui"\n[dependencies]\nslint = "=1.17.1"\n')
     write_file(root, "src/domain.rs", "/// Domain models.\npub struct Book;\n")
     write_file(
         root,
@@ -41,7 +40,6 @@ def create_minimal_valid_repo(root: Path) -> None:
     write_file(root, "src/reader.rs", "pub struct Reader;\n")
     write_file(root, "src/article.rs", "pub struct Article;\n")
     write_file(root, "src/preferences.rs", "pub struct Preferences;\n")
-    write_file(root, "src/platform/mod.rs", "pub struct Platform;\n")
     write_file(root, "src/source/mod.rs", "use reqwest::Client;\npub struct Source(Client);\n")
     write_file(root, "assets/branding/weread-cover-thumbnail.png", png_bytes)
     write_file(
@@ -70,13 +68,13 @@ class RepoInvariantsTest(unittest.TestCase):
             errors = invariants.check_architecture_boundaries(root)
             self.assertTrue(any("src/domain.rs" in err for err in errors))
 
-    def test_detects_ui_crate_forbidden_dependency(self) -> None:
+    def test_detects_slint_dependency_reintroduction(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             create_minimal_valid_repo(root)
-            write_file(root, "ui/crate/Cargo.toml", "[dependencies]\nreqwest = \"0.12\"\n")
-            errors = invariants.check_architecture_boundaries(root)
-            self.assertTrue(any("ui/crate/Cargo.toml" in err for err in errors))
+            write_file(root, "Cargo.toml", '[dependencies]\nslint = "=1.17.1"\n')
+            errors = invariants.check_dependency_and_license_policy(root)
+            self.assertTrue(any("slint" in err for err in errors))
 
     def test_detects_serde_alias_and_alter_table(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

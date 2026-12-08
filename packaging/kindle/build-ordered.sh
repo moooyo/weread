@@ -8,13 +8,13 @@
 set -euo pipefail
 
 WORK_DIR="${1:-/work}"
-FEATURES="${WEREAD_KINDLE_FEATURES:-kindle,bundled-font-preflight,startup-orientation-reconcile}"
+FEATURES="${WEREAD_KINDLE_FEATURES:-kindle}"
 TARGET="armv7-unknown-linux-musleabihf"
 
 KINDLE_WORK_DIR="${WORK_DIR}" \
 KINDLE_TARGET="${TARGET}" \
 KINDLE_APP_FEATURES="${FEATURES}" \
-KINDLE_ORDER_SCRIPT="${WORK_DIR}/packaging/kindle/generate-symbol-order.py" \
+KINDLE_ORDER_PROFILE="${WORK_DIR}/packaging/kindle/symbol-order-profile.json" \
     bash "${WORK_DIR}/third_party/kindle-dev-kit/linker/build-ordered.sh" "${WORK_DIR}"
 
 zig cc -target arm-linux-gnueabihf.2.17 -std=c11 -Wall -Wextra -Werror -O2 -s \

@@ -18,6 +18,8 @@ LAYER_FORBIDDEN_IMPORTS: dict[str, tuple[str, ...]] = {
         r"\breqwest\b",
         r"\brusqlite\b",
         r"\bslint\b",
+        r"\bkindle_eink_ui\b",
+        r"\bcrate::eink_ui\b",
         r"\bcrate::platform\b",
         r"\bcrate::source\b",
         r"\bcrate::store\b",
@@ -28,6 +30,8 @@ LAYER_FORBIDDEN_IMPORTS: dict[str, tuple[str, ...]] = {
     "src/store.rs": (
         r"\breqwest\b",
         r"\bslint\b",
+        r"\bkindle_eink_ui\b",
+        r"\bcrate::eink_ui\b",
         r"\bcrate::platform\b",
         r"\bcrate::source\b",
         r"\bcrate::app\b",
@@ -38,6 +42,8 @@ LAYER_FORBIDDEN_IMPORTS: dict[str, tuple[str, ...]] = {
         r"\breqwest\b",
         r"\brusqlite\b",
         r"\bslint\b",
+        r"\bkindle_eink_ui\b",
+        r"\bcrate::eink_ui\b",
         r"\bcrate::platform\b",
         r"\bcrate::source\b",
         r"\bcrate::store\b",
@@ -46,6 +52,8 @@ LAYER_FORBIDDEN_IMPORTS: dict[str, tuple[str, ...]] = {
         r"\breqwest\b",
         r"\brusqlite\b",
         r"\bslint\b",
+        r"\bkindle_eink_ui\b",
+        r"\bcrate::eink_ui\b",
         r"\bcrate::platform\b",
         r"\bcrate::source\b",
         r"\bcrate::store\b",
@@ -54,6 +62,8 @@ LAYER_FORBIDDEN_IMPORTS: dict[str, tuple[str, ...]] = {
         r"\breqwest\b",
         r"\brusqlite\b",
         r"\bslint\b",
+        r"\bkindle_eink_ui\b",
+        r"\bcrate::eink_ui\b",
         r"\bcrate::platform\b",
         r"\bcrate::source\b",
         r"\bcrate::store\b",
@@ -61,30 +71,23 @@ LAYER_FORBIDDEN_IMPORTS: dict[str, tuple[str, ...]] = {
 }
 
 DIR_FORBIDDEN_IMPORTS: dict[str, tuple[str, ...]] = {
-    "src/platform": (
-        r"\breqwest\b",
-        r"\brusqlite\b",
-        r"\bcrate::source\b",
-        r"\bcrate::store\b",
-    ),
     "src/source": (
         r"\brusqlite\b",
         r"\bslint\b",
+        r"\bkindle_eink_ui\b",
+        r"\bcrate::eink_ui\b",
         r"\bcrate::platform\b",
         r"\bcrate::store\b",
         r"\bcrate::app\b",
     ),
 }
 
-UI_FORBIDDEN_CRATES = (
-    "reqwest",
-    "rusqlite",
-    "slint-backend-kindle",
-    "kindle-hw",
-    "tokio",
-)
-
 ROOT_FORBIDDEN_CRATES = (
+    "slint",
+    "slint-backend-kindle",
+    "i-slint-core",
+    "i-slint-renderer-software",
+    "weread-ui",
     "aws-sdk-s3",
     "rusoto",
     "object_store",
@@ -200,15 +203,6 @@ def check_architecture_boundaries(repo_root: Path) -> list[str]:
             for pat in patterns:
                 if re.search(pat, prod):
                     errors.append(f"architecture boundary violation in {rel}: matched {pat}")
-
-    ui_cargo = repo_root / "ui/crate/Cargo.toml"
-    if ui_cargo.is_file():
-        ui_text = ui_cargo.read_text(encoding="utf-8")
-        for crate in UI_FORBIDDEN_CRATES:
-            if re.search(rf"(?m)^\s*{re.escape(crate)}\s*=", ui_text):
-                errors.append(f"ui/crate/Cargo.toml must not depend on {crate}")
-    else:
-        errors.append("missing ui/crate/Cargo.toml")
 
     return errors
 

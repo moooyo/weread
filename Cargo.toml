@@ -3,50 +3,32 @@ name = "weread"
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.92"
-description = "Independent e-ink reading client with a Rust application core and Slint interface"
+description = "Independent e-ink reading client with a Rust application core and native kindle-eink-ui interface"
 publish = false
 
 [workspace]
-members = ["ui/crate"]
-default-members = ["."]
 exclude = [
     "third_party/kindle-dev-kit",
 ]
 resolver = "3"
 
 [features]
-default = ["desktop"]
-slint-ui = ["dep:slint", "dep:weread-ui"]
-desktop = ["slint-ui", "slint/backend-winit", "slint/renderer-software"]
-kindle = ["slint-ui", "dep:slint-backend-kindle", "slint-backend-kindle?/static-default-font", "kindle-imaging/c-neon", "weread-ui/kindle"]
-eink-native = ["dep:kindle-eink-ui", "kindle-imaging/c-neon"]
-trial-library-frame = []
-bundled-font-preflight = ["dep:anyhow", "dep:owned_ttf_parser", "dep:sha2"]
-startup-orientation-reuse = ["slint-backend-kindle?/startup-orientation-reuse"]
-startup-orientation-reconcile = ["startup-orientation-reuse", "slint-backend-kindle?/startup-orientation-reconcile"]
-startup-draw-diagnostics = ["slint-backend-kindle?/startup-draw-diagnostics"]
+default = []
+kindle = ["kindle-imaging/c-neon"]
 
 [[bin]]
 name = "weread"
 path = "src/main.rs"
-required-features = ["slint-ui"]
-
-[[bin]]
-name = "weread-eink"
-path = "src/bin/weread_eink.rs"
-required-features = ["eink-native"]
 
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
-clap = { version = "4", features = ["derive"] }
 flate2 = "1"
-owned_ttf_parser = "0.25"
 hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 kindle-diag = { path = "third_party/kindle-dev-kit/crates/kindle-diag" }
-kindle-eink-ui = { path = "third_party/kindle-dev-kit/crates/kindle-eink-ui", optional = true }
+kindle-eink-ui = { path = "third_party/kindle-dev-kit/crates/kindle-eink-ui" }
 kindle-fonts = { path = "third_party/kindle-dev-kit/crates/kindle-fonts" }
 kindle-hot-pages = { path = "third_party/kindle-dev-kit/crates/kindle-hot-pages" }
 kindle-hw = { path = "third_party/kindle-dev-kit/crates/kindle-hw" }
@@ -55,6 +37,7 @@ kindle-ime = { path = "third_party/kindle-dev-kit/crates/kindle-ime" }
 kindle-text-layout = { path = "third_party/kindle-dev-kit/crates/kindle-text-layout" }
 libc = "0.2"
 md5 = "0.7"
+owned_ttf_parser = "0.25"
 qrcode = { version = "0.14", default-features = false }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip", "deflate"] }
 roxmltree = "0.21"
@@ -63,49 +46,27 @@ scraper = "0.24"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-slint = { version = "=1.17.1", default-features = false, features = ["std", "compat-1-2", "renderer-software", "unstable-fontique-010"], optional = true }
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs"] }
 url = "2"
-weread-ui = { path = "ui/crate", optional = true }
 zip = { version = "=4.6.1", path = "third_party/kindle-dev-kit/vendor/zip", default-features = false, features = ["deflate"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-slint-backend-kindle = { path = "third_party/kindle-dev-kit/crates/slint-backend-kindle", default-features = false, optional = true }
-
 [build-dependencies]
-anyhow = { version = "1", optional = true }
 flate2 = "1"
 kindle-fonts = { path = "third_party/kindle-dev-kit/crates/kindle-fonts" }
-owned_ttf_parser = { version = "0.25", optional = true }
-serde_json = "1"
-sha2 = { version = "0.10", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
-swash = { version = "=0.2.10", default-features = false }
-skrifa = { version = "=0.42.1", default-features = false }
 
 [profile.release]
 opt-level = "z"
 lto = "fat"
 codegen-units = 1
 strip = true
+panic = "abort"
 
-# Keep hot software-rendering and image-decoding crates at full -O3 while
-# shrinking cold application code to minimize cold-start ELF page faults.
-[profile.release.package.i-slint-renderer-software]
-opt-level = 3
-
-[profile.release.package.swash]
-opt-level = 3
-
-[profile.release.package.zeno]
-opt-level = 3
-
-[profile.release.package.slint-backend-kindle]
-opt-level = 3
-
+# Keep hot native E-ink rendering, layout, SQLite, and image-decoding crates at full -O3
+# while shrinking cold application code to minimize cold-start ELF page faults.
 [profile.release.package.kindle-eink-ui]
 opt-level = 3
 
@@ -115,13 +76,7 @@ opt-level = 3
 [profile.release.package.kindle-imaging]
 opt-level = 3
 
-[profile.release.package.i-slint-core]
-opt-level = 2
-
-[profile.release.package.parley]
-opt-level = 3
-
-[profile.release.package.harfrust]
+[profile.release.package.kindle-text-layout]
 opt-level = 3
 
 [profile.release.package.skrifa]
@@ -130,25 +85,10 @@ opt-level = "z"
 [profile.release.package.read-fonts]
 opt-level = "z"
 
-[profile.release.package.fontique]
-opt-level = 3
-
-[profile.release.package.icu_properties]
-opt-level = 3
-
-[profile.release.package.icu_normalizer]
-opt-level = 3
-
-[profile.release.package.icu_segmenter]
-opt-level = 3
-
 [profile.release.package.libsqlite3-sys]
 opt-level = 3
 
 [profile.release.package.serde_json]
-opt-level = 3
-
-[profile.release.package.kindle-text-layout]
 opt-level = 3
 
 [profile.release.package.image]
@@ -180,28 +120,17 @@ opt-level = 3
 
 # Parallel ThinLTO profile for fast day-to-day UI/feature iteration
 # (`cargo build --profile release-fast`, outputs under `target/<triple>/release-fast/`).
-# Keeping `codegen-units = 1` avoids the ~20% `.text` bloat and hot-kernel regressions of
-# `codegen-units = 16` while still parallelizing ThinLTO across dependency crates.
 # Keep `--release` (fat LTO, codegen-units = 1) for cold-start benchmarks and official bundles.
 [profile.release-fast]
 inherits = "release"
 lto = "thin"
 codegen-units = 1
 
-# Skip heavy LLVM optimization on the generated Slint UI glue crate during day-to-day
-# iteration while keeping hot software-rendering/imaging crates at `opt-level = 3`.
-[profile.release-fast.package.weread-ui]
-opt-level = 0
-
 [profile.dev]
 debug = 0
 incremental = true
 
 [patch.crates-io]
-i-slint-core = { path = "third_party/kindle-dev-kit/vendor/i-slint-core" }
-i-slint-renderer-software = { path = "third_party/kindle-dev-kit/vendor/i-slint-renderer-software" }
 image-webp = { path = "third_party/kindle-dev-kit/vendor/image-webp" }
 png = { path = "third_party/kindle-dev-kit/vendor/png" }
-swash = { path = "third_party/kindle-dev-kit/vendor/swash" }
-zeno = { path = "third_party/kindle-dev-kit/vendor/zeno" }
 zune-jpeg = { path = "third_party/kindle-dev-kit/vendor/zune-jpeg" }

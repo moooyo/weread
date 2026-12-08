@@ -2,6 +2,6 @@
 jobs = 12
 
 # Supported Kindle targets (KSC / KPW6) use Cortex-A53/A55 SoCs with ARMv7 NEON;
-# enable NEON vectorization for Slint software rendering, swash/zeno, and codecs.
+# enable NEON vectorization for native E-ink rendering and image codecs.
 [target.armv7-unknown-linux-musleabihf]
 rustflags = ["-C", "target-feature=+neon"]

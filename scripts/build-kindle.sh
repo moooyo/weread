@@ -60,33 +60,26 @@ ZIG_BIN=$(kindle_find_zig)
 export CARGO_TARGET_DIR CARGO_BUILD_JOBS
 cd "$REPO_ROOT"
 RODATA_BUCKETS_LD=$REPO_ROOT/third_party/kindle-dev-kit/linker/kindle-rodata-buckets.ld
-WEREAD_EINK_NATIVE=${WEREAD_EINK_NATIVE:-0}
-if [ "$WEREAD_EINK_NATIVE" = "1" ]; then
-    APP_BIN_NAME="weread-eink"
-    WEREAD_KINDLE_FEATURES=${WEREAD_KINDLE_FEATURES:-eink-native}
-    USE_SYMBOL_ORDERING=0
-    CARGO_EXTRA_ARGS="--bin weread-eink"
-else
-    APP_BIN_NAME="weread"
-    WEREAD_KINDLE_FEATURES=${WEREAD_KINDLE_FEATURES:-kindle,bundled-font-preflight,startup-orientation-reconcile}
-    if [ -z "${WEREAD_SYMBOL_ORDERING+x}" ]; then
-        if [ "$CARGO_PROFILE" = "release-fast" ]; then
-            WEREAD_SYMBOL_ORDERING=0
-        else
-            WEREAD_SYMBOL_ORDERING=1
-        fi
+APP_BIN_NAME="weread"
+WEREAD_KINDLE_FEATURES=${WEREAD_KINDLE_FEATURES:-kindle}
+if [ -z "${WEREAD_SYMBOL_ORDERING+x}" ]; then
+    if [ "$CARGO_PROFILE" = "release-fast" ]; then
+        WEREAD_SYMBOL_ORDERING=0
+    else
+        WEREAD_SYMBOL_ORDERING=1
     fi
-    RUST_SYSROOT=$(rustc --print sysroot)
-    HAS_RUST_LLD=0
-    if command -v rust-lld >/dev/null 2>&1 || [ -n "$(find "$RUST_SYSROOT/lib/rustlib" -name rust-lld 2>/dev/null | head -n 1)" ]; then
-        HAS_RUST_LLD=1
-    fi
-    USE_SYMBOL_ORDERING=0
-    if [ "$WEREAD_SYMBOL_ORDERING" = "1" ] && [ "$HAS_RUST_LLD" = "1" ] && command -v python3 >/dev/null 2>&1; then
-        USE_SYMBOL_ORDERING=1
-    fi
-    CARGO_EXTRA_ARGS="--bin weread"
 fi
+RUST_SYSROOT=$(rustc --print sysroot)
+HAS_RUST_LLD=0
+if command -v rust-lld >/dev/null 2>&1 || [ -n "$(find "$RUST_SYSROOT/lib/rustlib" -name rust-lld 2>/dev/null | head -n 1)" ]; then
+    HAS_RUST_LLD=1
+fi
+USE_SYMBOL_ORDERING=0
+if [ "$WEREAD_SYMBOL_ORDERING" = "1" ] && [ "$HAS_RUST_LLD" = "1" ] && command -v python3 >/dev/null 2>&1; then
+    USE_SYMBOL_ORDERING=1
+fi
+CARGO_EXTRA_ARGS="--bin weread"
+
 PATH="$(dirname "$ZIG_BIN"):$PATH" \
 KINDLE_WORK_DIR="$REPO_ROOT" \
 KINDLE_TARGET="$TARGET" \
@@ -96,8 +89,7 @@ CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
 KINDLE_CARGO_OFFLINE="${KINDLE_CARGO_OFFLINE:-0}" \
 KINDLE_CARGO_EXTRA_ARGS="$CARGO_EXTRA_ARGS" \
 KINDLE_SYMBOL_ORDERING="$USE_SYMBOL_ORDERING" \
-KINDLE_ORDER_SCRIPT="$REPO_ROOT/packaging/kindle/generate-symbol-order.py" \
-KINDLE_TRACE_SYMBOLS="$REPO_ROOT/packaging/kindle/startup-trace-symbols.txt" \
+KINDLE_ORDER_PROFILE="$REPO_ROOT/packaging/kindle/symbol-order-profile.json" \
 KINDLE_RODATA_SCRIPT="$RODATA_BUCKETS_LD" \
     sh "$REPO_ROOT/third_party/kindle-dev-kit/linker/build-ordered.sh" "$REPO_ROOT"
 # The existing Kindle X11 runtime stays in an independent glibc process.
@@ -145,9 +137,16 @@ fi
     "$REPO_ROOT/third_party/kindle-dev-kit/c/native_query/kindle_startup_snapshot.c" \
     -o "$PROFILE_DIR/weread-launcher"
 
-mkdir -p "$STAGED_APP/config" "$STAGED_APP/licenses/fonts" "$STAGED_APP/licenses/pinyin" "$STAGED_APP/licenses/backend" "$STAGED_APP/licenses/zip" "$STAGED_APP/licenses/core" "$STAGED_APP/licenses/renderer" "$STAGED_APP/licenses/swash" "$STAGED_APP/licenses/zeno" "$STAGED_APP/licenses/kindle-dev-kit" "$STAGING_ROOT/documents"
-# Remove the retired helper if this build reuses an older staging directory.
-rm -f -- "$STAGED_APP/weread-wifi-helper"
+mkdir -p "$STAGED_APP/config" "$STAGED_APP/licenses/fonts" "$STAGED_APP/licenses/pinyin" "$STAGED_APP/licenses/zip" "$STAGED_APP/licenses/kindle-dev-kit" "$STAGING_ROOT/documents"
+# Remove retired helpers or stale Slint license directories if reusing an older staging tree.
+rm -rf -- \
+    "$STAGED_APP/weread-wifi-helper" \
+    "$STAGED_APP/weread-eink" \
+    "$STAGED_APP/licenses/backend" \
+    "$STAGED_APP/licenses/core" \
+    "$STAGED_APP/licenses/renderer" \
+    "$STAGED_APP/licenses/swash" \
+    "$STAGED_APP/licenses/zeno"
 kindle_stage_binary "$PROFILE_DIR/$APP_BIN_NAME" "$STAGED_APP/$APP_BIN_NAME"
 kindle_stage_binary "$PROFILE_DIR/weread-launcher" "$STAGED_APP/weread-launcher"
 kindle_stage_binary "$PROFILE_DIR/weread-frame-guard" "$STAGED_APP/weread-frame-guard"
@@ -174,26 +173,12 @@ for notice in "$REPO_ROOT/assets/pinyin/"*; do
             ;;
     esac
 done
-for notice in LICENSE-MIT LICENSE-APACHE UPSTREAM_REVISION PATCHES.md; do
-    install -m 644 "$REPO_ROOT/third_party/kindle-dev-kit/crates/slint-backend-kindle/$notice" "$STAGED_APP/licenses/backend/$notice"
-done
 for notice in LICENSE UPSTREAM_REVISION PATCHES.md; do
     install -m 644 "$REPO_ROOT/third_party/kindle-dev-kit/vendor/zip/$notice" "$STAGED_APP/licenses/zip/$notice"
 done
-for notice in NOTICE.md UPSTREAM_REVISION PATCHES.md SOURCE_PROVENANCE.json; do
-    install -m 644 "$REPO_ROOT/third_party/kindle-dev-kit/vendor/i-slint-core/$notice" "$STAGED_APP/licenses/core/$notice"
-done
-for notice in NOTICE.md UPSTREAM_REVISION PATCHES.md; do
-    install -m 644 "$REPO_ROOT/third_party/kindle-dev-kit/vendor/i-slint-renderer-software/$notice" "$STAGED_APP/licenses/renderer/$notice"
-done
-for notice in LICENSE-MIT LICENSE-APACHE UPSTREAM_REVISION PATCHES.md SOURCE_PROVENANCE.json; do
-    install -m 644 "$REPO_ROOT/third_party/kindle-dev-kit/vendor/swash/$notice" "$STAGED_APP/licenses/swash/$notice"
-done
-for notice in LICENSE-MIT LICENSE-APACHE UPSTREAM_REVISION PATCHES.md SOURCE_PROVENANCE.json; do
-    install -m 644 "$REPO_ROOT/third_party/kindle-dev-kit/vendor/zeno/$notice" "$STAGED_APP/licenses/zeno/$notice"
-done
 kindle_stage_notices "$REPO_ROOT/third_party/kindle-dev-kit" "$STAGED_APP/licenses/kindle-dev-kit"
-# Fonts, icons, dictionary and interface strings are embedded in the binary.
+# Startup subset font, dictionary, and interface strings are embedded in the binary;
+# full Noto CJK fonts are discovered via SharedAssetStore (/var/local/kindle-shared).
 # Runtime account files and content directories are never package inputs.
 
 if [ "$CARGO_PROFILE" = "release" ]; then

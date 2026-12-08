@@ -1,5 +1,5 @@
 //! Shared-store font discovery and `MADV_RANDOM` memory-mapped font loading
-//! for the zero-Slint `weread-eink` native frontend.
+//! for the zero-Slint `weread` native frontend.
 
 use std::fs;
 use std::path::{Path, PathBuf};

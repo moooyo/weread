@@ -1,3 +1,3 @@
 # weread
 
-Independent Rust and Slint reading client for jailbroken Kindle devices.
+Independent Rust and native `kindle-eink-ui` reading client for jailbroken Kindle devices.

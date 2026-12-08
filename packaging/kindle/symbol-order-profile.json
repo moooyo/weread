@@ -1,0 +1,24 @@
+{
+  "app_boot_prefixes": [
+    "weread::main",
+    "weread::eink_ui::",
+    "kindle_eink_ui::",
+    "kindle_hw::",
+    "kindle_fonts::"
+  ],
+  "app_shaping_prefixes": [
+    "kindle_text_layout::",
+    "skrifa::",
+    "read_fonts::",
+    "weread::reader::",
+    "weread::i18n",
+    "sha2::",
+    "chrono::"
+  ],
+  "app_store_prefixes": [
+    "weread::store",
+    "weread::demo",
+    "weread::preferences",
+    "weread::session"
+  ]
+}

@@ -1,6 +1,6 @@
-//! Zero-Slint native Kindle E-ink frontend (`weread-eink`) built directly on
-//! `kindle-eink-ui`, `kindle_fonts::SharedAssetStore`, and `weread`'s Slint-free
-//! core modules (`domain`, `store`, `demo`, `preferences`, `statistics`,
+//! Zero-Slint native Kindle E-ink frontend (`weread`) built directly on
+//! `kindle-eink-ui`, `kindle_fonts::SharedAssetStore`, and `weread`'s core
+//! modules (`domain`, `store`, `demo`, `preferences`, `statistics`,
 //! `importer`, `session`, `cache`).
 
 pub mod covers;

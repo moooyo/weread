@@ -61,35 +61,22 @@ class KindleBuildTests(unittest.TestCase):
             profile_flag = flags.index("--profile")
             self.assertEqual(flags[profile_flag + 1], "release")
             del flags[profile_flag : profile_flag + 2]
+        if "--bin" in flags:
+            bin_flag = flags.index("--bin")
+            self.assertEqual(flags[bin_flag + 1], "weread")
+            del flags[bin_flag : bin_flag + 2]
         target_flag = flags.index("--target")
         self.assertEqual(flags[target_flag + 1], TARGET)
         flags[target_flag] = "--filter-platform"
         metadata = json.loads(subprocess.check_output(
-            ["cargo", "metadata", "--format-version=1", *flags], cwd=ROOT,
+            ["cargo", "metadata", "--format-version=1", "--offline", *flags], cwd=ROOT,
         ))
         nodes = {node["id"]: node["features"] for node in metadata["resolve"]["nodes"]}
-        for name, expected in (
-            (
-                "weread",
-                {
-                    "kindle",
-                    "bundled-font-preflight",
-                    "startup-orientation-reuse",
-                    "startup-orientation-reconcile",
-                },
-            ),
-            (
-                "slint-backend-kindle",
-                {
-                    "static-default-font",
-                    "startup-orientation-reuse",
-                    "startup-orientation-reconcile",
-                },
-            ),
-        ):
-            with self.subTest(package=name):
-                package_id, = (entry["id"] for entry in metadata["packages"] if entry["name"] == name)
-                self.assertCountEqual(nodes[package_id], expected)
+        package_names = {entry["name"] for entry in metadata["packages"]}
+        for forbidden in ("slint", "slint-backend-kindle", "i-slint-core", "weread-ui"):
+            self.assertNotIn(forbidden, package_names)
+        weread_id, = (entry["id"] for entry in metadata["packages"] if entry["name"] == "weread")
+        self.assertCountEqual(nodes[weread_id], {"kindle"})
 
 
 if __name__ == "__main__":
