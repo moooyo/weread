@@ -10,6 +10,17 @@ WEREAD_HOME=${WEREAD_HOME:-/mnt/us/weread}
 DISPLAY=${DISPLAY:-:0.0}
 export DISPLAY
 APP_DIR=$WEREAD_HOME/app
+if [ "${WEREAD_LAUNCHER_MODE:-native}" != "shell" ] && [ -x "$APP_DIR/weread-launcher" ] && [ ! -L "$APP_DIR/weread-launcher" ]; then
+    export WEREAD_HOME
+    if [ "$#" -eq 0 ]; then
+        exec "$APP_DIR/weread-launcher" --detached
+    fi
+    case "${1:-}" in
+        --library|--library-catalog-worker|--detached)
+            exec "$APP_DIR/weread-launcher" "$@"
+            ;;
+    esac
+fi
 DATA_DIR=$WEREAD_HOME/data
 APP_CACHE_DIR=${WEREAD_CACHE_DIR:-/var/local/weread-app-cache}
 APP_CACHED_EXE=$APP_CACHE_DIR/weread

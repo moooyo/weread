@@ -389,7 +389,7 @@ fn parse_arguments() -> Arguments {
 fn main() -> std::process::ExitCode {
     startup_mark("main_enter");
     #[cfg(all(feature = "kindle", target_os = "linux"))]
-    if std::env::var("WEREAD_DISPLAY_READY_WAIT").ok().as_deref() == Some("1") {
+    if std::env::var(kindle_hw::supervisor_protocol::ENV_SUP_WAIT_DISPLAY).ok().as_deref() == Some("1") {
         // Yield CPU to launch.sh, frame_guard, Xorg/awesome, and statusbar while
         // overlapping read-only pre-display initialization on dual-core Kindles.
         // Priority is restored to 0 as soon as display ownership is granted.

@@ -50,8 +50,10 @@ impl NativeControl {
             native_viewport.1,
             experimental_display.as_deref().unwrap_or("nominal-design"),
         );
-        let deferred_display =
-            std::env::var("WEREAD_DISPLAY_READY_WAIT").ok().as_deref() == Some("1");
+        let deferred_display = std::env::var(kindle_hw::supervisor_protocol::ENV_SUP_WAIT_DISPLAY)
+            .ok()
+            .as_deref()
+            == Some("1");
         let native_output_inverse = if deferred_display {
             None
         } else {
