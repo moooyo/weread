@@ -134,21 +134,36 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--app-rs", required=True, type=Path)
     parser.add_argument("--map", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument(
+        "--trace-symbols",
+        type=Path,
+        help="Optional real-device cold-start canonical symbol trace",
+    )
     args = parser.parse_args(argv)
 
+    trace_set = kit_order.load_trace_symbols(args.trace_symbols) if args.trace_symbols else None
     ordered, stats = kit_order.generate_order_with_stats(
-        args.map, WEREAD_PROFILE, args.app_rs
+        args.map, WEREAD_PROFILE, args.app_rs, trace_symbols=trace_set
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(
         "\n".join(ordered) + ("\n" if ordered else ""), encoding="utf-8"
     )
-    print(
-        f"wrote {stats['symbols']} symbols "
-        f"({stats['hot_bytes'] / (1024 * 1024):.2f} MB / "
-        f"{stats['total_bytes'] / (1024 * 1024):.2f} MB, "
-        f"hot_inners={stats['hot_inners']}) to {args.output}"
-    )
+    if trace_set is not None:
+        print(
+            f"wrote {stats['symbols']} symbols "
+            f"(tier0_trace={stats['trace_symbols']} syms / {stats['trace_bytes'] / (1024 * 1024):.2f} MB, "
+            f"tier1_fallback={stats['fallback_bytes'] / (1024 * 1024):.2f} MB, "
+            f"total={stats['total_bytes'] / (1024 * 1024):.2f} MB, "
+            f"hot_inners={stats['hot_inners']}) to {args.output}"
+        )
+    else:
+        print(
+            f"wrote {stats['symbols']} symbols "
+            f"({stats['hot_bytes'] / (1024 * 1024):.2f} MB / "
+            f"{stats['total_bytes'] / (1024 * 1024):.2f} MB, "
+            f"hot_inners={stats['hot_inners']}) to {args.output}"
+        )
     return 0
 
 
