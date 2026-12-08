@@ -321,6 +321,8 @@
   "small": "小",
   "large": "大",
   "justify": "两端对齐",
+  "print_typography": "印刷级排版",
+  "print_typography_hint": "标点挤压、中西混排间距、行尾悬挂与最优断行",
   "tap_zones": "点击区域",
   "mirrored": "左右互换",
   "swipe_only": "仅滑动翻页",

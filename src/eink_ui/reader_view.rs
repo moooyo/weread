@@ -64,6 +64,9 @@ pub struct ReaderState {
     pub line_height_tenths: u16,
     /// Horizontal reading margin in logical pixels (`16..=72`).
     pub horiz_margin_px: u16,
+    /// Whether print-grade CJK/Latin typography (punctuation compression,
+    /// CJK-Latin spacing, hanging punctuation, optimal line breaks) is enabled.
+    pub print_typography: bool,
     pub last_viewport: (u32, u32),
 }
 
@@ -93,6 +96,7 @@ impl ReaderState {
             font_size_px: if scribe { 24 } else { 20 },
             line_height_tenths: 16,
             horiz_margin_px: if scribe { 44 } else { 24 },
+            print_typography: true,
             last_viewport: (0, 0),
         }
     }
@@ -115,6 +119,7 @@ impl ReaderState {
         let text_w = (theme.logical_width as i32 - 2 * i32::from(h_margin)).max(120) as f32;
         let text_h = (theme.logical_height as i32 - 2 * i32::from(v_margin)).max(120) as f32;
 
+        let print_typography = self.print_typography;
         let config = LayoutConfig {
             width: text_w,
             height: text_h,
@@ -126,7 +131,10 @@ impl ReaderState {
             justify: true,
             prevent_orphans: true,
             letter_spacing_em: 0.0,
-            ..LayoutConfig::default()
+            punctuation_compression: print_typography,
+            cjk_latin_spacing: print_typography,
+            hanging_punctuation: print_typography,
+            optimal_line_break: print_typography,
         };
 
         let body: &str = if self.source.trim().is_empty() {
@@ -279,78 +287,78 @@ pub fn render_reader_screen(
                         Some(Action::ReaderSetSubPanel(ReaderSubPanel::Notes)),
                     );
 
-                    ui.spacer(Size::Fixed(1), Size::Flex(1));
+                    ui.vstack(LayoutStyle::fill_width(), |ui| {
+                        match reader.sub_panel {
+                            ReaderSubPanel::None | ReaderSubPanel::Toc => {}
+                            ReaderSubPanel::Typography => {
+                                render_typography_panel(ui, reader, dark_mode);
+                            }
+                            ReaderSubPanel::Frontlight => {
+                                frontlight_panel(
+                                    ui,
+                                    brightness,
+                                    warmth,
+                                    supports_warmth,
+                                    Action::SetBrightness,
+                                    Action::SetWarmth,
+                                    Action::ApplyFrontlightPreset,
+                                    Some(Action::ReaderSetSubPanel(ReaderSubPanel::None)),
+                                );
+                            }
+                            ReaderSubPanel::RefreshPolicy => {
+                                refresh_policy_panel(
+                                    ui,
+                                    refresh_preset,
+                                    full_refresh_every,
+                                    Action::SetRefreshPreset,
+                                    Action::SetFullRefreshCadence,
+                                    Some(Action::ManualCleanFlash),
+                                    Some(Action::ReaderSetSubPanel(ReaderSubPanel::None)),
+                                );
+                            }
+                            ReaderSubPanel::Notes => {
+                                render_reader_notes_panel(ui, reader);
+                            }
+                        }
 
-                    match reader.sub_panel {
-                        ReaderSubPanel::None | ReaderSubPanel::Toc => {}
-                        ReaderSubPanel::Typography => {
-                            render_typography_panel(ui, reader, dark_mode);
-                        }
-                        ReaderSubPanel::Frontlight => {
-                            frontlight_panel(
-                                ui,
-                                brightness,
-                                warmth,
-                                supports_warmth,
-                                Action::SetBrightness,
-                                Action::SetWarmth,
-                                Action::ApplyFrontlightPreset,
-                                Some(Action::ReaderSetSubPanel(ReaderSubPanel::None)),
-                            );
-                        }
-                        ReaderSubPanel::RefreshPolicy => {
-                            refresh_policy_panel(
-                                ui,
-                                refresh_preset,
-                                full_refresh_every,
-                                Action::SetRefreshPreset,
-                                Action::SetFullRefreshCadence,
-                                Some(Action::ManualCleanFlash),
-                                Some(Action::ReaderSetSubPanel(ReaderSubPanel::None)),
-                            );
-                        }
-                        ReaderSubPanel::Notes => {
-                            render_reader_notes_panel(ui, reader);
-                        }
-                    }
-
-                    reader_toolbar(
-                        ui,
-                        &[
-                            (
-                                IconId::Toc,
-                                "TOC",
-                                reader.sub_panel == ReaderSubPanel::Toc,
-                                Action::ReaderSetSubPanel(ReaderSubPanel::Toc),
-                            ),
-                            (
-                                IconId::Sliders,
-                                "Aa",
-                                reader.sub_panel == ReaderSubPanel::Typography,
-                                Action::ReaderSetSubPanel(ReaderSubPanel::Typography),
-                            ),
-                            (
-                                IconId::Light,
-                                "Light",
-                                reader.sub_panel == ReaderSubPanel::Frontlight,
-                                Action::ReaderSetSubPanel(ReaderSubPanel::Frontlight),
-                            ),
-                            (
-                                IconId::Refresh,
-                                "Refresh",
-                                reader.sub_panel == ReaderSubPanel::RefreshPolicy,
-                                Action::ReaderSetSubPanel(ReaderSubPanel::RefreshPolicy),
-                            ),
-                            (
-                                IconId::Bookmark,
-                                "Notes",
-                                reader.sub_panel == ReaderSubPanel::Notes,
-                                Action::ReaderSetSubPanel(ReaderSubPanel::Notes),
-                            ),
-                        ],
-                        reader.progress_ratio(),
-                        &page_label,
-                    );
+                        reader_toolbar(
+                            ui,
+                            &[
+                                (
+                                    IconId::Toc,
+                                    "TOC",
+                                    reader.sub_panel == ReaderSubPanel::Toc,
+                                    Action::ReaderSetSubPanel(ReaderSubPanel::Toc),
+                                ),
+                                (
+                                    IconId::Sliders,
+                                    "Aa",
+                                    reader.sub_panel == ReaderSubPanel::Typography,
+                                    Action::ReaderSetSubPanel(ReaderSubPanel::Typography),
+                                ),
+                                (
+                                    IconId::Light,
+                                    "Light",
+                                    reader.sub_panel == ReaderSubPanel::Frontlight,
+                                    Action::ReaderSetSubPanel(ReaderSubPanel::Frontlight),
+                                ),
+                                (
+                                    IconId::Refresh,
+                                    "Refresh",
+                                    reader.sub_panel == ReaderSubPanel::RefreshPolicy,
+                                    Action::ReaderSetSubPanel(ReaderSubPanel::RefreshPolicy),
+                                ),
+                                (
+                                    IconId::Bookmark,
+                                    "Notes",
+                                    reader.sub_panel == ReaderSubPanel::Notes,
+                                    Action::ReaderSetSubPanel(ReaderSubPanel::Notes),
+                                ),
+                            ],
+                            reader.progress_ratio(),
+                            &page_label,
+                        );
+                    });
                 },
             );
         }
@@ -486,6 +494,14 @@ fn render_typography_panel(ui: &mut Ui<'_, Action>, reader: &ReaderState, dark_m
                 8,
                 Some(&margin_label),
                 |v| Action::ReaderSetMargin(v.clamp(16, 64) as u16),
+            );
+
+            toggle_row(
+                ui,
+                "Print Typography",
+                Some("Punctuation squeeze, CJK-Latin spacing & hanging"),
+                reader.print_typography,
+                Action::ReaderTogglePrintTypography,
             );
 
             toggle_row(

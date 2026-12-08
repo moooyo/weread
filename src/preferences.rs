@@ -148,6 +148,10 @@ impl Default for AppPreferences {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Reading typography is separate from article typography and uses logical dp.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReaderPreferences {
@@ -159,6 +163,8 @@ pub struct ReaderPreferences {
     pub indent: u32,
     pub gap: u32,
     pub justify: bool,
+    #[serde(default = "default_true")]
+    pub print_typography: bool,
     pub tap_mode: String,
     pub refresh_interval: u32,
     pub book_only: bool,
@@ -175,6 +181,7 @@ impl Default for ReaderPreferences {
             indent: 2,
             gap: 0,
             justify: true,
+            print_typography: true,
             tap_mode: "default".into(),
             refresh_interval: 6,
             book_only: true,
@@ -235,6 +242,7 @@ impl AppPreferences {
             "wifi_idle" => &mut self.wifi_idle,
             "sleep_cover" => &mut self.sleep_cover,
             "reader_justify" | "justify" => &mut self.reader.justify,
+            "reader_print_typography" | "print_typography" => &mut self.reader.print_typography,
             "reader_book_only" | "book_only" => &mut self.reader.book_only,
             _ => return false,
         };
@@ -406,6 +414,9 @@ impl AppPreferences {
             "reader_indent" | "indent" => self.reader.indent.to_string(),
             "reader_gap" | "gap" => self.reader.gap.to_string(),
             "reader_justify" | "justify" => self.reader.justify.to_string(),
+            "reader_print_typography" | "print_typography" => {
+                self.reader.print_typography.to_string()
+            }
             "reader_tap_mode" | "tap_mode" => self.reader.tap_mode.clone(),
             "reader_refresh_interval" | "refresh_interval" => {
                 self.reader.refresh_interval.to_string()
@@ -706,6 +717,37 @@ mod tests {
         preferences.apply_toggle("report_time");
         assert!(!preferences.apply_toggle("report_reader_only"));
         assert!(preferences.report_reader_only);
+    }
+
+    #[test]
+    fn print_typography_defaults_on_and_survives_storage_and_missing_field_deserialization() {
+        assert!(AppPreferences::default().reader.print_typography);
+        for scribe in [false, true] {
+            assert!(AppPreferences::for_device(scribe).reader.print_typography);
+        }
+
+        // Existing persisted snapshots without reader.print_typography default to true.
+        let mut snapshot = serde_json::to_value(AppPreferences::default()).unwrap();
+        snapshot["reader"]
+            .as_object_mut()
+            .unwrap()
+            .remove("print_typography");
+        let restored: AppPreferences = serde_json::from_value(snapshot).unwrap();
+        assert!(restored.reader.print_typography);
+
+        let mut preferences = AppPreferences::for_device(true);
+        for expected in [false, true] {
+            assert!(preferences.apply_toggle("print_typography"));
+            assert_eq!(preferences.reader.print_typography, expected);
+            assert_eq!(preferences.value("print_typography"), expected.to_string());
+            assert_eq!(
+                preferences.value("reader_print_typography"),
+                expected.to_string()
+            );
+            let stored = serde_json::to_string(&preferences).unwrap();
+            preferences = serde_json::from_str(&stored).unwrap();
+            assert_eq!(preferences.reader.print_typography, expected);
+        }
     }
 
     #[test]

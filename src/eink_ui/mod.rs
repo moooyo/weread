@@ -200,6 +200,7 @@ pub enum Action {
     ReaderSetFontSize(u16),
     ReaderSetLineHeight(u16),
     ReaderSetMargin(u16),
+    ReaderTogglePrintTypography,
 
     // Frontlight & Refresh Policy
     SetBrightness(u8),
@@ -369,6 +370,7 @@ impl WereadEinkApp {
             FontFamily::Serif
         };
         reader.font_size_px = (preferences.reader.font_size as u16).clamp(16, 38);
+        reader.print_typography = preferences.reader.print_typography;
 
         let shared_store_root = loaded_fonts.shared_store_root.clone();
         let font_source_label = loaded_fonts.source_label();
@@ -1198,6 +1200,15 @@ impl EinkApp for WereadEinkApp {
                 self.reader.repaginate(&theme, measurer, None);
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }
+            Action::ReaderTogglePrintTypography => {
+                self.reader.print_typography = !self.reader.print_typography;
+                self.preferences.reader.print_typography = self.reader.print_typography;
+                self.save_preferences();
+                let measurer = self.active_measurer();
+                self.reader.repaginate(&theme, measurer, None);
+                self.persist_reader_position();
+                ctx.request_refresh(RefreshIntent::UiNormal);
+            }
             Action::SetBrightness(level) => {
                 self.frontlight.set_brightness(level);
                 ctx.request_refresh(RefreshIntent::UiNormal);
@@ -1256,6 +1267,14 @@ impl EinkApp for WereadEinkApp {
             Action::TogglePreference(key) => {
                 if self.preferences.apply_toggle(key) {
                     self.save_preferences();
+                    if self.reader.print_typography != self.preferences.reader.print_typography {
+                        self.reader.print_typography = self.preferences.reader.print_typography;
+                        if !self.reader.source.is_empty() {
+                            let measurer = self.active_measurer();
+                            self.reader.repaginate(&theme, measurer, None);
+                            self.persist_reader_position();
+                        }
+                    }
                 }
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }
@@ -1684,5 +1703,131 @@ mod tests {
             .expect("WakeAck");
         assert_eq!(wake_ack.msg_type, IpcMsgType::WakeAck);
         assert_eq!(core.phase(), LifecyclePhase::Active);
+    }
+
+    #[test]
+    fn print_typography_toggle_updates_layout_config_repaginates_persists_and_fits_both_devices() {
+        for profile in [DeviceProfile::Scribe, DeviceProfile::Paperwhite6] {
+            let (dir, mut rt) = make_runtime(profile, false);
+            let _ = rt.render_frame(RefreshIntent::Auto).unwrap();
+
+            let _ = rt
+                .dispatch(Action::OpenReaderForBook {
+                    book_id: "demo-0".to_owned(),
+                    chapter_index: Some(0),
+                })
+                .unwrap();
+
+            // Default ON across preferences, reader state, and all 4 LayoutConfig flags.
+            assert!(rt.app().preferences.reader.print_typography);
+            assert!(rt.app().reader.print_typography);
+            let cfg_on = rt.app().reader.layout_config;
+            assert!(cfg_on.punctuation_compression);
+            assert!(cfg_on.cjk_latin_spacing);
+            assert!(cfg_on.hanging_punctuation);
+            assert!(cfg_on.optimal_line_break);
+
+            // Bump font size so multi-page byte preservation is exercised when possible.
+            let _ = rt.dispatch(Action::ReaderSetFontSize(30)).unwrap();
+            if rt.app().reader.page_count() > 1 {
+                let _ = rt
+                    .dispatch(Action::ReaderNextPage { swipe: None })
+                    .unwrap();
+            }
+            let before_byte = rt.app().reader.current_byte_offset();
+
+            // Open Typography panel and verify layout fits cleanly without overflow on KSC & KPW6.
+            let _ = rt
+                .dispatch(Action::ReaderSetSubPanel(ReaderSubPanel::Typography))
+                .unwrap();
+            rt.backend().assert_min_touch_targets(rt.arena());
+
+            let theme = ThemeMetrics::for_profile(profile, false);
+            let viewport_w = theme.logical_width as i32;
+            let viewport_h = theme.logical_height as i32;
+            for hb in &rt.arena().hit_boxes {
+                let r = hb.touch_rect;
+                assert!(
+                    r.x >= 0 && r.y >= 0 && r.x + r.w <= viewport_w && r.y + r.h <= viewport_h,
+                    "hit box {:?} overflows {profile:?} viewport ({viewport_w}x{viewport_h}): {r:?}",
+                    hb.action
+                );
+            }
+            let print_row = rt
+                .arena()
+                .hit_boxes
+                .iter()
+                .find(|hb| hb.action == Action::ReaderTogglePrintTypography)
+                .expect("Print Typography toggle row must exist in Typography panel");
+            let dark_row = rt
+                .arena()
+                .hit_boxes
+                .iter()
+                .find(|hb| hb.action == Action::ToggleDarkMode)
+                .expect("Dark Mode toggle row must exist in Typography panel");
+            let print_rect = print_row.touch_rect;
+            let dark_rect = dark_row.touch_rect;
+            let toolbar_top = viewport_h - (theme.toolbar_height as i32 + 34);
+            assert!(
+                print_rect.y >= theme.header_height as i32
+                    && print_rect.y + print_rect.h <= dark_rect.y
+                    && dark_rect.y + dark_rect.h <= toolbar_top,
+                "Typography panel toggles overlap chrome on {profile:?}: print={print_rect:?}, dark={dark_rect:?}, header={}, toolbar_top={toolbar_top}",
+                theme.header_height
+            );
+
+            // Toggle Print Typography OFF: updates LayoutConfig, preserves byte offset, persists.
+            let _ = rt.dispatch(Action::ReaderTogglePrintTypography).unwrap();
+            assert!(!rt.app().preferences.reader.print_typography);
+            assert!(!rt.app().reader.print_typography);
+            let cfg_off = rt.app().reader.layout_config;
+            assert!(!cfg_off.punctuation_compression);
+            assert!(!cfg_off.cjk_latin_spacing);
+            assert!(!cfg_off.hanging_punctuation);
+            assert!(!cfg_off.optimal_line_break);
+            let cur_page = rt.app().reader.current_page().expect("active page");
+            assert!(
+                cur_page.byte_start <= before_byte && before_byte <= cur_page.byte_end,
+                "repagination must preserve byte offset {before_byte} within [{}, {}]",
+                cur_page.byte_start,
+                cur_page.byte_end
+            );
+
+            // Reopen fresh WereadEinkApp from the same data_dir and verify persistence roundtrip.
+            let reopened_cfg = EinkAppConfig {
+                data_dir: dir.path().to_path_buf(),
+                profile,
+                demo: true,
+                offline: true,
+                initial_screen: Screen::Reader,
+            };
+            let (reopened_app, _, _) = WereadEinkApp::open(reopened_cfg, false).unwrap();
+            assert!(!reopened_app.preferences.reader.print_typography);
+            assert!(!reopened_app.reader.print_typography);
+            assert!(!reopened_app.reader.layout_config.punctuation_compression);
+            assert!(!reopened_app.reader.layout_config.cjk_latin_spacing);
+            assert!(!reopened_app.reader.layout_config.hanging_punctuation);
+            assert!(!reopened_app.reader.layout_config.optimal_line_break);
+
+            // Toggle Print Typography back ON and verify flags + persistence + DU audit.
+            let _ = rt.dispatch(Action::ReaderTogglePrintTypography).unwrap();
+            assert!(rt.app().preferences.reader.print_typography);
+            assert!(rt.app().reader.print_typography);
+            let cfg_restored = rt.app().reader.layout_config;
+            assert!(cfg_restored.punctuation_compression);
+            assert!(cfg_restored.cjk_latin_spacing);
+            assert!(cfg_restored.hanging_punctuation);
+            assert!(cfg_restored.optimal_line_break);
+            let stored: AppPreferences = rt
+                .app()
+                .store
+                .setting("preferences")
+                .unwrap()
+                .expect("persisted preferences");
+            assert!(stored.reader.print_typography);
+
+            rt.backend().assert_min_touch_targets(rt.arena());
+            rt.backend().assert_du_updates_strictly_binary();
+        }
     }
 }
