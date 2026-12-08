@@ -895,6 +895,19 @@ fn run(arguments: Arguments) -> Result<()> {
             {
                 weread::diagnostic!("Deferred startup work failed: {error:#}");
             }
+            // Register the 7 full Noto OTF weights on a short idle timer so
+            // seq=2 (library refresh) finishes cleanly on the Stage-1
+            // StartupSansSC subsets without faulting 61 MiB of cold font data.
+            // Entering Reader/Article/Detail before the timer fires still
+            // triggers `ensure_deferred_fonts_loaded()` synchronously on demand.
+            let font_app = deferred_app.clone();
+            slint::Timer::single_shot(Duration::from_millis(600), move || {
+                if let Some(app) = font_app.upgrade()
+                    && let Err(error) = app.borrow_mut().ensure_deferred_fonts_loaded()
+                {
+                    weread::diagnostic!("Deferred font registration failed: {error:#}");
+                }
+            });
         });
         let fast_turn_app = Rc::downgrade(&application);
         backend.on_fast_frame_presented(move |accepted| {

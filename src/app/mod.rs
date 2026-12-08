@@ -1056,7 +1056,6 @@ impl App {
     }
 
     pub fn run_deferred_startup_work(&mut self) -> Result<()> {
-        self.ensure_deferred_fonts_loaded()?;
         if !self.deferred_startup_work_pending {
             return Ok(());
         }
