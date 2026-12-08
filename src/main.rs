@@ -1,17 +1,18 @@
 //! Standalone zero-Slint native Kindle E-ink binary (`weread`).
 //!
 //! Uses a fast, zero-clap argument parser for minimal cold-start `.text`
-//! footprint and runs directly atop `kindle-eink-ui`, `SharedAssetStore`,
-//! and `weread`'s core modules.
+//! footprint and runs directly atop `kindle-eink-ui`, `kindle-book-kit`,
+//! `SharedFontBundle`, and `weread`'s core modules.
 
 use std::env;
 use std::fs;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
+use kindle_bench::{ContinuousTurnOutcome, TurnCacheStatus, measure_continuous_turns};
 use kindle_eink_ui::{
-    DisplayBackend, EinkRuntime, HeadlessBackend, RefreshIntent, ThemeMetrics,
+    DisplayBackend, EinkRuntime, HeadlessBackend, PreviewConfig, RefreshIntent, serve_preview,
 };
 use kindle_hw::profile::DeviceProfile;
 use kindle_hw::refresh_policy::{RefreshPolicyConfig, RefreshPreset};
@@ -20,6 +21,8 @@ use weread::eink_ui::{Action, AuxTab, EinkAppConfig, Screen, WereadEinkApp};
 
 struct CliArgs {
     kindle: bool,
+    preview: bool,
+    preview_addr: String,
     demo: bool,
     offline: bool,
     screen: String,
@@ -35,6 +38,8 @@ impl Default for CliArgs {
     fn default() -> Self {
         Self {
             kindle: false,
+            preview: false,
+            preview_addr: "127.0.0.1:7878".to_owned(),
             demo: false,
             offline: false,
             screen: String::new(),
@@ -54,6 +59,12 @@ fn parse_args() -> Result<CliArgs> {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--kindle" => args.kindle = true,
+            "--preview" => args.preview = true,
+            "--preview-addr" => {
+                let val = it.next().context("missing value for --preview-addr")?;
+                args.preview = true;
+                args.preview_addr = val;
+            }
             "--demo" => args.demo = true,
             "--offline" => args.offline = true,
             "--help" | "-h" => args.show_help = true,
@@ -104,13 +115,15 @@ fn print_help() {
          \n\
          OPTIONS:\n\
          \t--kindle                  Use native Linux /dev/fb0 EPDC + evdev + supervisor IPC\n\
+         \t--preview                 Serve interactive HTML5 desktop E-ink previewer (127.0.0.1:7878)\n\
+         \t--preview-addr <addr>     Serve desktop previewer on custom host:port\n\
          \t--demo                    Seed and use isolated demonstration catalog\n\
          \t--offline                 Disable remote network requests\n\
          \t--screen <name>           Start screen: library|bookstore|search|detail|reader|auth|stats|settings|notes|sleep\n\
          \t--device <profile>        Device geometry: scribe|pw6 (default: scribe)\n\
          \t--data-dir <dir>          Application data directory\n\
          \t--capture <png>           Render screen headlessly and write 8-bit grayscale PNG\n\
-         \t--bench-perf <json>       Measure first screen + 6 non-flashing reader page turns\n\
+         \t--bench-perf <json>       Measure first screen + honest un-prewarmed continuous page turns\n\
          \t--exit-after-ms <ms>      Exit event loop after N milliseconds\n\
          \t-h, --help                Show this help message"
     );
@@ -154,12 +167,20 @@ struct PerfBenchReport {
     device: &'static str,
     screen: String,
     first_screen_ms: f64,
-    page_turns_ms: Vec<f64>,
+    prewarmed_before_bench: bool,
+    total_turns: usize,
     non_flashing_turns: usize,
+    full_refresh_turns: usize,
+    warm_hit_count: usize,
+    cold_miss_count: usize,
+    page_turn_p50_ms: f64,
+    page_turn_p95_ms: f64,
+    page_turn_mean_ms: f64,
     page_turn_avg_ms: f64,
     page_turn_median_ms: f64,
     page_turn_min_ms: f64,
     page_turn_max_ms: f64,
+    page_turns_ms: Vec<f64>,
     fonts_source: String,
     shared_store_root: String,
 }
@@ -185,20 +206,24 @@ fn run_bench_with_backend<B: DisplayBackend>(
             .save_warm_cache(&glyph_cache_path, rt.app().font_fingerprint, 256);
     }
 
+    // Record startup hot pages for subsequent cold boots (`KHOT0001`).
+    let hot_pages_path = rt.app().data_dir.join("hot-pages.v1");
+    let _ = weread::hot_pages::record_self_if_needed(&hot_pages_path);
+
     // Ensure reader has a multi-page book open if any readable book exists.
     let mut can_turn = rt.app().screen == Screen::Reader;
-    if !can_turn {
-        if let Some(book_id) = rt.app().first_readable_book_id() {
-            let _ = rt.dispatch(Action::OpenReaderForBook {
-                book_id,
-                chapter_index: Some(0),
-            })?;
-            rt.backend_mut().wait_for_complete()?;
-            can_turn = rt.app().screen == Screen::Reader && rt.app().reader.page_count() > 1;
-        }
+    if !can_turn
+        && let Some(book_id) = rt.app().first_readable_book_id()
+    {
+        let _ = rt.dispatch(Action::OpenReaderForBook {
+            book_id,
+            chapter_index: Some(0),
+        })?;
+        rt.backend_mut().wait_for_complete()?;
+        can_turn = rt.app().screen == Screen::Reader && rt.app().reader.page_count() > 1;
     }
 
-    // Configure non-flashing cadence for the 6 measured page turns so full-refresh
+    // Configure non-flashing cadence for continuous turns so full-refresh
     // flashes are excluded per Kindle performance timing rules.
     rt.set_refresh_policy(RefreshPolicyConfig {
         preset: RefreshPreset::Normal,
@@ -206,47 +231,59 @@ fn run_bench_with_backend<B: DisplayBackend>(
         ..RefreshPolicyConfig::default()
     });
 
-    let mut page_turns_ms = Vec::with_capacity(6);
-    let mut non_flashing_turns = 0usize;
-    if can_turn {
-        for step in 0..6 {
-            let turn_start = Instant::now();
-            let action =
-                if step % 2 == 0 || rt.app().reader.page_index + 1 < rt.app().reader.page_count() {
-                    Action::ReaderNextPage { swipe: None }
-                } else {
-                    Action::ReaderPrevPage { swipe: None }
-                };
-            let plan = rt.dispatch(action)?;
-            rt.backend_mut().wait_for_complete()?;
-            let elapsed_ms = turn_start.elapsed().as_secs_f64() * 1000.0;
-            if !plan.flashing {
-                non_flashing_turns += 1;
+    let turn_count = if can_turn { 10 } else { 0 };
+    let continuous = measure_continuous_turns(
+        format!("weread-{mode}"),
+        turn_count,
+        &mut rt,
+        |runtime| {
+            // Honest continuous-turn rule: reset in-memory caches immediately
+            // before turn 0 (zero pre-bench prewarming).
+            runtime.app_mut().covers.clear_memory();
+            runtime.app_mut().reader.clear_prelayout_cache();
+            runtime.fonts_mut().atlas_mut().clear();
+        },
+        |runtime, step| {
+            let misses_before = runtime.fonts().atlas().misses();
+            let action = if step % 2 == 0
+                || runtime.app().reader.page_index() + 1 < runtime.app().reader.page_count()
+            {
+                Action::ReaderNextPage { swipe: None }
+            } else {
+                Action::ReaderPrevPage { swipe: None }
+            };
+            let flashing = match runtime.dispatch(action) {
+                Ok(plan) => {
+                    let _ = runtime.backend_mut().wait_for_complete();
+                    plan.flashing
+                }
+                Err(_) => false,
+            };
+            let misses_after = runtime.fonts().atlas().misses();
+            let cache_status = if misses_after > misses_before {
+                TurnCacheStatus::ColdMiss
+            } else {
+                TurnCacheStatus::WarmHit
+            };
+            ContinuousTurnOutcome {
+                cache_status,
+                is_full_refresh: flashing,
             }
-            page_turns_ms.push(elapsed_ms);
-        }
-    }
+        },
+    );
 
-    let mut sorted = page_turns_ms.clone();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let sum: f64 = page_turns_ms.iter().sum();
-    let avg = if page_turns_ms.is_empty() {
-        0.0
-    } else {
-        sum / (page_turns_ms.len() as f64)
-    };
-    let median = if sorted.is_empty() {
-        0.0
-    } else {
-        let mid = sorted.len() / 2;
-        if sorted.len() % 2 == 0 {
-            (sorted[mid - 1] + sorted[mid]) * 0.5
-        } else {
-            sorted[mid]
-        }
-    };
-    let min = sorted.first().copied().unwrap_or(0.0);
-    let max = sorted.last().copied().unwrap_or(0.0);
+    rt.app_mut().flush_reader_progress_local();
+
+    let page_turns_ms: Vec<f64> = continuous.samples.iter().map(|s| s.complete_ms).collect();
+    let min_ms = page_turns_ms
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min);
+    let min_ms = if min_ms.is_finite() { min_ms } else { 0.0 };
+    let p50 = continuous.p50_ms.unwrap_or(0.0);
+    let p95 = continuous.p95_ms.unwrap_or(0.0);
+    let max_ms = continuous.max_ms.unwrap_or(0.0);
+    let mean = continuous.mean_ms.unwrap_or(0.0);
 
     let report = PerfBenchReport {
         binary: "weread",
@@ -258,12 +295,20 @@ fn run_bench_with_backend<B: DisplayBackend>(
             screen_arg.to_owned()
         },
         first_screen_ms,
+        prewarmed_before_bench: continuous.prewarmed_before_bench,
+        total_turns: continuous.total_turns,
+        non_flashing_turns: continuous.non_flashing_turns,
+        full_refresh_turns: continuous.full_refresh_turns,
+        warm_hit_count: continuous.warm_hit_count,
+        cold_miss_count: continuous.cold_miss_count,
+        page_turn_p50_ms: p50,
+        page_turn_p95_ms: p95,
+        page_turn_mean_ms: mean,
+        page_turn_avg_ms: mean,
+        page_turn_median_ms: p50,
+        page_turn_min_ms: min_ms,
+        page_turn_max_ms: max_ms,
         page_turns_ms,
-        non_flashing_turns,
-        page_turn_avg_ms: avg,
-        page_turn_median_ms: median,
-        page_turn_min_ms: min,
-        page_turn_max_ms: max,
         fonts_source: rt.app().font_source_label.clone(),
         shared_store_root: rt.app().shared_store_root.display().to_string(),
     };
@@ -276,31 +321,108 @@ fn run_bench_with_backend<B: DisplayBackend>(
     let json = serde_json::to_string_pretty(&report)?;
     fs::write(out_path, json)?;
     println!(
-        "weread bench ({mode}, {}): first_screen={:.2}ms, page_turn_avg={:.2}ms (median={:.2}ms)",
-        report.device, first_screen_ms, avg, median
+        "weread bench ({mode}, {}): first_screen={:.2}ms, p50={:.2}ms, p95={:.2}ms, max={:.2}ms (warm={}, cold={})",
+        report.device,
+        first_screen_ms,
+        p50,
+        p95,
+        max_ms,
+        report.warm_hit_count,
+        report.cold_miss_count
     );
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
-fn run_kindle_mode(t0: Instant, args: &CliArgs, config: EinkAppConfig) -> Result<()> {
-    use kindle_eink_ui::{
-        EvdevTouchReader, EventLoopCore, KindleFbBackend, Rotation, run_kindle_event_loop,
-    };
-    use kindle_hw::supervisor_sock::SupervisorSockEndpoint;
+fn rasterize_saved_strokes(
+    surface: &mut kindle_eink_ui::PhysicalSurface<'_>,
+    strokes: &[kindle_eink_ui::StylusStroke],
+    damage_rects: &[kindle_hw::refresh::PhysicalRect],
+) -> Option<kindle_hw::refresh::PhysicalRect> {
+    use kindle_eink_ui::align_rect_4px;
+    use kindle_hw::refresh::PhysicalRect;
 
-    let backend = KindleFbBackend::open(2).context("open Kindle /dev/fb0 EPDC backend")?;
-    let obs = backend.observation();
-    let detected_profile = args
-        .device
-        .or_else(|| DeviceProfile::from_native_framebuffer(obs.xres, obs.yres))
-        .unwrap_or_else(|| {
-            if obs.xres.max(obs.yres) >= 2000 {
-                DeviceProfile::Scribe
-            } else {
-                DeviceProfile::Paperwhite6
-            }
+    if strokes.is_empty() || damage_rects.is_empty() {
+        return None;
+    }
+    let w = surface.width();
+    let h = surface.height();
+    let mut union: Option<PhysicalRect> = None;
+
+    for stroke in strokes {
+        let Some(bounds) = stroke.bounds() else {
+            continue;
+        };
+        let hits = damage_rects.iter().any(|r| {
+            let ax1 = i64::from(bounds.x) + i64::from(bounds.width);
+            let ay1 = i64::from(bounds.y) + i64::from(bounds.height);
+            let bx1 = i64::from(r.x) + i64::from(r.width);
+            let by1 = i64::from(r.y) + i64::from(r.height);
+            i64::from(bounds.x) < bx1
+                && i64::from(r.x) < ax1
+                && i64::from(bounds.y) < by1
+                && i64::from(r.y) < ay1
         });
+        if !hits {
+            continue;
+        }
+        let min_d = f32::from(stroke.min_width_q2) * 0.25;
+        let max_d = f32::from(stroke.max_width_q2).max(f32::from(stroke.min_width_q2)) * 0.25;
+        let luma = stroke.ink_luma;
+        for pair in stroke.points.windows(2) {
+            let (p0, p1) = (pair[0], pair[1]);
+            let dx = (p1.x - p0.x) as f32;
+            let dy = (p1.y - p0.y) as f32;
+            let steps = dx.hypot(dy).ceil().max(1.0) as i32;
+            let t_p = if stroke.max_pressure == 0 {
+                0.5
+            } else {
+                (f32::from(p1.pressure) / f32::from(stroke.max_pressure)).clamp(0.0, 1.0)
+            };
+            let radius = (((min_d + (max_d - min_d) * t_p) * 0.5).ceil() as i32).max(1);
+            for s in 0..=steps {
+                let frac = (s as f32) / (steps as f32);
+                let cx = p0.x + (dx * frac).round() as i32;
+                let cy = p0.y + (dy * frac).round() as i32;
+                for oy in -radius..=radius {
+                    for ox in -radius..=radius {
+                        if ox * ox + oy * oy <= radius * radius {
+                            surface.put_luma(cx + ox, cy + oy, luma);
+                        }
+                    }
+                }
+            }
+        }
+        let aligned = align_rect_4px(bounds, w, h);
+        if aligned.width > 0 && aligned.height > 0 {
+            union = Some(match union {
+                Some(prev) => prev.union(aligned),
+                None => aligned,
+            });
+        }
+    }
+    union
+}
+
+#[cfg(target_os = "linux")]
+fn run_kindle_mode(t0: Instant, args: &CliArgs, config: EinkAppConfig) -> Result<()> {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use kindle_book_kit::AnnotationPageKey;
+    use kindle_eink_ui::{
+        DamageRegion, EventLoopCore, FrontlightControl, InkFastPathConfig, KindleRunConfig,
+        Rotation, StylusTool, SurfaceClass, SysfsFrontlightBackend, ThemeMetrics,
+        open_hardware_with_supervisor, run_kindle_event_loop_with_stylus,
+    };
+    use kindle_hw::frontlight::LightCapabilities;
+    use kindle_hw::refresh::RefreshWaveform;
+
+    let run_cfg = KindleRunConfig::default();
+    let mut hw =
+        open_hardware_with_supervisor(&run_cfg).context("open Kindle hardware via supervisor")?;
+    let obs = hw.backend.observation();
+    let detected_profile = args.device.unwrap_or(hw.profile);
 
     let mut effective_cfg = config;
     effective_cfg.profile = detected_profile;
@@ -317,7 +439,7 @@ fn run_kindle_mode(t0: Instant, args: &CliArgs, config: EinkAppConfig) -> Result
     }
 
     let policy = app.refresh_policy_config();
-    let rt = EinkRuntime::new(app, backend, theme)
+    let rt = EinkRuntime::new(app, hw.backend, theme)
         .with_fonts(fonts)
         .with_refresh_policy(policy);
 
@@ -325,7 +447,20 @@ fn run_kindle_mode(t0: Instant, args: &CliArgs, config: EinkAppConfig) -> Result
         return run_bench_with_backend(t0, "kindle", &args.screen, rt, bench_path);
     }
 
+    let frontlight_ctrl = match SysfsFrontlightBackend::discover() {
+        Some(sysfs_backend) => {
+            let caps = sysfs_backend.capabilities();
+            FrontlightControl::with_worker(caps, Arc::new(sysfs_backend))
+                .unwrap_or_else(|_| FrontlightControl::new(caps))
+        }
+        None => FrontlightControl::new(LightCapabilities::from_profile(detected_profile.name())),
+    };
+
+    let mut last_ink_key: Option<AnnotationPageKey> = None;
+    let mut committed_stroke_count: usize = 0;
+
     let mut core = EventLoopCore::new(rt)?
+        .with_frontlight(frontlight_ctrl)
         .with_initial_refresh_intent(RefreshIntent::FastFirstScreen { fast_text: true })
         .with_sleep_cover_hook(|runtime, allow_cover| {
             if allow_cover && runtime.app().preferences.sleep_cover {
@@ -335,9 +470,98 @@ fn run_kindle_mode(t0: Instant, args: &CliArgs, config: EinkAppConfig) -> Result
                 runtime.app_mut().exit_sleep_cover();
                 Ok(true)
             } else {
+                runtime.app_mut().flush_reader_progress_local();
                 Ok(false)
             }
+        })
+        .with_ink_overlay_hook(move |runtime, ink, plan| {
+            // 1. Commit any newly completed strokes from `InkFastPath` into `InkAnnotationStore`.
+            if let Some(ref prev_key) = last_ink_key {
+                let strokes = ink.strokes();
+                if strokes.len() > committed_stroke_count {
+                    for stroke in &strokes[committed_stroke_count..] {
+                        match stroke.tool {
+                            StylusTool::Pen => {
+                                runtime
+                                    .app_mut()
+                                    .reader
+                                    .ink_store
+                                    .add_stroke(prev_key.clone(), stroke.clone());
+                            }
+                            StylusTool::Rubber => {
+                                if let Some(bounds) = stroke.bounds() {
+                                    runtime
+                                        .app_mut()
+                                        .reader
+                                        .ink_store
+                                        .erase_strokes_in_rect(prev_key, bounds);
+                                }
+                            }
+                        }
+                    }
+                    committed_stroke_count = strokes.len();
+                }
+            }
+
+            // 2. Track active reader page key (only overlay ink when reader chrome is hidden).
+            let current_key = if runtime.app().screen == Screen::Reader
+                && !runtime.app().reader.chrome_visible
+            {
+                runtime.app().reader.current_annotation_key()
+            } else {
+                None
+            };
+
+            if current_key != last_ink_key {
+                ink.clear();
+                committed_stroke_count = 0;
+                last_ink_key = current_key.clone();
+            }
+
+            // 3. Replay active or persisted strokes over re-rendered UI tiles.
+            if let Some(ref key) = current_key {
+                let damage_rects = plan.active_rects();
+                let live_req = {
+                    let mut surface = runtime.backend_mut().surface_mut();
+                    ink.replay_strokes_over_rects(&mut surface, damage_rects, None)
+                };
+                if let Some(req) = live_req {
+                    let region = req.to_damage_region();
+                    runtime.backend_mut().present_direct_region(&region)?;
+                }
+
+                let saved_strokes = runtime.app().reader.ink_store.strokes(key).to_vec();
+                if !saved_strokes.is_empty() && ink.strokes().is_empty() {
+                    let saved_rect = {
+                        let mut surface = runtime.backend_mut().surface_mut();
+                        rasterize_saved_strokes(&mut surface, &saved_strokes, damage_rects)
+                    };
+                    if let Some(rect) = saved_rect {
+                        let region = DamageRegion {
+                            rect,
+                            class: SurfaceClass::UiGray,
+                            waveform: RefreshWaveform::Gl16,
+                            flashing: false,
+                            animation: None,
+                        };
+                        runtime.backend_mut().present_direct_region(&region)?;
+                    }
+                }
+            }
+            Ok(())
         });
+
+    if hw.stylus.is_some() {
+        core.enable_ink_fast_path(InkFastPathConfig::default());
+    }
+
+    if let Some(ref hello) = hw.initial_hello {
+        let _ = core.handle_supervisor_message(hello);
+    }
+
+    // Attach `AppProxy` so async WeRead backend jobs wake `poll(2)` immediately.
+    let proxy = core.proxy();
+    core.runtime().app().attach_proxy(proxy);
 
     core.timers_mut()
         .schedule_after(2, Duration::from_millis(16), Action::WarmStartupDeferred);
@@ -347,9 +571,17 @@ fn run_kindle_mode(t0: Instant, args: &CliArgs, config: EinkAppConfig) -> Result
             .schedule_after(1, Duration::from_millis(ms), Action::Quit);
     }
 
-    let mut touch = EvdevTouchReader::discover(obs.xres, obs.yres)?;
-    let supervisor = SupervisorSockEndpoint::from_env()?;
-    run_kindle_event_loop(&mut core, touch.as_mut(), supervisor.as_ref())?;
+    run_kindle_event_loop_with_stylus(
+        &mut core,
+        hw.touch.as_mut(),
+        hw.stylus.as_mut(),
+        hw.supervisor.as_ref(),
+    )?;
+
+    // Flush any remaining dirty reading progress and Scribe EMR ink annotations.
+    core.runtime_mut().app_mut().flush_reader_progress_local();
+
+    // Persist warm Frame #1 glyph cache (`eink-glyph-cache.bin`).
     let glyph_cache_path = core.runtime().app().data_dir.join("eink-glyph-cache.bin");
     let fp = core.runtime().app().font_fingerprint;
     if fp != 0 && core.runtime().fonts().atlas().misses() > 0 {
@@ -358,12 +590,32 @@ fn run_kindle_mode(t0: Instant, args: &CliArgs, config: EinkAppConfig) -> Result
             .fonts()
             .save_warm_cache(&glyph_cache_path, fp, 256);
     }
+
+    // Record `KHOT0001` startup hot pages (`hot-pages.v1`) on clean exit.
+    let hot_pages_path = core.runtime().app().data_dir.join("hot-pages.v1");
+    let _ = weread::hot_pages::record_self_if_needed(&hot_pages_path);
+
     Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
 fn run_kindle_mode(_t0: Instant, _args: &CliArgs, _config: EinkAppConfig) -> Result<()> {
     bail!("--kindle mode is only supported on Linux Kindle targets");
+}
+
+fn run_preview_mode(args: &CliArgs, config: EinkAppConfig) -> Result<()> {
+    let profile = config.profile;
+    let (mut app, fonts, theme) = WereadEinkApp::open(config, true)?;
+    apply_aux_subtab(&mut app, &args.screen);
+
+    let preview_cfg = PreviewConfig {
+        bind_addr: args.preview_addr.clone(),
+        initial_profile: profile,
+        initial_dark_mode: theme.dark_surface,
+        initial_landscape: theme.landscape,
+    };
+    serve_preview(app, fonts, preview_cfg).context("run desktop preview server")?;
+    Ok(())
 }
 
 fn run_headless_mode(t0: Instant, args: &CliArgs, config: EinkAppConfig) -> Result<()> {
@@ -392,7 +644,7 @@ fn run_headless_mode(t0: Instant, args: &CliArgs, config: EinkAppConfig) -> Resu
         println!("Captured {} PNG to {}", profile.id(), capture_path.display());
     } else {
         println!(
-            "Rendered initial {} screen headlessly for {} ({}x{}). Pass --capture <png>, --bench-perf <json>, or --kindle.",
+            "Rendered initial {} screen headlessly for {} ({}x{}). Pass --preview, --capture <png>, --bench-perf <json>, or --kindle.",
             if args.screen.is_empty() {
                 "library"
             } else {
@@ -431,6 +683,8 @@ fn main() -> Result<()> {
 
     if args.kindle {
         run_kindle_mode(t0, &args, config)
+    } else if args.preview {
+        run_preview_mode(&args, config)
     } else {
         run_headless_mode(t0, &args, config)
     }

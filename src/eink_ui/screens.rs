@@ -1,6 +1,6 @@
 //! Monochrome E-ink screen renderers for Library, Bookstore/Search, Book Detail,
 //! Auth/QR Login, Auxiliary (Notes / Statistics / Settings & Local Import), and
-//! Sleep Cover.
+//! Sleep Cover, localized via `crate::i18n`.
 
 use kindle_eink_ui::{
     Align, BoxStyle, Edges, GrayImageRef, IconId, ImageFit, Justify, LayoutStyle, PopoverItem,
@@ -8,6 +8,8 @@ use kindle_eink_ui::{
     filter_chip, page_bar, page_header, popover_menu, sleep_screen, tab_strip, text_input, toast,
     toggle_row, touch_keyboard,
 };
+
+use crate::i18n;
 
 use super::{Action, AuxTab, LibraryFilter, LibrarySort, NavTab, WereadEinkApp};
 
@@ -19,23 +21,27 @@ fn render_bottom_nav(ui: &mut Ui<'_, Action>, active: NavTab) {
         NavTab::Notes => 2,
         NavTab::Profile => 3,
     };
+    let lbl_lib = i18n::text("library");
+    let lbl_store = i18n::text("store");
+    let lbl_notes = i18n::text("notes");
+    let lbl_profile = i18n::text("settings");
     bottom_nav(
         ui,
         &[
-            (IconId::Book, "Library", Action::SelectNavTab(NavTab::Library)),
+            (IconId::Book, lbl_lib.as_str(), Action::SelectNavTab(NavTab::Library)),
             (
                 IconId::Search,
-                "Bookstore",
+                lbl_store.as_str(),
                 Action::SelectNavTab(NavTab::Bookstore),
             ),
             (
                 IconId::Bookmark,
-                "Notes",
+                lbl_notes.as_str(),
                 Action::SelectNavTab(NavTab::Notes),
             ),
             (
                 IconId::Settings,
-                "Profile",
+                lbl_profile.as_str(),
                 Action::SelectNavTab(NavTab::Profile),
             ),
         ],
@@ -56,15 +62,21 @@ pub fn render_library_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
     let start = page * per_page;
     let end = (start + per_page).min(filtered.len());
 
+    let title = if app.demo_mode {
+        format!("{} ({})", i18n::text("my_shelf"), i18n::text("demo_notice"))
+    } else {
+        i18n::text("my_shelf")
+    };
+    let f_all = i18n::text("filter_all");
+    let f_reading = i18n::text("filter_reading");
+    let f_unread = i18n::text("filter_unread");
+    let f_local = i18n::text("filter_local");
+
     ui.zstack(LayoutStyle::fill(), |ui| {
         ui.panel(LayoutStyle::fill(), BoxStyle::solid(t.palette.paper), |ui| {
             page_header(
                 ui,
-                if app.demo_mode {
-                    "WeRead (Demo)"
-                } else {
-                    "WeRead Library"
-                },
+                &title,
                 Some((IconId::Sliders, Action::ToggleSortPopover)),
                 Some((IconId::Search, Action::SelectNavTab(NavTab::Bookstore))),
             );
@@ -78,25 +90,25 @@ pub fn render_library_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                 |ui| {
                     filter_chip(
                         ui,
-                        "All",
+                        &f_all,
                         app.library_filter == LibraryFilter::All,
                         Action::SetLibraryFilter(LibraryFilter::All),
                     );
                     filter_chip(
                         ui,
-                        "Reading",
+                        &f_reading,
                         app.library_filter == LibraryFilter::Reading,
                         Action::SetLibraryFilter(LibraryFilter::Reading),
                     );
                     filter_chip(
                         ui,
-                        "Unread",
+                        &f_unread,
                         app.library_filter == LibraryFilter::Unread,
                         Action::SetLibraryFilter(LibraryFilter::Unread),
                     );
                     filter_chip(
                         ui,
-                        "Local",
+                        &f_local,
                         app.library_filter == LibraryFilter::Local,
                         Action::SetLibraryFilter(LibraryFilter::Local),
                     );
@@ -105,16 +117,18 @@ pub fn render_library_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
 
             // Responsive 4-col (KSC) / 3-col (KPW6) cover grid.
             ui.vstack(
-                LayoutStyle::fill()
-                    .with_padding(Edges::vh(t.gap_sm, t.margin)),
+                LayoutStyle::fill().with_padding(Edges::vh(t.gap_sm, t.margin)),
                 |ui| {
                     if filtered.is_empty() {
+                        let empty_title = i18n::text("empty_library");
+                        let empty_hint = i18n::text("empty_library_hint");
+                        let cta_label = i18n::text("browse_store");
                         empty_state(
                             ui,
                             IconId::Book,
-                            "Bookshelf is Empty",
-                            Some("Switch filter, import local EPUB/TXT files, or explore Bookstore."),
-                            Some(("Browse Bookstore", Action::SelectNavTab(NavTab::Bookstore))),
+                            &empty_title,
+                            Some(&empty_hint),
+                            Some((cta_label.as_str(), Action::SelectNavTab(NavTab::Bookstore))),
                         );
                     } else {
                         ui.grid(
@@ -155,29 +169,43 @@ pub fn render_library_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
             render_bottom_nav(ui, NavTab::Library);
         });
 
-        // Optional sort popover anchored top-left below header.
+        // Optional sort & actions popover wrapped in a modal event barrier.
         if app.show_sort_popover {
-            ui.vstack(
+            let pop_title = i18n::text("sort_bookshelf");
+            let s_recent = i18n::text("sort_recent");
+            let s_title = i18n::text("title");
+            let s_progress = i18n::text("progress");
+            let s_sync = i18n::text("sync");
+            let s_auth = i18n::text("login_title");
+            let s_sleep = i18n::text("sleep_cover_preview");
+
+            ui.modal_barrier(
                 LayoutStyle::fill()
                     .with_padding(Edges::new(t.header_height + 6, t.margin, 0, t.margin))
                     .with_align(Align::Start),
+                BoxStyle::default(),
+                Some(Action::ToggleSortPopover),
                 |ui| {
                     popover_menu(
                         ui,
-                        Some("Sort Bookshelf"),
+                        Some(&pop_title),
                         &[
-                            PopoverItem::new("Recent", Action::SetLibrarySort(LibrarySort::Recent))
-                                .with_checked(app.library_sort == LibrarySort::Recent),
-                            PopoverItem::new("Title", Action::SetLibrarySort(LibrarySort::Title))
+                            PopoverItem::new(
+                                &s_recent,
+                                Action::SetLibrarySort(LibrarySort::Recent),
+                            )
+                            .with_checked(app.library_sort == LibrarySort::Recent),
+                            PopoverItem::new(&s_title, Action::SetLibrarySort(LibrarySort::Title))
                                 .with_checked(app.library_sort == LibrarySort::Title),
                             PopoverItem::new(
-                                "Progress",
+                                &s_progress,
                                 Action::SetLibrarySort(LibrarySort::Progress),
                             )
                             .with_checked(app.library_sort == LibrarySort::Progress),
-                            PopoverItem::new("Sign In / Account", Action::OpenAuth)
-                                .with_icon(IconId::Lock),
-                            PopoverItem::new("Sleep Cover Preview", Action::EnterSleepCover)
+                            PopoverItem::new(&s_sync, Action::SyncBookshelf)
+                                .with_icon(IconId::Refresh),
+                            PopoverItem::new(&s_auth, Action::OpenAuth).with_icon(IconId::Lock),
+                            PopoverItem::new(&s_sleep, Action::EnterSleepCover)
                                 .with_icon(IconId::Power),
                         ],
                     );
@@ -206,11 +234,20 @@ pub fn render_bookstore_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
     let start = page * per_page;
     let end = (start + per_page).min(results.len());
 
+    let title = format!("{} · {}", i18n::text("store"), i18n::text("search"));
+    let recent_lbl = format!("{}：", i18n::text("recent_searches"));
+    let section_heading = if app.search_input.is_empty() {
+        i18n::text("recommended_catalog")
+    } else {
+        i18n::text("search_results")
+    };
+    let on_shelf_lbl = i18n::text("on_shelf");
+
     ui.zstack(LayoutStyle::fill(), |ui| {
         ui.panel(LayoutStyle::fill(), BoxStyle::solid(t.palette.paper), |ui| {
             page_header(
                 ui,
-                "Bookstore & Search",
+                &title,
                 Some((IconId::Back, Action::SelectNavTab(NavTab::Library))),
                 Some((IconId::Search, Action::ExecuteSearch)),
             );
@@ -232,7 +269,7 @@ pub fn render_bookstore_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                         Some(Action::ClearSearchInput),
                     );
 
-                    // Recent query chips when input is empty and keyboard is hidden.
+                    // Recent query chips when input is empty.
                     if app.search_input.is_empty() && !app.recent_queries.is_empty() {
                         ui.hstack(
                             LayoutStyle::fill_width()
@@ -240,10 +277,11 @@ pub fn render_bookstore_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                                 .with_align(Align::Center),
                             |ui| {
                                 ui.text(
-                                    "Recent:",
+                                    &recent_lbl,
                                     TextStyle::new(t.meta_size, t.palette.muted),
                                 );
-                                for q in app.recent_queries.iter().take(if t.scribe { 4 } else { 3 })
+                                for q in
+                                    app.recent_queries.iter().take(if t.scribe { 4 } else { 3 })
                                 {
                                     filter_chip(
                                         ui,
@@ -264,29 +302,27 @@ pub fn render_bookstore_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                     .with_padding(Edges::vh(0, t.margin))
                     .with_gap(t.gap_sm),
                 |ui| {
-                    let section_heading = if app.search_input.is_empty() {
-                        "Recommended & Local Catalog"
-                    } else {
-                        "Search Results"
-                    };
                     ui.text(
-                        section_heading,
+                        &section_heading,
                         TextStyle::new(t.caption_size, t.palette.secondary).with_bold(true),
                     );
 
                     if results.is_empty() {
+                        let empty_title = i18n::text("no_results");
+                        let empty_hint = i18n::text("search_hint");
+                        let clear_lbl = i18n::text("clear");
                         empty_state(
                             ui,
                             IconId::Search,
-                            "No Matching Books",
-                            Some("Try another title, author, or Pinyin keyword."),
-                            Some(("Clear Search", Action::ClearSearchInput)),
+                            &empty_title,
+                            Some(&empty_hint),
+                            Some((clear_lbl.as_str(), Action::ClearSearchInput)),
                         );
                     } else {
                         for book in &results[start..end] {
                             let meta = if book.on_shelf {
                                 format!(
-                                    "On Shelf  {}",
+                                    "{on_shelf_lbl}  {}",
                                     format_book_progress(book.progress, book.finished)
                                 )
                             } else {
@@ -361,20 +397,24 @@ pub fn render_bookstore_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
 /// 3. Book Detail screen: cover, metadata, intro, TOC preview, shelf toggle, start reading.
 pub fn render_detail_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
     let t = *ui.theme();
+    let detail_title = i18n::text("book_detail");
     let Some(book) = &app.detail_book else {
+        let empty_t = i18n::text("no_book_selected");
+        let empty_h = i18n::text("select_book_hint");
+        let ret_lbl = i18n::text("return_library");
         ui.panel(LayoutStyle::fill(), BoxStyle::solid(t.palette.paper), |ui| {
             page_header(
                 ui,
-                "Book Detail",
+                &detail_title,
                 Some((IconId::Back, Action::BackToLibrary)),
                 None,
             );
             empty_state(
                 ui,
                 IconId::Book,
-                "No Book Selected",
-                Some("Choose a book from your library to inspect details."),
-                Some(("Return to Library", Action::BackToLibrary)),
+                &empty_t,
+                Some(&empty_h),
+                Some((ret_lbl.as_str(), Action::BackToLibrary)),
             );
         });
         return;
@@ -383,28 +423,41 @@ pub fn render_detail_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
     let cover = app.covers.get_loaded(&book.id);
     let cover_w = if t.scribe { 180 } else { 132 };
     let cover_h = if t.scribe { 248 } else { 184 };
-    let chapters_summary = format!(
-        "{} chapters ({} cached)  |  {}",
-        book.total_chapters.max(app.detail_chapters.len() as u32),
-        book.cached_chapters,
-        format_book_progress(book.progress, book.finished)
+    let chapters_summary = i18n::format(
+        "chapter_count_summary",
+        &[
+            (
+                "total",
+                book.total_chapters
+                    .max(app.detail_chapters.len() as u32)
+                    .to_string(),
+            ),
+            ("cached", book.cached_chapters.to_string()),
+            ("progress", format_book_progress(book.progress, book.finished)),
+        ],
     );
     let read_label = if book.progress > 0.0 {
-        "Continue Reading"
+        i18n::text("continue_reading")
     } else {
-        "Start Reading"
+        i18n::text("start_reading")
     };
     let shelf_label = if book.on_shelf {
-        "Remove from Shelf"
+        i18n::text("remove")
     } else {
-        "Add to Shelf"
+        i18n::text("add_to_shelf")
     };
+    let intro_title = i18n::text("introduction");
+    let no_intro = i18n::text("no_introduction");
+    let toc_title = i18n::text("toc_preview");
+    let no_ch = i18n::text("no_chapters_yet");
+    let cached_lbl = i18n::text("downloaded");
+    let remote_lbl = i18n::text("not_downloaded");
 
     ui.zstack(LayoutStyle::fill(), |ui| {
         ui.panel(LayoutStyle::fill(), BoxStyle::solid(t.palette.paper), |ui| {
             page_header(
                 ui,
-                "Book Detail",
+                &detail_title,
                 Some((IconId::Back, Action::BackToLibrary)),
                 Some((IconId::Bookmark, Action::ToggleDetailShelf)),
             );
@@ -490,34 +543,31 @@ pub fn render_detail_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                     );
 
                     // Action buttons row.
-                    ui.hstack(
-                        LayoutStyle::fill_width().with_gap(t.gap_md),
-                        |ui| {
-                            action_button(
-                                ui,
-                                read_label,
-                                Some(IconId::Book),
-                                true,
-                                true,
-                                Some(Action::OpenReaderForBook {
-                                    book_id: book.id.clone(),
-                                    chapter_index: None,
-                                }),
-                            );
-                            action_button(
-                                ui,
-                                shelf_label,
-                                Some(IconId::Bookmark),
-                                false,
-                                true,
-                                Some(Action::ToggleDetailShelf),
-                            );
-                        },
-                    );
+                    ui.hstack(LayoutStyle::fill_width().with_gap(t.gap_md), |ui| {
+                        action_button(
+                            ui,
+                            &read_label,
+                            Some(IconId::Book),
+                            true,
+                            true,
+                            Some(Action::OpenReaderForBook {
+                                book_id: book.id.clone(),
+                                chapter_index: None,
+                            }),
+                        );
+                        action_button(
+                            ui,
+                            &shelf_label,
+                            Some(IconId::Bookmark),
+                            false,
+                            true,
+                            Some(Action::ToggleDetailShelf),
+                        );
+                    });
 
                     // Introduction card.
                     let intro = if book.intro.trim().is_empty() {
-                        "No book introduction available offline."
+                        no_intro.as_str()
                     } else {
                         book.intro.as_str()
                     };
@@ -532,7 +582,7 @@ pub fn render_detail_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                         ),
                         |ui| {
                             ui.text(
-                                "Introduction",
+                                &intro_title,
                                 TextStyle::new(t.caption_size, t.palette.ink).with_bold(true),
                             );
                             ui.text_with_layout(
@@ -546,18 +596,19 @@ pub fn render_detail_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
 
                     // Table of Contents preview.
                     ui.text(
-                        "Table of Contents Preview",
+                        &toc_title,
                         TextStyle::new(t.heading_size, t.palette.ink).with_bold(true),
                     );
                     if app.detail_chapters.is_empty() {
-                        ui.text(
-                            "No chapters cached yet. Tap Start Reading to inspect available text.",
-                            TextStyle::new(t.caption_size, t.palette.muted),
-                        );
+                        ui.text(&no_ch, TextStyle::new(t.caption_size, t.palette.muted));
                     } else {
                         let preview_count = if t.scribe { 6 } else { 4 };
                         for ch in app.detail_chapters.iter().take(preview_count) {
-                            let badge = if ch.cached { "Cached" } else { "Remote" };
+                            let badge = if ch.cached {
+                                cached_lbl.as_str()
+                            } else {
+                                remote_lbl.as_str()
+                            };
                             let row = ui.panel(
                                 LayoutStyle::fill_width()
                                     .with_height(Size::Fixed(t.touch))
@@ -606,16 +657,20 @@ pub fn render_detail_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
     });
 }
 
-/// 4. Auth / QR Login screen using `qrcode` + `kindle_imaging::render_qr_matrix_gray8`.
+/// 4. Auth / QR Login screen using real `LoginFlow` + `render_qr_image_gray8`.
 pub fn render_auth_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
     let t = *ui.theme();
     let qr_box_side = if t.scribe { 340 } else { 250 };
+    let title = i18n::text("login_title");
+    let scan_lbl = i18n::text("login_scan");
+    let refresh_lbl = i18n::text("login_refresh");
+    let demo_lbl = i18n::text("demo_library");
 
     ui.zstack(LayoutStyle::fill(), |ui| {
         ui.panel(LayoutStyle::fill(), BoxStyle::solid(t.palette.paper), |ui| {
             page_header(
                 ui,
-                "WeRead Account & QR Sign In",
+                &title,
                 Some((IconId::Back, Action::BackToLibrary)),
                 Some((IconId::Refresh, Action::RefreshQrCode)),
             );
@@ -628,7 +683,7 @@ pub fn render_auth_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                     .with_gap(t.gap_md),
                 |ui| {
                     ui.text(
-                        "Scan QR Code with WeChat / WeRead",
+                        &scan_lbl,
                         TextStyle::new(t.heading_size, t.palette.ink)
                             .with_bold(true)
                             .with_align(TextAlign::Center),
@@ -676,7 +731,7 @@ pub fn render_auth_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                         |ui| {
                             action_button(
                                 ui,
-                                "Refresh QR",
+                                &refresh_lbl,
                                 Some(IconId::Refresh),
                                 false,
                                 true,
@@ -684,7 +739,7 @@ pub fn render_auth_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                             );
                             action_button(
                                 ui,
-                                "Offline Demo Mode",
+                                &demo_lbl,
                                 Some(IconId::Book),
                                 true,
                                 true,
@@ -714,15 +769,20 @@ pub fn render_auxiliary_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
         NavTab::Profile
     };
 
+    let header_title = match app.aux_tab {
+        AuxTab::Notes => i18n::text("my_notes"),
+        AuxTab::Statistics => i18n::text("reading_statistics"),
+        AuxTab::Settings => i18n::text("settings"),
+    };
+    let tab_notes = i18n::text("notes");
+    let tab_stats = i18n::text("statistics");
+    let tab_settings = i18n::text("settings");
+
     ui.zstack(LayoutStyle::fill(), |ui| {
         ui.panel(LayoutStyle::fill(), BoxStyle::solid(t.palette.paper), |ui| {
             page_header(
                 ui,
-                match app.aux_tab {
-                    AuxTab::Notes => "Notes & Highlights",
-                    AuxTab::Statistics => "Reading Statistics",
-                    AuxTab::Settings => "Settings & Local Import",
-                },
+                &header_title,
                 Some((IconId::Back, Action::SelectNavTab(NavTab::Library))),
                 Some((IconId::Lock, Action::OpenAuth)),
             );
@@ -730,9 +790,9 @@ pub fn render_auxiliary_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
             tab_strip(
                 ui,
                 &[
-                    ("Notes", Action::SelectAuxTab(AuxTab::Notes)),
-                    ("Statistics", Action::SelectAuxTab(AuxTab::Statistics)),
-                    ("Settings", Action::SelectAuxTab(AuxTab::Settings)),
+                    (tab_notes.as_str(), Action::SelectAuxTab(AuxTab::Notes)),
+                    (tab_stats.as_str(), Action::SelectAuxTab(AuxTab::Statistics)),
+                    (tab_settings.as_str(), Action::SelectAuxTab(AuxTab::Settings)),
                 ],
                 active_tab_idx,
             );
@@ -764,12 +824,15 @@ fn render_notes_tab(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
             .with_gap(t.gap_sm),
         |ui| {
             if app.all_notes.is_empty() {
+                let empty_t = i18n::text("no_notes");
+                let empty_h = i18n::text("notes_empty_hint");
+                let cta = i18n::text("return_library");
                 empty_state(
                     ui,
                     IconId::Bookmark,
-                    "No Highlights or Bookmarks",
-                    Some("Add a bookmark while reading to see it collected here."),
-                    Some(("Open Library", Action::SelectNavTab(NavTab::Library))),
+                    &empty_t,
+                    Some(&empty_h),
+                    Some((cta.as_str(), Action::SelectNavTab(NavTab::Library))),
                 );
             } else {
                 for note in &app.all_notes[start..end] {
@@ -834,8 +897,19 @@ fn render_statistics_tab(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
     let report = &app.stats_report;
     let total_time = format_duration_minutes(report.seconds);
     let avg_time = format_duration_minutes(report.average_seconds);
-    let days_str = format!("{} days", report.days);
+    let days_str = i18n::format("days", &[("count", report.days.to_string())]);
     let notes_str = format!("{}", report.annotations);
+
+    let lbl_time = i18n::text("reading_time");
+    let lbl_days = i18n::text("reading_days");
+    let lbl_avg = i18n::text("daily_average");
+    let lbl_notes = i18n::text("annotations_count");
+    let activity_title = i18n::format(
+        "weekly_activity_title",
+        &[("period", report.period_label.clone())],
+    );
+    let ranking_title = i18n::text("reading_ranking");
+    let stats_empty = i18n::text("stats_empty");
 
     ui.vstack(
         LayoutStyle::fill()
@@ -847,10 +921,10 @@ fn render_statistics_tab(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                 if t.scribe { 4 } else { 2 },
                 LayoutStyle::fill_width().with_gap(t.gap_sm),
                 |ui| {
-                    stat_tile(ui, "Weekly Reading", &total_time);
-                    stat_tile(ui, "Active Days", &days_str);
-                    stat_tile(ui, "Daily Average", &avg_time);
-                    stat_tile(ui, "Notes", &notes_str);
+                    stat_tile(ui, &lbl_time, &total_time);
+                    stat_tile(ui, &lbl_days, &days_str);
+                    stat_tile(ui, &lbl_avg, &avg_time);
+                    stat_tile(ui, &lbl_notes, &notes_str);
                 },
             );
 
@@ -862,7 +936,7 @@ fn render_statistics_tab(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                 BoxStyle::bordered(Some(t.palette.paper), t.palette.line, t.rule_width),
                 |ui| {
                     ui.text(
-                        &format!("Reading Activity ({})", report.period_label),
+                        &activity_title,
                         TextStyle::new(t.heading_size, t.palette.ink).with_bold(true),
                     );
                     let max_sec = report
@@ -913,12 +987,12 @@ fn render_statistics_tab(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                 BoxStyle::bordered(Some(t.palette.paper), t.palette.line, t.rule_width),
                 |ui| {
                     ui.text(
-                        "Most Read Books",
+                        &ranking_title,
                         TextStyle::new(t.heading_size, t.palette.ink).with_bold(true),
                     );
                     if report.ranking.is_empty() {
                         ui.text(
-                            "No local reading sessions recorded in this period.",
+                            &stats_empty,
                             TextStyle::new(t.caption_size, t.palette.muted),
                         );
                     } else {
@@ -971,19 +1045,43 @@ fn render_settings_tab(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
     let t = *ui.theme();
     let storage = &app.storage_summary;
     let device_info = format!(
-        "{} ({}x{} logical)  |  Font: {}",
+        "{} ({}x{})  |  {}",
         t.profile.name(),
         t.logical_width,
         t.logical_height,
         app.font_source_label
     );
-    let storage_info = format!(
-        "{} books, {} cached chapters, {} KiB text, {} annotations",
-        storage.books,
-        storage.cached_chapters,
-        storage.body_bytes / 1024,
-        storage.annotations
+    let storage_info = i18n::format(
+        "storage_summary_line",
+        &[
+            ("books", storage.books.to_string()),
+            ("chapters", storage.cached_chapters.to_string()),
+            ("kib", (storage.body_bytes / 1024).to_string()),
+            ("notes", storage.annotations.to_string()),
+        ],
     );
+    let font_store_line = i18n::format(
+        "shared_font_store",
+        &[("path", app.shared_store_root.display().to_string())],
+    );
+
+    let dark_lbl = i18n::text("night_mode");
+    let dark_hint = i18n::text("dark_mode_hint");
+    let sleep_lbl = i18n::text("sleep_cover");
+    let sleep_hint = i18n::text("sleep_cover_hint");
+    let flash_lbl = i18n::text("flash_on_navigation");
+    let flash_hint = i18n::text("flash_on_navigation_hint");
+    let awake_lbl = i18n::text("keep_awake");
+    let awake_hint = i18n::text("keep_awake_hint");
+    let import_title = i18n::text("import_book");
+    let import_count = i18n::format(
+        "importable_files_count",
+        &[("count", app.import_candidates.len().to_string())],
+    );
+    let import_all_lbl = i18n::text("import_all");
+    let login_btn_lbl = i18n::text("login_title");
+    let sleep_btn_lbl = i18n::text("sleep_cover_preview");
+    let exit_btn_lbl = i18n::text("exit_app");
 
     ui.vstack(
         LayoutStyle::fill()
@@ -1003,7 +1101,7 @@ fn render_settings_tab(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                     );
                     ui.text(&storage_info, TextStyle::new(t.meta_size, t.palette.muted));
                     ui.text(
-                        &format!("Shared Font Store: {}", app.shared_store_root.display()),
+                        &font_store_line,
                         TextStyle::new(t.meta_size, t.palette.muted),
                     );
                 },
@@ -1011,29 +1109,29 @@ fn render_settings_tab(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
 
             toggle_row(
                 ui,
-                "Dark Mode",
-                Some("High-contrast night reading palette"),
+                &dark_lbl,
+                Some(&dark_hint),
                 app.preferences.dark_mode,
                 Action::ToggleDarkMode,
             );
             toggle_row(
                 ui,
-                "Sleep Cover",
-                Some("Display active book cover when entering Kindle sleep"),
+                &sleep_lbl,
+                Some(&sleep_hint),
                 app.preferences.sleep_cover,
                 Action::TogglePreference("sleep_cover"),
             );
             toggle_row(
                 ui,
-                "Flash on Navigation",
-                Some("Clean GC16 flash when switching screens"),
+                &flash_lbl,
+                Some(&flash_hint),
                 app.preferences.flash_on_navigation,
                 Action::TogglePreference("flash_on_navigation"),
             );
             toggle_row(
                 ui,
-                "Keep Awake While Reading",
-                Some("Delay idle screensaver during active reading"),
+                &awake_lbl,
+                Some(&awake_hint),
                 app.preferences.keep_awake,
                 Action::TogglePreference("keep_awake"),
             );
@@ -1053,20 +1151,17 @@ fn render_settings_tab(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                         |ui| {
                             ui.vstack(LayoutStyle::fill_width().with_gap(2), |ui| {
                                 ui.text(
-                                    "Local EPUB / TXT Import",
+                                    &import_title,
                                     TextStyle::new(t.body_size, t.palette.ink).with_bold(true),
                                 );
                                 ui.text(
-                                    &format!(
-                                        "{} importable file(s) in imports/",
-                                        app.import_candidates.len()
-                                    ),
+                                    &import_count,
                                     TextStyle::new(t.meta_size, t.palette.muted),
                                 );
                             });
                             action_button(
                                 ui,
-                                "Import All",
+                                &import_all_lbl,
                                 Some(IconId::Download),
                                 false,
                                 !app.import_candidates.is_empty(),
@@ -1081,7 +1176,7 @@ fn render_settings_tab(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                         |ui| {
                             action_button(
                                 ui,
-                                "Sign In / QR",
+                                &login_btn_lbl,
                                 Some(IconId::Lock),
                                 false,
                                 true,
@@ -1089,7 +1184,7 @@ fn render_settings_tab(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                             );
                             action_button(
                                 ui,
-                                "Sleep Cover",
+                                &sleep_btn_lbl,
                                 Some(IconId::Power),
                                 false,
                                 true,
@@ -1097,7 +1192,7 @@ fn render_settings_tab(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                             );
                             action_button(
                                 ui,
-                                "Exit App",
+                                &exit_btn_lbl,
                                 Some(IconId::Close),
                                 false,
                                 true,
@@ -1116,10 +1211,11 @@ pub fn render_sleep_cover_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
     let (title, subtitle, cover): (String, String, Option<GrayImageRef>) =
         if !app.reader.book_id.is_empty() {
             let pct = (app.reader.progress_ratio() * 100.0).round() as u32;
+            let pct_label = i18n::format("reading_progress_pct", &[("pct", pct.to_string())]);
             let sub = if app.reader.book_author.is_empty() {
-                format!("Reading progress {pct}%")
+                pct_label
             } else {
-                format!("{}  |  Reading progress {pct}%", app.reader.book_author)
+                format!("{}  |  {pct_label}", app.reader.book_author)
             };
             (
                 app.reader.book_title.clone(),
@@ -1139,8 +1235,8 @@ pub fn render_sleep_cover_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
             )
         } else {
             (
-                "WeRead".to_owned(),
-                "Kindle E-Ink Reader".to_owned(),
+                i18n::text("app_name"),
+                i18n::text("login_subtitle"),
                 None,
             )
         };
@@ -1166,9 +1262,9 @@ fn render_toast_overlay(ui: &mut Ui<'_, Action>, msg: Option<&str>) {
 
 fn format_book_progress(progress: f32, finished: bool) -> String {
     if finished || progress >= 0.995 {
-        "Finished".to_owned()
+        i18n::text("read_finished")
     } else if progress <= 0.001 {
-        "Unread".to_owned()
+        i18n::text("read_not_started")
     } else {
         format!("{}%", (progress * 100.0).round() as u32)
     }
@@ -1179,8 +1275,11 @@ fn format_duration_minutes(seconds: u64) -> String {
     let hours = total_min / 60;
     let mins = total_min % 60;
     if hours > 0 {
-        format!("{hours}h {mins}m")
+        i18n::format(
+            "hours_minutes",
+            &[("hours", hours.to_string()), ("minutes", mins.to_string())],
+        )
     } else {
-        format!("{mins}m")
+        i18n::format("minutes", &[("count", mins.to_string())])
     }
 }

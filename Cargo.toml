@@ -27,6 +27,8 @@ chrono = { version = "0.4", features = ["serde"] }
 flate2 = "1"
 hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+kindle-bench = { path = "third_party/kindle-dev-kit/crates/kindle-bench" }
+kindle-book-kit = { path = "third_party/kindle-dev-kit/crates/kindle-book-kit" }
 kindle-diag = { path = "third_party/kindle-dev-kit/crates/kindle-diag" }
 kindle-eink-ui = { path = "third_party/kindle-dev-kit/crates/kindle-eink-ui" }
 kindle-fonts = { path = "third_party/kindle-dev-kit/crates/kindle-fonts" }
@@ -67,6 +69,9 @@ panic = "abort"
 
 # Keep hot native E-ink rendering, layout, SQLite, and image-decoding crates at full -O3
 # while shrinking cold application code to minimize cold-start ELF page faults.
+[profile.release.package.kindle-book-kit]
+opt-level = 3
+
 [profile.release.package.kindle-eink-ui]
 opt-level = 3
 

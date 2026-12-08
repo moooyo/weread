@@ -977,6 +977,7 @@ static int run_detached_supervisor(struct weread_sup_hooks *h, bool managed_logs
     cfg.strict_display_ctl = false;
     cfg.cover_sleep_enabled = true;
     cfg.wait_display_ready = true;
+    cfg.pass_device_fds = true;
     cfg.park_with_sigstop = true;
     cfg.cold_restart_on_sleep_timeout = true;
     cfg.poll_interval_ms = 50U;

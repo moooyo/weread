@@ -101,8 +101,8 @@ static void *db_preload_worker(void *arg) {
                       DB_MAIN_MAX_BYTES, "library.sqlite");
     preload_data_file(args->data_dir, "covers/cache-index.sqlite3",
                       DB_COVER_INDEX_MAX_BYTES, "cache-index.sqlite3");
-    preload_data_file(args->data_dir, "glyph-cache.bin",
-                      GLYPH_CACHE_MAX_BYTES, "glyph-cache.bin");
+    preload_data_file(args->data_dir, "eink-glyph-cache.bin",
+                      GLYPH_CACHE_MAX_BYTES, "eink-glyph-cache.bin");
     return NULL;
 }
 

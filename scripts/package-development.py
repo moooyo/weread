@@ -40,6 +40,7 @@ REQUIRED = (
     "weread/app/weread-launcher",
     "weread/app/weread-frame-guard",
     "weread/app/weread-native-query",
+    "weread/app/lib/kindle-launcher-lib.sh",
     "weread/app/README.md",
     "weread/app/THIRD_PARTY_NOTICES.md",
     "weread/app/config/device-profile.example",

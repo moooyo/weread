@@ -1,12 +1,12 @@
-//! Shared-store font discovery and `MADV_RANDOM` memory-mapped font loading
-//! for the zero-Slint `weread` native frontend.
+//! Shared-store font discovery delegating single-`mmap` loading, fingerprinting,
+//! and warm glyph caching to `kindle_eink_ui::SharedFontBundle`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use kindle_eink_ui::{FallbackFont, FontFamily, FontRegistry, SkrifaFace};
-use kindle_fonts::{DEFAULT_SHARED_ROOT, FONTS_SUBDIR, MmapSharedAsset, SharedAssetStore};
+use kindle_eink_ui::{FontFamily, FontRegistry, SharedFontBundle};
+use kindle_fonts::{DEFAULT_SHARED_ROOT, FONTS_SUBDIR, SharedAssetStore};
 use kindle_text_layout::GlyphMeasurer;
 
 /// Embedded lightweight startup CJK subset unpacked by `build.rs` so the
@@ -16,9 +16,10 @@ use kindle_text_layout::GlyphMeasurer;
 static STARTUP_SANS_EMBEDDED: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/fonts/StartupSansSC-Regular.otf"));
 
-/// Loaded font handles shared between `FontRegistry` (rasterization) and
-/// `kindle_text_layout` (direct pagination measurement).
+/// Loaded font handles backed by [`SharedFontBundle`] for both `FontRegistry`
+/// rasterization and `kindle_text_layout` pagination measurement.
 pub struct LoadedFonts {
+    pub bundle: SharedFontBundle,
     pub registry: FontRegistry,
     pub sans_measurer: Arc<dyn GlyphMeasurer + Send + Sync>,
     pub serif_measurer: Arc<dyn GlyphMeasurer + Send + Sync>,
@@ -26,24 +27,36 @@ pub struct LoadedFonts {
     pub sans_path: Option<PathBuf>,
     pub serif_path: Option<PathBuf>,
     pub font_fingerprint: u64,
-    /// Keep `MAP_SHARED + MADV_RANDOM` handles pinned so page-cache sharing is
-    /// guaranteed across processes sharing `/var/local/kindle-shared`.
-    _shared_mappings: Vec<MmapSharedAsset>,
 }
 
 impl LoadedFonts {
     /// Create a zero-I/O fallback font set (ideal for fast unit tests).
     pub fn fallback_only(data_dir: &Path) -> Self {
-        let fallback: Arc<dyn GlyphMeasurer + Send + Sync> = Arc::new(FallbackFont);
+        let bundle =
+            SharedFontBundle::from_paths(data_dir, data_dir.join("shared-fonts"), None, None);
+        Self::from_bundle(bundle)
+    }
+
+    fn from_bundle(bundle: SharedFontBundle) -> Self {
+        let registry = bundle.build_registry(None);
+        let sans_measurer: Arc<dyn GlyphMeasurer + Send + Sync> =
+            Arc::new(bundle.measurer.for_family(FontFamily::Sans));
+        let serif_measurer: Arc<dyn GlyphMeasurer + Send + Sync> =
+            Arc::new(bundle.measurer.for_family(FontFamily::Serif));
+        let shared_store_root = bundle.store_root.clone();
+        let sans_path = bundle.sans_path.clone();
+        let serif_path = bundle.serif_path.clone();
+        let font_fingerprint = bundle.font_fingerprint;
+
         Self {
-            registry: FontRegistry::new_fallback(),
-            sans_measurer: Arc::clone(&fallback),
-            serif_measurer: fallback,
-            shared_store_root: data_dir.join("shared-fonts"),
-            sans_path: None,
-            serif_path: None,
-            font_fingerprint: 0,
-            _shared_mappings: Vec::new(),
+            bundle,
+            registry,
+            sans_measurer,
+            serif_measurer,
+            shared_store_root,
+            sans_path,
+            serif_path,
+            font_fingerprint,
         }
     }
 
@@ -68,14 +81,12 @@ impl LoadedFonts {
     }
 }
 
-/// Resolve and load Sans/Serif OpenType faces using [`SharedAssetStore`]
-/// (`/var/local/kindle-shared`, falling back to `<data_dir>/shared-fonts`)
-/// and [`MmapSharedAsset`] (`MADV_RANDOM`).
+/// Resolve and load Sans/Serif OpenType faces via [`SharedFontBundle`] and
+/// [`SharedAssetStore`] (`/var/local/kindle-shared`, falling back to
+/// `<data_dir>/shared-fonts`), opening each face with a single `MAP_SHARED` +
+/// `MADV_RANDOM` mapping.
 pub fn load_shared_fonts(data_dir: &Path) -> LoadedFonts {
     let store = select_shared_store(data_dir);
-    let mut registry = FontRegistry::new_fallback();
-    let mut mappings = Vec::new();
-
     let search_dirs = candidate_font_dirs(store.root(), data_dir);
     let (mut sans_path, mut serif_path) = find_sans_and_serif_single_pass(&search_dirs);
 
@@ -102,70 +113,13 @@ pub fn load_shared_fonts(data_dir: &Path) -> LoadedFonts {
         sans_path = Some(entry.path);
     }
 
-    let sans_face = sans_path
-        .as_ref()
-        .and_then(|path| load_mapped_skrifa_face(path, &mut mappings));
-    let serif_face = serif_path
-        .as_ref()
-        .and_then(|path| load_mapped_skrifa_face(path, &mut mappings));
-
-    let sans_measurer: Arc<dyn GlyphMeasurer + Send + Sync> = match sans_face {
-        Some(face) => {
-            registry.set_sans(face.clone());
-            face
-        }
-        None => {
-            sans_path = None;
-            Arc::new(FallbackFont)
-        }
-    };
-
-    let serif_measurer: Arc<dyn GlyphMeasurer + Send + Sync> = match serif_face {
-        Some(face) => {
-            registry.set_serif(face.clone());
-            face
-        }
-        None => {
-            serif_path = None;
-            Arc::clone(&sans_measurer)
-        }
-    };
-
-    let font_fingerprint = compute_font_fingerprint(sans_path.as_deref(), serif_path.as_deref());
-    let warm_cache_path = data_dir.join("eink-glyph-cache.bin");
-    let _ = registry.load_warm_cache(&warm_cache_path, font_fingerprint);
-
-    LoadedFonts {
-        registry,
-        sans_measurer,
-        serif_measurer,
-        shared_store_root: store.root().to_path_buf(),
+    let bundle = SharedFontBundle::from_paths(
+        data_dir,
+        store.root().to_path_buf(),
         sans_path,
         serif_path,
-        font_fingerprint,
-        _shared_mappings: mappings,
-    }
-}
-
-fn compute_font_fingerprint(sans: Option<&Path>, serif: Option<&Path>) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut feed = |bytes: &[u8]| {
-        for &b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    };
-    for opt in [sans, serif] {
-        match opt {
-            Some(p) => {
-                feed(p.to_string_lossy().as_bytes());
-                let len = fs::metadata(p).map_or(0u64, |m| m.len());
-                feed(&len.to_le_bytes());
-            }
-            None => feed(&[0u8]),
-        }
-    }
-    h
+    );
+    LoadedFonts::from_bundle(bundle)
 }
 
 /// Scan each candidate directory at most once (short-circuiting as soon as both
@@ -212,19 +166,17 @@ fn find_sans_and_serif_single_pass(dirs: &[PathBuf]) -> (Option<PathBuf>, Option
         fonts.sort_by(|a, b| a.1.cmp(&b.1));
 
         for (lower, path) in &fonts {
-            if sans_best.as_ref().is_none_or(|(rank, _)| *rank > 0) {
-                if let Some(rank) = SANS_PATTERNS.iter().position(|p| lower.contains(p)) {
-                    if sans_best.as_ref().is_none_or(|(best, _)| rank < *best) {
-                        sans_best = Some((rank, path.clone()));
-                    }
-                }
+            if sans_best.as_ref().is_none_or(|(rank, _)| *rank > 0)
+                && let Some(rank) = SANS_PATTERNS.iter().position(|p| lower.contains(p))
+                && sans_best.as_ref().is_none_or(|(best, _)| rank < *best)
+            {
+                sans_best = Some((rank, path.clone()));
             }
-            if serif_best.as_ref().is_none_or(|(rank, _)| *rank > 0) {
-                if let Some(rank) = SERIF_PATTERNS.iter().position(|p| lower.contains(p)) {
-                    if serif_best.as_ref().is_none_or(|(best, _)| rank < *best) {
-                        serif_best = Some((rank, path.clone()));
-                    }
-                }
+            if serif_best.as_ref().is_none_or(|(rank, _)| *rank > 0)
+                && let Some(rank) = SERIF_PATTERNS.iter().position(|p| lower.contains(p))
+                && serif_best.as_ref().is_none_or(|(best, _)| rank < *best)
+            {
+                serif_best = Some((rank, path.clone()));
             }
         }
         // Stop scanning later directories once the primary shared store has both faces.
@@ -266,16 +218,4 @@ fn promote_to_shared_store(store: &SharedAssetStore, source: &Path) -> Option<Pa
     let bytes = fs::read(source).ok()?;
     let entry = store.ensure_repacked_otf(stem, &bytes).ok()?;
     Some(entry.path)
-}
-
-fn load_mapped_skrifa_face(
-    path: &Path,
-    mappings: &mut Vec<MmapSharedAsset>,
-) -> Option<Arc<SkrifaFace>> {
-    // Open with `MAP_SHARED` + `MADV_RANDOM` via `kindle_fonts::MmapSharedAsset`
-    // to suppress sequential readahead on large CJK OpenType fonts.
-    if let Ok(mapped) = MmapSharedAsset::open(path, true) {
-        mappings.push(mapped);
-    }
-    SkrifaFace::from_file(path, 0).ok().map(Arc::new)
 }

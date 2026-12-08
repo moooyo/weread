@@ -115,7 +115,7 @@ fi
     "$REPO_ROOT/third_party/kindle-dev-kit/c/native_query/kindle_evdev_probe.c" \
     "$REPO_ROOT/third_party/kindle-dev-kit/c/native_query/kindle_startup_snapshot.c" -ldl \
     -o "$PROFILE_DIR/weread-native-query"
-"$ZIG_BIN" cc -target arm-linux-musleabihf -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-abi=hard \
+"$ZIG_BIN" cc -target arm-linux-musleabihf -mcpu=cortex_a7 \
     -static -Os -std=c11 -Wall -Wextra -Werror -pthread -s \
     -I "$REPO_ROOT/third_party/kindle-dev-kit/c/hot_pages" \
     -I "$REPO_ROOT/third_party/kindle-dev-kit/c/launcher" \
@@ -138,7 +138,7 @@ fi
     "$REPO_ROOT/third_party/kindle-dev-kit/c/native_query/kindle_startup_snapshot.c" \
     -o "$PROFILE_DIR/weread-launcher"
 
-mkdir -p "$STAGED_APP/config" "$STAGED_APP/licenses/fonts" "$STAGED_APP/licenses/pinyin" "$STAGED_APP/licenses/zip" "$STAGED_APP/licenses/kindle-dev-kit" "$STAGING_ROOT/documents"
+mkdir -p "$STAGED_APP/config" "$STAGED_APP/lib" "$STAGED_APP/licenses/fonts" "$STAGED_APP/licenses/pinyin" "$STAGED_APP/licenses/zip" "$STAGED_APP/licenses/kindle-dev-kit" "$STAGING_ROOT/documents"
 # Remove retired helpers or stale Slint license directories if reusing an older staging tree.
 rm -rf -- \
     "$STAGED_APP/weread-wifi-helper" \
@@ -153,6 +153,7 @@ kindle_stage_binary "$PROFILE_DIR/weread-launcher" "$STAGED_APP/weread-launcher"
 kindle_stage_binary "$PROFILE_DIR/weread-frame-guard" "$STAGED_APP/weread-frame-guard"
 kindle_stage_binary "$PROFILE_DIR/weread-native-query" "$STAGED_APP/weread-native-query"
 install -m 755 "$REPO_ROOT/packaging/kindle/launch.sh" "$STAGING_ROOT/weread/launch.sh"
+install -m 644 "$REPO_ROOT/third_party/kindle-dev-kit/sh/kindle-launcher-lib.sh" "$STAGED_APP/lib/kindle-launcher-lib.sh"
 install -m 755 "$REPO_ROOT/packaging/kindle/document-launcher.sh" "$STAGING_ROOT/documents/weread.sh"
 install -m 644 "$REPO_ROOT/packaging/kindle/device-profile.example" "$STAGED_APP/config/device-profile.example"
 install -m 644 "$REPO_ROOT/packaging/kindle/device-allowlist.example" "$STAGED_APP/config/device-allowlist.example"
@@ -178,8 +179,8 @@ for notice in LICENSE UPSTREAM_REVISION PATCHES.md; do
     install -m 644 "$REPO_ROOT/third_party/kindle-dev-kit/vendor/zip/$notice" "$STAGED_APP/licenses/zip/$notice"
 done
 kindle_stage_notices "$REPO_ROOT/third_party/kindle-dev-kit" "$STAGED_APP/licenses/kindle-dev-kit"
-# Startup subset font, dictionary, and interface strings are embedded in the binary;
-# full Noto CJK fonts are discovered via SharedAssetStore (/var/local/kindle-shared).
+# Startup subset font and interface strings are embedded in the binary;
+# full Noto CJK fonts and the Pinyin dictionary are loaded from /var/local/kindle-shared.
 # Runtime account files and content directories are never package inputs.
 
 if [ "$CARGO_PROFILE" = "release" ]; then

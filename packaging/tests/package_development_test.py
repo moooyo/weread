@@ -37,6 +37,7 @@ BUILD_INPUTS = {
     NATIVE_LAUNCHER: b"\x7fELF synthetic static native launcher\x00\x01",
     FRAME_GUARD: b"\x7fELF synthetic independent native frame guard\x00\x01",
     NATIVE_QUERY: b"\x7fELF synthetic read-only native query bridge\x00\x01",
+    "weread/app/lib/kindle-launcher-lib.sh": b"# Synthetic POSIX launcher helper library.\n",
     "weread/app/README.md": b"# Fixture application\n",
     "weread/app/THIRD_PARTY_NOTICES.md": b"# Fixture dependency notices\n",
     "weread/app/config/device-profile.example": b"scribe\n",

@@ -207,7 +207,7 @@ class WereadLauncherTests(unittest.TestCase):
             self._make_target_elf(target, "v1")
             (data_dir / "library.sqlite").write_bytes(b"A" * 16384)
             (data_dir / "covers/cache-index.sqlite3").write_bytes(b"B" * 8192)
-            (data_dir / "glyph-cache.bin").write_bytes(b"C" * 4096)
+            (data_dir / "eink-glyph-cache.bin").write_bytes(b"C" * 4096)
 
             # Extents: [0, 4096] + [12288, 4096] (8 KiB gap <= 32 KiB -> merged into 16384)
             # plus [81920, 4096] (64 KiB gap > 32 KiB -> separate extent) -> 2 merged extents, 20480 bytes.
@@ -237,7 +237,7 @@ class WereadLauncherTests(unittest.TestCase):
             self.assertIn("hot_pages:loaded:2:20480", lines)
             self.assertIn("db_preload:library.sqlite:16384", lines)
             self.assertIn("db_preload:cache-index.sqlite3:8192", lines)
-            self.assertIn("db_preload:glyph-cache.bin:4096", lines)
+            self.assertIn("db_preload:eink-glyph-cache.bin:4096", lines)
 
             # Mutate binary mtime -> hot-pages.v1 must be rejected as stale.
             trace.unlink()

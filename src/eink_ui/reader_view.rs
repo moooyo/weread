@@ -1,19 +1,34 @@
-//! Direct `kindle_text_layout` reader pagination and unified `ZStack` reader
-//! screen (text canvas + partial-dirty chrome overlay + TOC / Typography /
-//! Frontlight / Refresh / Notes sub-panels).
+//! Zero-clone `kindle-book-kit` reader state (`BookReaderController`,
+//! `ChapterPrelayoutWorker`, `InkAnnotationStore`, `ReaderTypographyPrefs`),
+//! rich-text HTML / highlight span projection (`kindle_text_layout::RichBlock` +
+//! `Ui::rich_text_page`), and unified `ZStack` reader screen.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
+use kindle_book_kit::{
+    AnnotationPageKey, BookReaderController, ChapterPrelayoutWorker, FlushReason, FontChoice,
+    InkAnnotationStore, PageTurnOutcome, PrelayoutKey, ProgressFlushPolicy, ReaderMargins,
+    ReaderTypographyPrefs, page_anchor_hash,
+};
 use kindle_eink_ui::{
-    Align, BoxStyle, CatalogEntry, Edges, FontFamily, IconId, Justify, LayoutStyle, PressStyle,
-    Size, TextAlign, TextStyle, ThemeMetrics, Ui, action_button, catalog_shell, frontlight_panel,
+    Align, BoxStyle, CatalogEntry, Edges, FontFamily, GrayImageRef, IconId, ImageFit,
+    InlineImageSlot, Justify, LayoutStyle, PressStyle, RectI32, RichTextSpan, Size, TextAlign,
+    TextSpanStyle, TextStyle, ThemeMetrics, Ui, action_button, catalog_shell, frontlight_panel,
     icon_button, page_bar, reader_header, reader_toolbar, refresh_policy_panel, segmented_control,
     slider, toggle_row,
 };
+use kindle_hw::refresh::SwipeDirection;
 use kindle_hw::refresh_policy::RefreshPreset;
-use kindle_text_layout::{DocumentPages, GlyphMeasurer, LaidOutPage, LayoutConfig, paginate};
+use kindle_text_layout::{
+    GlyphMeasurer, LaidOutPage, LayoutConfig, RichBlock, RichDocumentPages, RichPageItem,
+    SpanStyle, paginate, paginate_rich_blocks,
+};
 
+use crate::article::ArticleDocument;
 use crate::domain::{Annotation, Bookmark, Chapter};
+use crate::i18n;
 
 use super::Action;
 
@@ -29,17 +44,33 @@ pub enum ReaderSubPanel {
     Notes,
 }
 
-/// Bridge adapting `Arc<dyn GlyphMeasurer + Send + Sync>` to `&impl GlyphMeasurer`.
-struct ArcMeasurer(Arc<dyn GlyphMeasurer + Send + Sync>);
+/// Bridge adapting `Arc<dyn GlyphMeasurer + Send + Sync>` to `GlyphMeasurer`.
+#[derive(Clone)]
+pub struct ArcMeasurer(pub Arc<dyn GlyphMeasurer + Send + Sync>);
 
 impl GlyphMeasurer for ArcMeasurer {
     #[inline]
     fn advance(&self, ch: char, font_size: f32) -> f32 {
         self.0.advance(ch, font_size)
     }
+
+    #[inline]
+    fn kerning(&self, left: char, right: char, font_size: f32) -> f32 {
+        self.0.kerning(left, right, font_size)
+    }
 }
 
-/// Paginated state for the active book and chapter in the native reader.
+/// Resolved inline image anchor produced from `RichDocumentPages`.
+#[derive(Clone, Debug)]
+pub struct ResolvedInlineImage {
+    pub page_index: usize,
+    pub rect: RectI32,
+    pub image: GrayImageRef,
+}
+
+/// Paginated state for the active book and chapter in the native reader,
+/// backed by `kindle-book-kit`'s `BookReaderController`, `ChapterPrelayoutWorker`,
+/// and `InkAnnotationStore`.
 pub struct ReaderState {
     pub book_id: String,
     pub book_title: String,
@@ -48,30 +79,54 @@ pub struct ReaderState {
     pub chapter_index: u32,
     pub chapter_title: String,
     pub source: Arc<str>,
-    pub pages: DocumentPages,
+    pub rich_blocks: Vec<RichBlock>,
+    pub rich_doc: Option<RichDocumentPages>,
+    pub rich_spans: Arc<[RichTextSpan]>,
+    pub inline_images: Vec<ResolvedInlineImage>,
+    pub controller: BookReaderController,
+    pub typography: ReaderTypographyPrefs,
+    pub prelayout: Option<ChapterPrelayoutWorker>,
+    pub prelayout_family: Option<FontFamily>,
+    pub ink_store: InkAnnotationStore,
+    pub ink_path: PathBuf,
     pub layout_config: LayoutConfig,
-    pub page_index: usize,
     pub chrome_visible: bool,
     pub sub_panel: ReaderSubPanel,
     pub toc_page: usize,
     pub notes_page: usize,
     pub bookmarks: Vec<Bookmark>,
     pub annotations: Vec<Annotation>,
-    // Typography settings (logical pixels / tenths).
+    // Typography controls mirrored into `typography: ReaderTypographyPrefs`.
     pub font_family: FontFamily,
     pub font_size_px: u16,
     /// Line height in tenths (`13..=22` -> `1.3..=2.2`).
     pub line_height_tenths: u16,
     /// Horizontal reading margin in logical pixels (`16..=72`).
     pub horiz_margin_px: u16,
-    /// Whether print-grade CJK/Latin typography (punctuation compression,
-    /// CJK-Latin spacing, hanging punctuation, optimal line breaks) is enabled.
+    /// Whether print-grade CJK/Latin typography is enabled.
     pub print_typography: bool,
     pub last_viewport: (u32, u32),
 }
 
 impl ReaderState {
-    pub fn empty(scribe: bool) -> Self {
+    pub fn empty(scribe: bool, data_dir: &Path) -> Self {
+        let mut typography = ReaderTypographyPrefs::for_viewport(if scribe { 930 } else { 632 });
+        let font_size_px = if scribe { 24 } else { 20 };
+        let horiz_margin_px = if scribe { 44 } else { 24 };
+        let v_margin = if scribe { 36 } else { 24 };
+        typography.set_font_size(f32::from(font_size_px));
+        typography.set_line_height(1.6);
+        typography.margins = ReaderMargins {
+            top: v_margin,
+            right: horiz_margin_px,
+            bottom: v_margin,
+            left: horiz_margin_px,
+        };
+        typography.set_print_grade(true);
+
+        let ink_path = data_dir.join("ink-annotations.kink");
+        let ink_store = InkAnnotationStore::load_or_empty(&ink_path).unwrap_or_default();
+
         Self {
             book_id: String::new(),
             book_title: String::new(),
@@ -80,12 +135,17 @@ impl ReaderState {
             chapter_index: 0,
             chapter_title: String::new(),
             source: Arc::from(""),
-            pages: DocumentPages {
-                pages: Vec::new(),
-                total_bytes: 0,
-            },
+            rich_blocks: Vec::new(),
+            rich_doc: None,
+            rich_spans: Arc::from([]),
+            inline_images: Vec::new(),
+            controller: BookReaderController::new("", 0, ProgressFlushPolicy::default()),
+            typography,
+            prelayout: None,
+            prelayout_family: None,
+            ink_store,
+            ink_path,
             layout_config: LayoutConfig::default(),
-            page_index: 0,
             chrome_visible: false,
             sub_panel: ReaderSubPanel::None,
             toc_page: 0,
@@ -93,9 +153,9 @@ impl ReaderState {
             bookmarks: Vec::new(),
             annotations: Vec::new(),
             font_family: FontFamily::Serif,
-            font_size_px: if scribe { 24 } else { 20 },
+            font_size_px,
             line_height_tenths: 16,
-            horiz_margin_px: if scribe { 44 } else { 24 },
+            horiz_margin_px,
             print_typography: true,
             last_viewport: (0, 0),
         }
@@ -105,65 +165,332 @@ impl ReaderState {
         if theme.scribe { 36 } else { 24 }
     }
 
-    /// Re-paginate `self.source` for `viewport` `(logical_w, logical_h)` using
-    /// `measurer`, keeping the current byte offset anchored on screen.
+    /// Synchronize flat typography fields into [`ReaderTypographyPrefs`] and
+    /// compute the [`LayoutConfig`] for `theme`.
+    pub fn build_layout_config(&mut self, theme: &ThemeMetrics) -> LayoutConfig {
+        let v_margin = Self::vertical_margin_px(theme);
+        let h_margin = self.horiz_margin_px.clamp(12, 96);
+        self.typography.font_choice = match self.font_family {
+            FontFamily::Serif => FontChoice::Songti,
+            FontFamily::Sans => FontChoice::Heiti,
+        };
+        self.typography
+            .set_font_size(f32::from(self.font_size_px.clamp(14, 40)));
+        self.typography
+            .set_line_height(f32::from(self.line_height_tenths.clamp(12, 24)) / 10.0);
+        self.typography.paragraph_spacing_px = f32::from(self.font_size_px) * 0.45;
+        self.typography.first_line_indent_em = 2.0;
+        self.typography.margins = ReaderMargins {
+            top: v_margin,
+            right: h_margin,
+            bottom: v_margin,
+            left: h_margin,
+        };
+        self.typography.set_print_grade(self.print_typography);
+        self.typography.dark_mode = theme.dark_surface;
+
+        self.typography
+            .to_layout_config(theme.logical_width as f32, theme.logical_height as f32, None)
+    }
+
+    /// Deterministic layout fingerprint covering typography settings + viewport.
+    pub fn layout_fingerprint(&self, theme: &ThemeMetrics) -> u64 {
+        self.typography
+            .layout_fingerprint(theme.logical_width, theme.logical_height)
+    }
+
+    /// Ensure the background [`ChapterPrelayoutWorker`] is running for `self.font_family`.
+    pub fn ensure_prelayout_worker(
+        &mut self,
+        measurer: Arc<dyn GlyphMeasurer + Send + Sync>,
+    ) -> &ChapterPrelayoutWorker {
+        let needs_spawn = self.prelayout.is_none() || self.prelayout_family != Some(self.font_family);
+        if needs_spawn {
+            let worker = ChapterPrelayoutWorker::new(Arc::new(ArcMeasurer(measurer)), 3);
+            self.prelayout = Some(worker);
+            self.prelayout_family = Some(self.font_family);
+        }
+        self.prelayout.as_ref().expect("prelayout worker spawned")
+    }
+
+    /// Drop any pre-laid-out chapters (e.g. after typography changes or before honest benchmarks).
+    pub fn clear_prelayout_cache(&self) {
+        if let Some(worker) = &self.prelayout {
+            worker.cancel_pending();
+            worker.clear_ready();
+        }
+    }
+
+    /// Reset controller for a new book while preserving flush policy.
+    pub fn reset_for_book(&mut self, book_id: &str, chapter_count: usize) {
+        let policy = self.controller.flush_policy();
+        self.controller = BookReaderController::new(book_id, chapter_count, policy);
+        self.clear_prelayout_cache();
+    }
+
+    /// Prepare rich-text blocks, flattened text, and byte-range spans from
+    /// optional chapter HTML, fallback plain text, and chapter annotations.
+    pub fn set_chapter_content(
+        &mut self,
+        html: Option<&str>,
+        plain_text: &str,
+        theme: &ThemeMetrics,
+    ) {
+        let mut rich_blocks = Vec::new();
+        let mut flattened = String::new();
+        let mut spans = Vec::new();
+
+        if let Some(raw_html) = html
+            && !raw_html.trim().is_empty()
+            && let Ok(doc) = ArticleDocument::parse_checked(raw_html, plain_text)
+            && !doc.is_empty()
+        {
+            rich_blocks = doc.to_rich_blocks();
+            for block in &rich_blocks {
+                match block {
+                    RichBlock::Heading { text, .. } => {
+                        if !flattened.is_empty() {
+                            flattened.push('\n');
+                        }
+                        let start = flattened.len();
+                        flattened.push_str(text);
+                        let end = flattened.len();
+                        spans.push(RichTextSpan::new(
+                            start,
+                            end,
+                            TextSpanStyle {
+                                bold: true,
+                                ..TextSpanStyle::default()
+                            },
+                        ));
+                    }
+                    RichBlock::Paragraph {
+                        text,
+                        spans: block_spans,
+                        quote_bar,
+                        ..
+                    } => {
+                        if !flattened.is_empty() {
+                            flattened.push('\n');
+                        }
+                        let base = flattened.len();
+                        flattened.push_str(text);
+                        let end = flattened.len();
+                        if *quote_bar {
+                            spans.push(RichTextSpan::new(
+                                base,
+                                end,
+                                TextSpanStyle {
+                                    dashed_underline: true,
+                                    fg_override: Some(theme.palette.secondary),
+                                    ..TextSpanStyle::default()
+                                },
+                            ));
+                        }
+                        for st in block_spans {
+                            let s = base.saturating_add(st.start).min(end);
+                            let e = base.saturating_add(st.end).min(end);
+                            if s < e {
+                                let style = match st.style {
+                                    SpanStyle::Bold | SpanStyle::Heading(_) => TextSpanStyle {
+                                        bold: true,
+                                        ..TextSpanStyle::default()
+                                    },
+                                    SpanStyle::Highlight => TextSpanStyle {
+                                        highlight_bg: Some(theme.palette.pale),
+                                        underline: true,
+                                        ..TextSpanStyle::default()
+                                    },
+                                    SpanStyle::Quote | SpanStyle::Italic => TextSpanStyle {
+                                        fg_override: Some(theme.palette.secondary),
+                                        ..TextSpanStyle::default()
+                                    },
+                                    _ => TextSpanStyle::default(),
+                                };
+                                spans.push(RichTextSpan::new(s, e, style));
+                            }
+                        }
+                    }
+                    RichBlock::Image { caption, .. } => {
+                        if let Some(cap) = caption
+                            && !cap.trim().is_empty()
+                        {
+                            if !flattened.is_empty() {
+                                flattened.push('\n');
+                            }
+                            let start = flattened.len();
+                            flattened.push_str(cap);
+                            let end = flattened.len();
+                            spans.push(RichTextSpan::new(
+                                start,
+                                end,
+                                TextSpanStyle {
+                                    fg_override: Some(theme.palette.muted),
+                                    ..TextSpanStyle::default()
+                                },
+                            ));
+                        }
+                    }
+                    RichBlock::Divider => {
+                        if !flattened.is_empty() {
+                            flattened.push('\n');
+                        }
+                        flattened.push_str("────────");
+                    }
+                }
+            }
+        }
+
+        if flattened.trim().is_empty() {
+            flattened = if plain_text.trim().is_empty() {
+                i18n::text("no_content")
+            } else {
+                plain_text.to_owned()
+            };
+        }
+
+        self.source = Arc::from(flattened);
+        self.rich_blocks = rich_blocks;
+        self.inline_images.clear();
+        self.rebuild_rich_spans(spans, theme);
+    }
+
+    fn rebuild_rich_spans(&mut self, mut base_spans: Vec<RichTextSpan>, theme: &ThemeMetrics) {
+        // Overlay saved user annotations (highlights/thoughts) for the active chapter.
+        for ann in &self.annotations {
+            if ann.chapter_index != self.chapter_index || ann.end <= ann.start {
+                continue;
+            }
+            let b_start = self.byte_offset_for_char(ann.start);
+            let b_end = self.byte_offset_for_char(ann.end);
+            if b_start < b_end {
+                base_spans.push(RichTextSpan::new(
+                    b_start,
+                    b_end,
+                    TextSpanStyle {
+                        underline: true,
+                        dashed_underline: !ann.note.is_empty(),
+                        highlight_bg: Some(theme.palette.pale),
+                        ..TextSpanStyle::default()
+                    },
+                ));
+            }
+        }
+        base_spans.sort_by_key(|s| (s.byte_start, s.byte_end));
+        self.rich_spans = Arc::from(base_spans);
+    }
+
+    /// Install pre-laid-out `Arc<LaidOutPage>` pages from `ChapterPrelayoutWorker`
+    /// with zero re-layout and zero page cloning.
+    pub fn install_prelayout_chapter(
+        &mut self,
+        chapter_index: u32,
+        pages: Vec<Arc<LaidOutPage>>,
+        total_bytes: usize,
+        config: LayoutConfig,
+        target_byte_offset: Option<usize>,
+        start_at_end: bool,
+        theme: &ThemeMetrics,
+    ) -> Option<FlushReason> {
+        self.layout_config = config;
+        self.last_viewport = (theme.logical_width, theme.logical_height);
+        self.controller.set_chapter_count(self.chapters.len().max(1));
+        self.controller.set_chapter_arc_pages(
+            chapter_index as usize,
+            pages,
+            total_bytes,
+            target_byte_offset,
+            start_at_end,
+            Instant::now(),
+        )
+    }
+
+    /// Re-paginate `self.source` for `theme` using `measurer`, keeping the
+    /// current byte offset anchored on screen via `BookReaderController`.
     pub fn repaginate(
         &mut self,
         theme: &ThemeMetrics,
         measurer: Arc<dyn GlyphMeasurer + Send + Sync>,
         target_byte_offset: Option<usize>,
-    ) {
+    ) -> Option<FlushReason> {
         let prev_byte = target_byte_offset.unwrap_or_else(|| self.current_byte_offset());
-        let v_margin = Self::vertical_margin_px(theme);
-        let h_margin = self.horiz_margin_px.clamp(12, 96);
-        let text_w = (theme.logical_width as i32 - 2 * i32::from(h_margin)).max(120) as f32;
-        let text_h = (theme.logical_height as i32 - 2 * i32::from(v_margin)).max(120) as f32;
+        let config = self.build_layout_config(theme);
 
-        let print_typography = self.print_typography;
-        let config = LayoutConfig {
-            width: text_w,
-            height: text_h,
-            first_page_height: None,
-            font_size: f32::from(self.font_size_px.clamp(14, 40)),
-            line_height_multiplier: f32::from(self.line_height_tenths.clamp(12, 24)) / 10.0,
-            paragraph_spacing: f32::from(self.font_size_px) * 0.45,
-            first_line_indent_em: 2.0,
-            justify: true,
-            prevent_orphans: true,
-            letter_spacing_em: 0.0,
-            punctuation_compression: print_typography,
-            cjk_latin_spacing: print_typography,
-            hanging_punctuation: print_typography,
-            optimal_line_break: print_typography,
-        };
-
-        let body: &str = if self.source.trim().is_empty() {
-            "No cached chapter content available."
-        } else {
-            &self.source
-        };
         if self.source.trim().is_empty() {
-            self.source = Arc::from(body);
+            self.source = Arc::from(i18n::text("no_content"));
         }
 
-        let pages = paginate(&self.source, &config, &ArcMeasurer(measurer));
-        let next_page = pages.page_for_byte_offset(prev_byte);
+        let adapter = ArcMeasurer(measurer);
+        let doc = paginate(&self.source, &config, &adapter);
+        self.rich_doc = if !self.rich_blocks.is_empty() {
+            Some(paginate_rich_blocks(&self.rich_blocks, &config, &adapter))
+        } else {
+            None
+        };
+
         self.layout_config = config;
-        self.pages = pages;
-        self.page_index = next_page.min(self.pages.page_count().saturating_sub(1));
         self.last_viewport = (theme.logical_width, theme.logical_height);
+        self.controller.set_chapter_count(self.chapters.len().max(1));
+        self.controller.set_chapter_pages(
+            self.chapter_index as usize,
+            doc,
+            Some(prev_byte),
+            false,
+            Instant::now(),
+        )
     }
 
+    /// Enqueue neighboring chapters (`next`, then `prev`) into the background
+    /// [`ChapterPrelayoutWorker`] so crossing chapter boundaries is instant.
+    pub fn enqueue_neighbor_prelayout(
+        &mut self,
+        theme: &ThemeMetrics,
+        measurer: Arc<dyn GlyphMeasurer + Send + Sync>,
+        next_text: Option<Arc<str>>,
+        prev_text: Option<Arc<str>>,
+    ) {
+        if next_text.is_none() && prev_text.is_none() {
+            return;
+        }
+        let config = self.layout_config;
+        let fp = self.layout_fingerprint(theme);
+        let cur = self.chapter_index as usize;
+        let worker = self.ensure_prelayout_worker(measurer);
+        let _ = worker.enqueue_neighbors(cur, next_text, prev_text, config, fp);
+    }
+
+    /// Try to consume an already pre-laid-out chapter from `ChapterPrelayoutWorker`.
+    pub fn take_prelaid_chapter(
+        &self,
+        chapter_index: u32,
+        theme: &ThemeMetrics,
+    ) -> Option<kindle_book_kit::PrelayoutChapter> {
+        let worker = self.prelayout.as_ref()?;
+        let key = PrelayoutKey {
+            chapter_index: chapter_index as usize,
+            layout_fingerprint: self.layout_fingerprint(theme),
+        };
+        worker.take_ready(key)
+    }
+
+    #[inline]
+    pub fn page_index(&self) -> usize {
+        self.controller.page_index()
+    }
+
+    #[inline]
     pub fn page_count(&self) -> usize {
-        self.pages.page_count().max(1)
+        self.controller.page_count().max(1)
     }
 
-    pub fn current_page(&self) -> Option<&LaidOutPage> {
-        self.pages.page(self.page_index)
+    /// Borrow the active page via O(1) `Arc` refcount bump (zero line cloning).
+    #[inline]
+    pub fn current_page(&self) -> Option<Arc<LaidOutPage>> {
+        self.controller.current_page()
     }
 
     pub fn current_byte_offset(&self) -> usize {
-        self.current_page().map_or(0, |p| p.byte_start)
+        self.controller.current_byte_offset()
     }
 
     pub fn current_char_offset(&self) -> u32 {
@@ -184,8 +511,94 @@ impl ReaderState {
 
     pub fn progress_ratio(&self) -> f32 {
         let total_chapters = self.chapters.len().max(1) as f32;
-        let chapter_frac = (self.page_index as f32 + 1.0) / (self.page_count() as f32);
+        let chapter_frac = (self.page_index() as f32 + 1.0) / (self.page_count() as f32);
         ((self.chapter_index as f32 + chapter_frac) / total_chapters).clamp(0.0, 1.0)
+    }
+
+    /// Turn one page forward via [`BookReaderController::turn_next`].
+    pub fn turn_next(&mut self, swipe: Option<SwipeDirection>) -> PageTurnOutcome {
+        self.controller.turn_next(swipe, Instant::now())
+    }
+
+    /// Turn one page backward via [`BookReaderController::turn_prev`].
+    pub fn turn_prev(&mut self, swipe: Option<SwipeDirection>) -> PageTurnOutcome {
+        self.controller.turn_prev(swipe, Instant::now())
+    }
+
+    /// Compute the deterministic [`AnnotationPageKey`] for the active reader
+    /// page so Scribe Wacom EMR ink strokes bind stably to `(book, chapter, text)`.
+    pub fn current_annotation_key(&self) -> Option<AnnotationPageKey> {
+        if self.book_id.is_empty() {
+            return None;
+        }
+        let page = self.current_page()?;
+        let start = page.byte_start.min(self.source.len());
+        let end = page.byte_end.min(self.source.len()).max(start);
+        let anchor = if start < end && self.source.is_char_boundary(start) && self.source.is_char_boundary(end) {
+            page_anchor_hash(&self.source[start..end])
+        } else {
+            start as u64
+        };
+        Some(AnnotationPageKey::new(
+            self.book_id.clone(),
+            self.chapter_index as usize,
+            anchor,
+        ))
+    }
+
+    /// Persist dirty EMR ink annotations atomically to `<data_dir>/ink-annotations.kink`.
+    pub fn save_ink_if_dirty(&mut self) {
+        if self.ink_store.is_dirty() {
+            let _ = self.ink_store.save_atomic(&self.ink_path, false);
+        }
+    }
+
+    /// Inline image slots anchored to the current page (when rich HTML images exist).
+    pub fn inline_images_for_current_page(&self) -> Arc<[InlineImageSlot]> {
+        let cur = self.page_index();
+        let slots: Vec<InlineImageSlot> = self
+            .inline_images
+            .iter()
+            .filter(|img| img.page_index == cur)
+            .map(|img| InlineImageSlot {
+                rect: img.rect,
+                image: img.image.clone(),
+                fit: ImageFit::Contain,
+            })
+            .collect();
+        Arc::from(slots)
+    }
+
+    /// Attach a decoded inline image to matching [`RichPageItem::Image`] slots.
+    pub fn attach_inline_image(&mut self, image_id: &str, image: GrayImageRef) {
+        let Some(ref rich) = self.rich_doc else {
+            return;
+        };
+        for page in &rich.pages {
+            for item in &page.items {
+                if let RichPageItem::Image {
+                    image_id: id,
+                    x,
+                    y,
+                    width,
+                    height,
+                    ..
+                } = item
+                    && id == image_id
+                {
+                    self.inline_images.push(ResolvedInlineImage {
+                        page_index: page.page_index,
+                        rect: RectI32::new(
+                            x.round() as i32,
+                            y.round() as i32,
+                            width.round() as i32,
+                            height.round() as i32,
+                        ),
+                        image: image.clone(),
+                    });
+                }
+            }
+        }
     }
 
     pub fn is_current_page_bookmarked(&self) -> bool {
@@ -209,7 +622,8 @@ impl ReaderState {
 }
 
 /// Render the complete reader screen as a unified `ZStack`:
-/// - Bottom layer: direct `TextPage` node (never rebuilt as a bitmap side-channel).
+/// - Bottom layer: direct `rich_text_page` node supporting headings, quotes,
+///   highlights, and inline image slots.
 /// - Top layer: optional `reader_header` + `reader_toolbar` chrome or sub-panel.
 #[allow(clippy::too_many_arguments)]
 pub fn render_reader_screen(
@@ -234,24 +648,28 @@ pub fn render_reader_screen(
     let h_margin = reader.horiz_margin_px.clamp(12, 96);
 
     ui.zstack(LayoutStyle::fill(), |ui| {
-        // Bottom layer: crisp paginated TextPage filling the viewport.
+        // Bottom layer: crisp paginated rich text page filling the viewport.
         ui.panel(
             LayoutStyle::fill().with_padding(Edges::vh(v_margin, h_margin)),
             BoxStyle::solid(t.palette.paper),
             |ui| {
                 if let Some(page) = reader.current_page() {
-                    ui.text_page(
+                    let inline_imgs = reader.inline_images_for_current_page();
+                    ui.rich_text_page(
                         Arc::clone(&reader.source),
-                        page.clone(),
+                        (*page).clone(),
                         reader.layout_config,
                         reader.font_family,
                         t.palette.ink,
                         Some(t.palette.paper),
+                        Arc::clone(&reader.rich_spans),
+                        inline_imgs,
                         LayoutStyle::fill(),
                     );
                 } else {
+                    let empty_msg = i18n::text("no_content");
                     ui.text(
-                        "No cached content for this chapter.",
+                        &empty_msg,
                         TextStyle::new(t.body_size, t.palette.secondary)
                             .with_align(TextAlign::Center),
                     );
@@ -264,23 +682,36 @@ pub fn render_reader_screen(
             let subtitle = format!(
                 "{}  ({}/{})",
                 reader.chapter_title,
-                reader.page_index + 1,
+                reader.page_index() + 1,
                 reader.page_count()
             );
             let pct = (reader.progress_ratio() * 100.0).round() as u32;
-            let page_label = format!("{}% ({}/{})", pct, reader.page_index + 1, reader.page_count());
+            let page_label = format!(
+                "{}% ({}/{})",
+                pct,
+                reader.page_index() + 1,
+                reader.page_count()
+            );
             let bookmarked = reader.is_current_page_bookmarked();
+            let fallback_title = i18n::text("reading_current");
+            let header_title = if reader.book_title.is_empty() {
+                fallback_title.as_str()
+            } else {
+                reader.book_title.as_str()
+            };
+
+            let lbl_toc = i18n::text("catalog");
+            let lbl_typo = i18n::text("typography");
+            let lbl_light = i18n::text("brightness");
+            let lbl_refresh = i18n::text("refresh_label");
+            let lbl_notes = i18n::text("notes");
 
             ui.vstack(
                 LayoutStyle::fill().with_justify(Justify::SpaceBetween),
                 |ui| {
                     reader_header(
                         ui,
-                        if reader.book_title.is_empty() {
-                            "Reader"
-                        } else {
-                            &reader.book_title
-                        },
+                        header_title,
                         Some(&subtitle),
                         Action::BackToLibrary,
                         Some((bookmarked, Action::ReaderToggleBookmark)),
@@ -326,31 +757,31 @@ pub fn render_reader_screen(
                             &[
                                 (
                                     IconId::Toc,
-                                    "TOC",
+                                    lbl_toc.as_str(),
                                     reader.sub_panel == ReaderSubPanel::Toc,
                                     Action::ReaderSetSubPanel(ReaderSubPanel::Toc),
                                 ),
                                 (
                                     IconId::Sliders,
-                                    "Aa",
+                                    lbl_typo.as_str(),
                                     reader.sub_panel == ReaderSubPanel::Typography,
                                     Action::ReaderSetSubPanel(ReaderSubPanel::Typography),
                                 ),
                                 (
                                     IconId::Light,
-                                    "Light",
+                                    lbl_light.as_str(),
                                     reader.sub_panel == ReaderSubPanel::Frontlight,
                                     Action::ReaderSetSubPanel(ReaderSubPanel::Frontlight),
                                 ),
                                 (
                                     IconId::Refresh,
-                                    "Refresh",
+                                    lbl_refresh.as_str(),
                                     reader.sub_panel == ReaderSubPanel::RefreshPolicy,
                                     Action::ReaderSetSubPanel(ReaderSubPanel::RefreshPolicy),
                                 ),
                                 (
                                     IconId::Bookmark,
-                                    "Notes",
+                                    lbl_notes.as_str(),
                                     reader.sub_panel == ReaderSubPanel::Notes,
                                     Action::ReaderSetSubPanel(ReaderSubPanel::Notes),
                                 ),
@@ -392,7 +823,7 @@ fn render_toc_overlay(ui: &mut Ui<'_, Action>, reader: &ReaderState) {
             if ch.cached {
                 format!("#{}", ch.index + 1)
             } else {
-                format!("#{} (online)", ch.index + 1)
+                i18n::format("online_chapter_tag", &[("index", (ch.index + 1).to_string())])
             }
         })
         .collect();
@@ -408,9 +839,10 @@ fn render_toc_overlay(ui: &mut Ui<'_, Action>, reader: &ReaderState) {
         })
         .collect();
 
+    let title = i18n::text("catalog");
     catalog_shell(
         ui,
-        "Table of Contents",
+        &title,
         &entries,
         page + 1,
         total_pages,
@@ -426,6 +858,17 @@ fn render_typography_panel(ui: &mut Ui<'_, Action>, reader: &ReaderState, dark_m
     let lh_label = format!("{:.1}x", f32::from(reader.line_height_tenths) / 10.0);
     let margin_label = format!("{} px", reader.horiz_margin_px);
 
+    let panel_title = i18n::text("typography");
+    let song_lbl = i18n::text("song_font_short");
+    let hei_lbl = i18n::text("hei_font_short");
+    let font_size_lbl = i18n::text("font_size");
+    let line_spacing_lbl = i18n::text("line_spacing");
+    let margin_lbl = i18n::text("margin");
+    let print_lbl = i18n::text("print_typography");
+    let print_hint = i18n::text("print_typography_hint");
+    let dark_lbl = i18n::text("night_mode");
+    let dark_hint = i18n::text("dark_mode_hint");
+
     ui.panel(
         LayoutStyle::fill_width()
             .with_padding(Edges::all(t.margin))
@@ -438,7 +881,7 @@ fn render_typography_panel(ui: &mut Ui<'_, Action>, reader: &ReaderState, dark_m
                     .with_justify(Justify::SpaceBetween),
                 |ui| {
                     ui.text(
-                        "Typography & Display",
+                        &panel_title,
                         TextStyle::new(t.heading_size, t.palette.ink).with_bold(true),
                     );
                     icon_button(
@@ -453,8 +896,8 @@ fn render_typography_panel(ui: &mut Ui<'_, Action>, reader: &ReaderState, dark_m
             segmented_control(
                 ui,
                 &[
-                    ("Serif", Action::ReaderSetFontFamily(FontFamily::Serif)),
-                    ("Sans", Action::ReaderSetFontFamily(FontFamily::Sans)),
+                    (song_lbl.as_str(), Action::ReaderSetFontFamily(FontFamily::Serif)),
+                    (hei_lbl.as_str(), Action::ReaderSetFontFamily(FontFamily::Sans)),
                 ],
                 if reader.font_family == FontFamily::Serif {
                     0
@@ -465,7 +908,7 @@ fn render_typography_panel(ui: &mut Ui<'_, Action>, reader: &ReaderState, dark_m
 
             slider(
                 ui,
-                "Font Size",
+                &font_size_lbl,
                 i32::from(reader.font_size_px),
                 16,
                 38,
@@ -476,7 +919,7 @@ fn render_typography_panel(ui: &mut Ui<'_, Action>, reader: &ReaderState, dark_m
 
             slider(
                 ui,
-                "Line Height",
+                &line_spacing_lbl,
                 i32::from(reader.line_height_tenths),
                 13,
                 22,
@@ -487,7 +930,7 @@ fn render_typography_panel(ui: &mut Ui<'_, Action>, reader: &ReaderState, dark_m
 
             slider(
                 ui,
-                "Horizontal Margin",
+                &margin_lbl,
                 i32::from(reader.horiz_margin_px),
                 16,
                 64,
@@ -498,16 +941,16 @@ fn render_typography_panel(ui: &mut Ui<'_, Action>, reader: &ReaderState, dark_m
 
             toggle_row(
                 ui,
-                "Print Typography",
-                Some("Punctuation squeeze, CJK-Latin spacing & hanging"),
+                &print_lbl,
+                Some(&print_hint),
                 reader.print_typography,
                 Action::ReaderTogglePrintTypography,
             );
 
             toggle_row(
                 ui,
-                "Dark Mode",
-                Some("Invert paper and ink tones for low-light reading"),
+                &dark_lbl,
+                Some(&dark_hint),
                 dark_mode,
                 Action::ToggleDarkMode,
             );
@@ -524,6 +967,14 @@ fn render_reader_notes_panel(ui: &mut Ui<'_, Action>, reader: &ReaderState) {
     let start = page * per_page;
     let end = (start + per_page).min(total_items);
 
+    let title = i18n::text("my_notes");
+    let mark_btn_lbl = if reader.is_current_page_bookmarked() {
+        i18n::text("remove_bookmark")
+    } else {
+        i18n::text("add_bookmark")
+    };
+    let empty_lbl = i18n::text("no_annotations");
+
     ui.panel(
         LayoutStyle::fill_width()
             .with_padding(Edges::all(t.margin))
@@ -536,7 +987,7 @@ fn render_reader_notes_panel(ui: &mut Ui<'_, Action>, reader: &ReaderState) {
                     .with_justify(Justify::SpaceBetween),
                 |ui| {
                     ui.text(
-                        "Bookmarks & Notes",
+                        &title,
                         TextStyle::new(t.heading_size, t.palette.ink).with_bold(true),
                     );
                     ui.hstack(
@@ -546,11 +997,7 @@ fn render_reader_notes_panel(ui: &mut Ui<'_, Action>, reader: &ReaderState) {
                         |ui| {
                             action_button(
                                 ui,
-                                if reader.is_current_page_bookmarked() {
-                                    "Remove Mark"
-                                } else {
-                                    "Add Mark"
-                                },
+                                &mark_btn_lbl,
                                 Some(IconId::Bookmark),
                                 false,
                                 true,
@@ -569,12 +1016,11 @@ fn render_reader_notes_panel(ui: &mut Ui<'_, Action>, reader: &ReaderState) {
 
             if total_items == 0 {
                 ui.panel(
-                    LayoutStyle::fill_width()
-                        .with_padding(Edges::vh(t.gap_md, t.gap_sm)),
+                    LayoutStyle::fill_width().with_padding(Edges::vh(t.gap_md, t.gap_sm)),
                     BoxStyle::solid(t.palette.pale),
                     |ui| {
                         ui.text(
-                            "No bookmarks or highlights for this book yet.",
+                            &empty_lbl,
                             TextStyle::new(t.caption_size, t.palette.secondary),
                         );
                     },
@@ -584,11 +1030,17 @@ fn render_reader_notes_panel(ui: &mut Ui<'_, Action>, reader: &ReaderState) {
                     if idx < reader.bookmarks.len() {
                         let bm = &reader.bookmarks[idx];
                         let title = if bm.label.is_empty() {
-                            format!("Bookmark - Ch. {}", bm.chapter_index + 1)
+                            i18n::format(
+                                "bookmark_label",
+                                &[("index", (bm.chapter_index + 1).to_string())],
+                            )
                         } else {
                             bm.label.clone()
                         };
-                        let meta = format!("Ch. {}  offset {}", bm.chapter_index + 1, bm.char_offset);
+                        let meta = i18n::format(
+                            "chapter_label",
+                            &[("index", (bm.chapter_index + 1).to_string())],
+                        );
                         let row = ui.panel(
                             LayoutStyle::fill_width()
                                 .with_height(Size::Fixed(t.touch))
@@ -635,7 +1087,10 @@ fn render_reader_notes_panel(ui: &mut Ui<'_, Action>, reader: &ReaderState) {
                         } else {
                             ann.note.as_str()
                         };
-                        let meta = format!("Ch. {}", ann.chapter_index + 1);
+                        let meta = i18n::format(
+                            "chapter_label",
+                            &[("index", (ann.chapter_index + 1).to_string())],
+                        );
                         let row = ui.panel(
                             LayoutStyle::fill_width()
                                 .with_height(Size::Fixed(t.touch))

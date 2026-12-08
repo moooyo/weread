@@ -994,6 +994,69 @@ impl ArticleDocument {
         self.blocks.is_empty()
     }
 
+    /// Project parsed article/chapter blocks into `kindle_text_layout::RichBlock`
+    /// items preserving headings, blockquotes, paragraphs, and inline image slots.
+    pub fn to_rich_blocks(&self) -> Vec<kindle_text_layout::RichBlock> {
+        use kindle_text_layout::{RichBlock, SpanStyle, StyledSpan};
+
+        let mut out = Vec::with_capacity(self.blocks.len());
+        for block in &self.blocks {
+            match block {
+                SourceBlock::Text {
+                    kind: TextKind::Heading,
+                    text,
+                } => {
+                    if !text.trim().is_empty() {
+                        out.push(RichBlock::Heading {
+                            level: 2,
+                            text: text.clone(),
+                        });
+                    }
+                }
+                SourceBlock::Text {
+                    kind: TextKind::Quote,
+                    text,
+                } => {
+                    if !text.trim().is_empty() {
+                        out.push(RichBlock::Paragraph {
+                            text: text.clone(),
+                            spans: vec![StyledSpan {
+                                start: 0,
+                                end: text.len(),
+                                style: SpanStyle::Quote,
+                                link_id: None,
+                            }],
+                            indent_em: 0.0,
+                            quote_bar: true,
+                        });
+                    }
+                }
+                SourceBlock::Text {
+                    kind: TextKind::Paragraph,
+                    text,
+                } => {
+                    if !text.trim().is_empty() {
+                        out.push(RichBlock::Paragraph {
+                            text: text.clone(),
+                            spans: Vec::new(),
+                            indent_em: 2.0,
+                            quote_bar: false,
+                        });
+                    }
+                }
+                SourceBlock::Image { image, .. } => {
+                    out.push(RichBlock::Image {
+                        image_id: image.id.clone(),
+                        width_px: 640,
+                        height_px: 420,
+                        caption: (!image.caption.is_empty()).then(|| image.caption.clone()),
+                    });
+                }
+            }
+        }
+        out
+    }
+
     pub fn try_plain_text(&self) -> Result<AdmittedLayout<String>, LayoutLimitError> {
         let budget = LayoutBudget::default();
         let _document = budget.hold_lease(&self.admission)?;
