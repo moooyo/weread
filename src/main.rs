@@ -172,7 +172,7 @@ fn run_bench_with_backend<B: DisplayBackend>(
     out_path: &PathBuf,
 ) -> Result<()> {
     // Frame 0: measure real first screen (including wait_for_complete).
-    let _ = rt.render_frame(RefreshIntent::Auto)?;
+    let _ = rt.render_frame(RefreshIntent::FastFirstScreen { fast_text: true })?;
     rt.backend_mut().wait_for_complete()?;
     let first_screen_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -325,17 +325,19 @@ fn run_kindle_mode(t0: Instant, args: &CliArgs, config: EinkAppConfig) -> Result
         return run_bench_with_backend(t0, "kindle", &args.screen, rt, bench_path);
     }
 
-    let mut core = EventLoopCore::new(rt)?.with_sleep_cover_hook(|runtime, allow_cover| {
-        if allow_cover && runtime.app().preferences.sleep_cover {
-            runtime.app_mut().enter_sleep_cover();
-            let _ = runtime.render_frame(RefreshIntent::CleanFlash)?;
-            runtime.backend_mut().wait_for_complete()?;
-            runtime.app_mut().exit_sleep_cover();
-            Ok(true)
-        } else {
-            Ok(false)
-        }
-    });
+    let mut core = EventLoopCore::new(rt)?
+        .with_initial_refresh_intent(RefreshIntent::FastFirstScreen { fast_text: true })
+        .with_sleep_cover_hook(|runtime, allow_cover| {
+            if allow_cover && runtime.app().preferences.sleep_cover {
+                runtime.app_mut().enter_sleep_cover();
+                let _ = runtime.render_frame(RefreshIntent::CleanFlash)?;
+                runtime.backend_mut().wait_for_complete()?;
+                runtime.app_mut().exit_sleep_cover();
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        });
 
     core.timers_mut()
         .schedule_after(2, Duration::from_millis(16), Action::WarmStartupDeferred);

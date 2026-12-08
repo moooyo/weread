@@ -1830,4 +1830,29 @@ mod tests {
             rt.backend().assert_du_updates_strictly_binary();
         }
     }
+
+    #[test]
+    fn fast_first_screen_initial_frame_is_non_flashing_and_covers_full_panel_on_both_devices() {
+        for profile in [DeviceProfile::Scribe, DeviceProfile::Paperwhite6] {
+            let (_dir, rt) = make_runtime(profile, false);
+            let (phys_w, phys_h) = rt.backend().geometry().canvas_size();
+            let mut core = EventLoopCore::new(rt)
+                .unwrap()
+                .with_initial_refresh_intent(RefreshIntent::FastFirstScreen { fast_text: true });
+            let plan = core.render_initial_frame().unwrap();
+            assert!(
+                !plan.flashing,
+                "FastFirstScreen frame 0 must be non-flashing on {profile:?}"
+            );
+            assert!(
+                !plan.active_regions().is_empty(),
+                "FastFirstScreen frame 0 must emit at least one damage region on {profile:?}"
+            );
+            assert_eq!(
+                plan.dirty_area(),
+                (phys_w as u64) * (phys_h as u64),
+                "FastFirstScreen frame 0 must cover 100% of the physical panel on {profile:?}"
+            );
+        }
+    }
 }
