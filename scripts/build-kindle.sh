@@ -60,22 +60,32 @@ ZIG_BIN=$(kindle_find_zig)
 export CARGO_TARGET_DIR CARGO_BUILD_JOBS
 cd "$REPO_ROOT"
 RODATA_BUCKETS_LD=$REPO_ROOT/third_party/kindle-dev-kit/linker/kindle-rodata-buckets.ld
-WEREAD_KINDLE_FEATURES=${WEREAD_KINDLE_FEATURES:-kindle,bundled-font-preflight,startup-orientation-reconcile}
-if [ -z "${WEREAD_SYMBOL_ORDERING+x}" ]; then
-    if [ "$CARGO_PROFILE" = "release-fast" ]; then
-        WEREAD_SYMBOL_ORDERING=0
-    else
-        WEREAD_SYMBOL_ORDERING=1
+WEREAD_EINK_NATIVE=${WEREAD_EINK_NATIVE:-0}
+if [ "$WEREAD_EINK_NATIVE" = "1" ]; then
+    APP_BIN_NAME="weread-eink"
+    WEREAD_KINDLE_FEATURES=${WEREAD_KINDLE_FEATURES:-eink-native}
+    USE_SYMBOL_ORDERING=0
+    CARGO_EXTRA_ARGS="--bin weread-eink"
+else
+    APP_BIN_NAME="weread"
+    WEREAD_KINDLE_FEATURES=${WEREAD_KINDLE_FEATURES:-kindle,bundled-font-preflight,startup-orientation-reconcile}
+    if [ -z "${WEREAD_SYMBOL_ORDERING+x}" ]; then
+        if [ "$CARGO_PROFILE" = "release-fast" ]; then
+            WEREAD_SYMBOL_ORDERING=0
+        else
+            WEREAD_SYMBOL_ORDERING=1
+        fi
     fi
-fi
-RUST_SYSROOT=$(rustc --print sysroot)
-HAS_RUST_LLD=0
-if command -v rust-lld >/dev/null 2>&1 || [ -n "$(find "$RUST_SYSROOT/lib/rustlib" -name rust-lld 2>/dev/null | head -n 1)" ]; then
-    HAS_RUST_LLD=1
-fi
-USE_SYMBOL_ORDERING=0
-if [ "$WEREAD_SYMBOL_ORDERING" = "1" ] && [ "$HAS_RUST_LLD" = "1" ] && command -v python3 >/dev/null 2>&1; then
-    USE_SYMBOL_ORDERING=1
+    RUST_SYSROOT=$(rustc --print sysroot)
+    HAS_RUST_LLD=0
+    if command -v rust-lld >/dev/null 2>&1 || [ -n "$(find "$RUST_SYSROOT/lib/rustlib" -name rust-lld 2>/dev/null | head -n 1)" ]; then
+        HAS_RUST_LLD=1
+    fi
+    USE_SYMBOL_ORDERING=0
+    if [ "$WEREAD_SYMBOL_ORDERING" = "1" ] && [ "$HAS_RUST_LLD" = "1" ] && command -v python3 >/dev/null 2>&1; then
+        USE_SYMBOL_ORDERING=1
+    fi
+    CARGO_EXTRA_ARGS="--bin weread"
 fi
 PATH="$(dirname "$ZIG_BIN"):$PATH" \
 KINDLE_WORK_DIR="$REPO_ROOT" \
@@ -84,6 +94,7 @@ KINDLE_APP_FEATURES="$WEREAD_KINDLE_FEATURES" \
 KINDLE_CARGO_PROFILE="$CARGO_PROFILE" \
 CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
 KINDLE_CARGO_OFFLINE="${KINDLE_CARGO_OFFLINE:-0}" \
+KINDLE_CARGO_EXTRA_ARGS="$CARGO_EXTRA_ARGS" \
 KINDLE_SYMBOL_ORDERING="$USE_SYMBOL_ORDERING" \
 KINDLE_ORDER_SCRIPT="$REPO_ROOT/packaging/kindle/generate-symbol-order.py" \
 KINDLE_TRACE_SYMBOLS="$REPO_ROOT/packaging/kindle/startup-trace-symbols.txt" \
@@ -123,9 +134,11 @@ fi
     "$REPO_ROOT/third_party/kindle-dev-kit/c/launcher/kindle_launcher.c" \
     "$REPO_ROOT/third_party/kindle-dev-kit/c/launcher/kindle_supervisor.c" \
     "$REPO_ROOT/third_party/kindle-dev-kit/c/launcher/kindle_supervisor_runner.c" \
+    "$REPO_ROOT/third_party/kindle-dev-kit/c/launcher/kindle_ipc_sock.c" \
     "$REPO_ROOT/third_party/kindle-dev-kit/c/launcher/kindle_display_ctl.c" \
     "$REPO_ROOT/third_party/kindle-dev-kit/c/launcher/kindle_cover_sleep.c" \
     "$REPO_ROOT/third_party/kindle-dev-kit/c/dbus_lipc/kindle_dbus.c" \
+    "$REPO_ROOT/third_party/kindle-dev-kit/c/dbus_lipc/kindle_upstart_dbus.c" \
     "$REPO_ROOT/third_party/kindle-dev-kit/c/dbus_lipc/kindle_power_observer.c" \
     "$REPO_ROOT/third_party/kindle-dev-kit/c/native_query/kindle_native_query.c" \
     "$REPO_ROOT/third_party/kindle-dev-kit/c/native_query/kindle_evdev_probe.c" \
@@ -135,7 +148,7 @@ fi
 mkdir -p "$STAGED_APP/config" "$STAGED_APP/licenses/fonts" "$STAGED_APP/licenses/pinyin" "$STAGED_APP/licenses/backend" "$STAGED_APP/licenses/zip" "$STAGED_APP/licenses/core" "$STAGED_APP/licenses/renderer" "$STAGED_APP/licenses/swash" "$STAGED_APP/licenses/zeno" "$STAGED_APP/licenses/kindle-dev-kit" "$STAGING_ROOT/documents"
 # Remove the retired helper if this build reuses an older staging directory.
 rm -f -- "$STAGED_APP/weread-wifi-helper"
-kindle_stage_binary "$PROFILE_DIR/weread" "$STAGED_APP/weread"
+kindle_stage_binary "$PROFILE_DIR/$APP_BIN_NAME" "$STAGED_APP/$APP_BIN_NAME"
 kindle_stage_binary "$PROFILE_DIR/weread-launcher" "$STAGED_APP/weread-launcher"
 kindle_stage_binary "$PROFILE_DIR/weread-frame-guard" "$STAGED_APP/weread-frame-guard"
 kindle_stage_binary "$PROFILE_DIR/weread-native-query" "$STAGED_APP/weread-native-query"
@@ -188,7 +201,7 @@ if [ "$CARGO_PROFILE" = "release" ]; then
     python3 third_party/kindle-dev-kit/tools/package_dev_bundle.py --check-staging \
         --staging "$STAGING_ROOT" \
         --require-notices-dir weread/app/licenses/kindle-dev-kit \
-        --static-arm weread/app/weread \
+        --static-arm "weread/app/$APP_BIN_NAME" \
         --static-arm weread/app/weread-launcher \
         --dynamic-arm weread/app/weread-frame-guard \
         --dynamic-arm weread/app/weread-native-query

@@ -43,9 +43,11 @@ zig cc -target arm-linux-musleabihf -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-abi=
     "${WORK_DIR}/third_party/kindle-dev-kit/c/launcher/kindle_launcher.c" \
     "${WORK_DIR}/third_party/kindle-dev-kit/c/launcher/kindle_supervisor.c" \
     "${WORK_DIR}/third_party/kindle-dev-kit/c/launcher/kindle_supervisor_runner.c" \
+    "${WORK_DIR}/third_party/kindle-dev-kit/c/launcher/kindle_ipc_sock.c" \
     "${WORK_DIR}/third_party/kindle-dev-kit/c/launcher/kindle_display_ctl.c" \
     "${WORK_DIR}/third_party/kindle-dev-kit/c/launcher/kindle_cover_sleep.c" \
     "${WORK_DIR}/third_party/kindle-dev-kit/c/dbus_lipc/kindle_dbus.c" \
+    "${WORK_DIR}/third_party/kindle-dev-kit/c/dbus_lipc/kindle_upstart_dbus.c" \
     "${WORK_DIR}/third_party/kindle-dev-kit/c/dbus_lipc/kindle_power_observer.c" \
     "${WORK_DIR}/third_party/kindle-dev-kit/c/native_query/kindle_native_query.c" \
     "${WORK_DIR}/third_party/kindle-dev-kit/c/native_query/kindle_evdev_probe.c" \

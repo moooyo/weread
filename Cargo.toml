@@ -16,13 +16,25 @@ resolver = "3"
 
 [features]
 default = ["desktop"]
-desktop = ["slint/backend-winit", "slint/renderer-software"]
-kindle = ["dep:slint-backend-kindle", "slint-backend-kindle?/static-default-font", "kindle-imaging/c-neon", "weread-ui/kindle"]
+slint-ui = ["dep:slint", "dep:weread-ui"]
+desktop = ["slint-ui", "slint/backend-winit", "slint/renderer-software"]
+kindle = ["slint-ui", "dep:slint-backend-kindle", "slint-backend-kindle?/static-default-font", "kindle-imaging/c-neon", "weread-ui/kindle"]
+eink-native = ["dep:kindle-eink-ui", "kindle-imaging/c-neon"]
 trial-library-frame = []
 bundled-font-preflight = ["dep:anyhow", "dep:owned_ttf_parser", "dep:sha2"]
 startup-orientation-reuse = ["slint-backend-kindle?/startup-orientation-reuse"]
 startup-orientation-reconcile = ["startup-orientation-reuse", "slint-backend-kindle?/startup-orientation-reconcile"]
 startup-draw-diagnostics = ["slint-backend-kindle?/startup-draw-diagnostics"]
+
+[[bin]]
+name = "weread"
+path = "src/main.rs"
+required-features = ["slint-ui"]
+
+[[bin]]
+name = "weread-eink"
+path = "src/bin/weread_eink.rs"
+required-features = ["eink-native"]
 
 [dependencies]
 anyhow = "1"
@@ -34,6 +46,7 @@ owned_ttf_parser = "0.25"
 hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 kindle-diag = { path = "third_party/kindle-dev-kit/crates/kindle-diag" }
+kindle-eink-ui = { path = "third_party/kindle-dev-kit/crates/kindle-eink-ui", optional = true }
 kindle-fonts = { path = "third_party/kindle-dev-kit/crates/kindle-fonts" }
 kindle-hot-pages = { path = "third_party/kindle-dev-kit/crates/kindle-hot-pages" }
 kindle-hw = { path = "third_party/kindle-dev-kit/crates/kindle-hw" }
@@ -50,11 +63,11 @@ scraper = "0.24"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-slint = { version = "=1.17.1", default-features = false, features = ["std", "compat-1-2", "renderer-software", "unstable-fontique-010"] }
+slint = { version = "=1.17.1", default-features = false, features = ["std", "compat-1-2", "renderer-software", "unstable-fontique-010"], optional = true }
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs"] }
 url = "2"
-weread-ui = { path = "ui/crate" }
+weread-ui = { path = "ui/crate", optional = true }
 zip = { version = "=4.6.1", path = "third_party/kindle-dev-kit/vendor/zip", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -93,6 +106,9 @@ opt-level = 3
 [profile.release.package.slint-backend-kindle]
 opt-level = 3
 
+[profile.release.package.kindle-eink-ui]
+opt-level = 3
+
 [profile.release.package.kindle-hw]
 opt-level = 3
 
@@ -109,10 +125,10 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.skrifa]
-opt-level = 3
+opt-level = "z"
 
 [profile.release.package.read-fonts]
-opt-level = 3
+opt-level = "z"
 
 [profile.release.package.fontique]
 opt-level = 3

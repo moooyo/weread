@@ -976,6 +976,7 @@ static int run_detached_supervisor(struct weread_sup_hooks *h, bool managed_logs
     cfg.manage_statusbar = true;
     cfg.strict_display_ctl = false;
     cfg.cover_sleep_enabled = true;
+    cfg.enable_ipc_socket = true;
     cfg.wait_display_ready = true;
     cfg.park_with_sigstop = true;
     cfg.cold_restart_on_sleep_timeout = true;
@@ -984,6 +985,8 @@ static int run_detached_supervisor(struct weread_sup_hooks *h, bool managed_logs
 #ifdef WEREAD_LAUNCHER_TEST_FIXTURE
     const char *dbus_sock = getenv("WEREAD_TEST_DBUS_SOCKET");
     if (dbus_sock && dbus_sock[0] != '\0') cfg.dbus_socket = dbus_sock;
+    const char *upstart_sock = getenv("WEREAD_TEST_UPSTART_SOCKET");
+    if (upstart_sock && upstart_sock[0] != '\0') cfg.upstart_socket = upstart_sock;
     const char *proc_root = getenv("WEREAD_TEST_PROC_ROOT");
     if (proc_root && proc_root[0] != '\0') cfg.proc_root = proc_root;
     const char *dev_input = getenv("WEREAD_TEST_DEV_INPUT");
