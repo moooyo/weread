@@ -126,6 +126,7 @@ impl ReaderState {
             justify: true,
             prevent_orphans: true,
             letter_spacing_em: 0.0,
+            ..LayoutConfig::default()
         };
 
         let body: &str = if self.source.trim().is_empty() {

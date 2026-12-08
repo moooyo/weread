@@ -288,6 +288,56 @@ def write_executable(path: Path, body: str) -> None:
     path.chmod(0o755)
 
 
+KIPC_V2_PRELUDE = """import array, os, socket, struct, sys
+EPDC_NAMES = {0: "NONE", 1: "Y8", 2: "Y8INV", 3: "FRAMEBUFFER"}
+MODE_NAMES = {0: "normal", 1: "resume", 2: "native-return"}
+LEGACY_HANDSHAKE_FILES = (
+    "native-snapshot", "display-ready", "display-ready-signal", "lifecycle-ready",
+    "sleep-request", "sleep-ack", "wake-snapshot", "wake-request", "wake-ack", "ordinary-exit",
+)
+_ipc_sock = socket.socket(fileno=int(os.environ["KINDLE_SUP_IPC_FD"]))
+_ipc_sock.settimeout(10.0)
+def _close_anc_fds(ancdata):
+    for cmsg_level, cmsg_type, cmsg_data in ancdata:
+        if cmsg_level == socket.SOL_SOCKET and cmsg_type == socket.SCM_RIGHTS:
+            arr = array.array("i")
+            usable = len(cmsg_data) - (len(cmsg_data) % arr.itemsize)
+            arr.frombytes(cmsg_data[:usable])
+            for fd in arr:
+                os.close(fd)
+def encode_kipc(mtype, flags, gen, cycle=0, payload=b""):
+    return struct.pack("<4sBBHQQHH", b"KIPC", 2, mtype, flags, gen, cycle, len(payload), 0) + payload
+def recv_kipc():
+    cmsg_len = socket.CMSG_SPACE(array.array("i").itemsize * 8)
+    if sys.platform.startswith("linux"):
+        data, ancdata, _fl, _addr = _ipc_sock.recvmsg(284, cmsg_len)
+        _close_anc_fds(ancdata)
+        assert data and len(data) >= 28, f"short KIPC frame: {len(data)}"
+        magic, ver, mtype, flags, gen, cycle, plen, res = struct.unpack("<4sBBHQQHH", data[:28])
+        assert magic == b"KIPC" and ver == 2 and res == 0
+        payload = data[28:]
+        assert len(payload) == plen
+        return mtype, flags, gen, cycle, payload
+    hdr = bytearray()
+    while len(hdr) < 28:
+        chunk, ancdata, _fl, _addr = _ipc_sock.recvmsg(28 - len(hdr), cmsg_len)
+        _close_anc_fds(ancdata)
+        assert chunk, "unexpected EOF on KIPC stream"
+        hdr.extend(chunk)
+    magic, ver, mtype, flags, gen, cycle, plen, res = struct.unpack("<4sBBHQQHH", hdr)
+    assert magic == b"KIPC" and ver == 2 and res == 0
+    payload = bytearray()
+    while len(payload) < plen:
+        chunk, ancdata, _fl, _addr = _ipc_sock.recvmsg(plen - len(payload), cmsg_len)
+        _close_anc_fds(ancdata)
+        assert chunk, "unexpected EOF in KIPC payload"
+        payload.extend(chunk)
+    return mtype, flags, gen, cycle, bytes(payload)
+def send_ordinary_exit(gen):
+    _ipc_sock.sendall(encode_kipc(8, 0, gen, 0, struct.pack("<I", os.getpid())))
+"""
+
+
 class WereadNativeSupervisorTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -489,31 +539,35 @@ with os.fdopen(cmd_fd, "r") as f:
             write_executable(
                 fx["app"] / "weread",
                 f"""#!/usr/bin/python3 -I
-import json, os, pathlib, time
+import json, pathlib
+{KIPC_V2_PRELUDE}
 lock = pathlib.Path(os.environ["KINDLE_SUP_DIR"])
-gen = os.environ["KINDLE_SUP_GEN"]
-tok = os.environ["KINDLE_SUP_NONCE"]
-deadline = time.monotonic() + 5.0
-while time.monotonic() < deadline:
-    p = lock / "display-ready"
-    if p.is_file() and p.read_text().strip() == f"{{gen}} {{tok}}":
-        break
-    time.sleep(0.01)
+mtype, flags, gen, _cycle, _payload = recv_kipc()
+assert mtype == 1, f"expected HELLO_SNAPSHOT, got {{mtype}}"
+epdc = EPDC_NAMES[flags & 0x0003]
+lmode = MODE_NAMES[(flags & 0x0180) >> 7]
+wait_display = bool(flags & 0x4000)
+assert wait_display
+dmtype, _dflags, dgen, _dcycle, _dpayload = recv_kipc()
+assert dmtype == 2 and dgen == gen, f"expected DISPLAY_READY, got {{dmtype}} gen={{dgen}}"
 me = os.getpid()
 parent = int(pathlib.Path(f"/proc/{{me}}/stat").read_text().rsplit(")", 1)[1].split()[1])
 lock_pid = int((lock / "pid").read_text().strip())
 app_pid = int((lock / "app-pid").read_text().strip())
+legacy_present = [name for name in LEGACY_HANDSHAKE_FILES if (lock / name).exists()]
 data = {{
-    "args": os.sys.argv[1:],
+    "args": sys.argv[1:],
     "env": {{k: os.environ.get(k) for k in (
         "WEREAD_APPROVED_PROFILE", "WEREAD_APPROVED_FIRMWARE",
         "KINDLE_SUP_WAIT_DISPLAY", "KINDLE_SUP_MODE"
     )}},
     "ancestry_ok": (me == app_pid and parent == lock_pid),
-    "snapshot": (lock / "native-snapshot").read_text().strip(),
-    "display_ready": (lock / "display-ready").read_text().strip(),
+    "epdc": epdc,
+    "mode": lmode,
+    "display_ready_gen": dgen,
+    "legacy_present": legacy_present,
 }}
-(lock / "ordinary-exit").write_text(f"{{gen}} {{tok}} {{me}}\\n")
+send_ordinary_exit(gen)
 pathlib.Path("{report}").write_text(json.dumps(data))
 """,
             )
@@ -532,8 +586,10 @@ pathlib.Path("{report}").write_text(json.dumps(data))
             self.assertEqual(info["env"]["WEREAD_APPROVED_FIRMWARE"], "5.20.1")
             self.assertEqual(info["env"]["KINDLE_SUP_WAIT_DISPLAY"], "1")
             self.assertEqual(info["env"]["KINDLE_SUP_MODE"], "normal")
-            self.assertIn(" Y8 ", info["snapshot"])
-            self.assertTrue(info["display_ready"].startswith("1 "))
+            self.assertEqual(info["epdc"], "Y8")
+            self.assertEqual(info["mode"], "normal")
+            self.assertEqual(info["display_ready_gen"], 1)
+            self.assertEqual(info["legacy_present"], [])
             trace = fx["trace"].read_text(encoding="utf-8").splitlines()
             self.assertEqual(
                 trace,
@@ -548,33 +604,28 @@ pathlib.Path("{report}").write_text(json.dumps(data))
             write_executable(
                 fx["app"] / "weread",
                 f"""#!/usr/bin/python3 -I
-import os, pathlib, signal, time
-lock = pathlib.Path(os.environ["KINDLE_SUP_DIR"])
-gen = os.environ["KINDLE_SUP_GEN"]
-tok = os.environ["KINDLE_SUP_NONCE"]
+import pathlib
+{KIPC_V2_PRELUDE}
 log = pathlib.Path("{events}")
-while not (lock / "display-ready").is_file():
-    time.sleep(0.01)
-(lock / "lifecycle-ready").write_text(f"{{gen}} {{tok}} framebuffer8\\n")
-woke = [False]
-def on_usr1(_s, _f):
-    req = (lock / "sleep-request").read_text().strip().split()
-    cycle = req[2]
-    (lock / "sleep-ack").write_text(f"{{gen}} {{tok}} {{cycle}} 0 ok\\n")
-    with log.open("a") as fp: fp.write("slept:" + cycle + "\\n")
-def on_usr2(_s, _f):
-    req = (lock / "wake-request").read_text().strip().split()
-    cycle = req[2]
-    (lock / "wake-ack").write_text(f"{{gen}} {{tok}} {{cycle}} ok\\n")
-    with log.open("a") as fp: fp.write("woke:" + cycle + "\\n")
-    woke[0] = True
-signal.signal(signal.SIGUSR1, on_usr1)
-signal.signal(signal.SIGUSR2, on_usr2)
-with log.open("a") as fp: fp.write("ready\\n")
-deadline = time.monotonic() + 10.0
-while not woke[0] and time.monotonic() < deadline:
-    time.sleep(0.02)
-(lock / "ordinary-exit").write_text(f"{{gen}} {{tok}} {{os.getpid()}}\\n")
+mtype, flags, gen, _cycle, _payload = recv_kipc()
+assert mtype == 1
+if flags & 0x4000:
+    dmtype, _df, dgen, _dc, _dp = recv_kipc()
+    assert dmtype == 2 and dgen == gen
+_ipc_sock.sendall(encode_kipc(3, 0x2000, gen))
+with log.open("a") as fp:
+    fp.write("ready\\n")
+smtype, sflags, sgen, scycle, _sp = recv_kipc()
+assert smtype == 4 and sgen == gen, f"expected SLEEP_REQ, got {{smtype}}"
+with log.open("a") as fp:
+    fp.write(f"slept:{{scycle}}\\n")
+_ipc_sock.sendall(encode_kipc(5, 0x0400, gen, scycle))
+wmtype, _wflags, wgen, wcycle, _wp = recv_kipc()
+assert wmtype == 6 and wgen == gen and wcycle == scycle, f"expected WAKE_REQ, got {{wmtype}}"
+_ipc_sock.sendall(encode_kipc(7, 0x0400, gen, wcycle))
+with log.open("a") as fp:
+    fp.write(f"woke:{{wcycle}}\\n")
+send_ordinary_exit(gen)
 """,
             )
             proc = subprocess.Popen(
@@ -620,10 +671,13 @@ while not woke[0] and time.monotonic() < deadline:
             write_executable(
                 fx["app"] / "weread",
                 f"""#!/usr/bin/python3 -I
-import os, pathlib, time
-lock = pathlib.Path(os.environ["KINDLE_SUP_DIR"])
-while not (lock / "display-ready").is_file():
-    time.sleep(0.01)
+import pathlib, time
+{KIPC_V2_PRELUDE}
+mtype, flags, gen, _c, _p = recv_kipc()
+assert mtype == 1
+if flags & 0x4000:
+    dmtype, _df, dgen, _dc, _dp = recv_kipc()
+    assert dmtype == 2 and dgen == gen
 pathlib.Path("{ready}").write_text("ok\\n")
 time.sleep(30)
 """,
@@ -658,10 +712,13 @@ time.sleep(30)
             write_executable(
                 fx["app"] / "weread",
                 f"""#!/usr/bin/python3 -I
-import os, pathlib, time
-lock = pathlib.Path(os.environ["KINDLE_SUP_DIR"])
-while not (lock / "display-ready").is_file():
-    time.sleep(0.01)
+import pathlib, time
+{KIPC_V2_PRELUDE}
+mtype, flags, gen, _c, _p = recv_kipc()
+assert mtype == 1
+if flags & 0x4000:
+    dmtype, _df, dgen, _dc, _dp = recv_kipc()
+    assert dmtype == 2 and dgen == gen
 pathlib.Path("{ready}").write_text("ok\\n")
 time.sleep(30)
 """,
@@ -729,33 +786,29 @@ time.sleep(30)
             write_executable(
                 fx["app"] / "weread",
                 f"""#!/usr/bin/python3 -I
-import os, pathlib, signal, time
-lock = pathlib.Path(os.environ["KINDLE_SUP_DIR"])
-gen = os.environ["KINDLE_SUP_GEN"]
-tok = os.environ["KINDLE_SUP_NONCE"]
+import pathlib
+{KIPC_V2_PRELUDE}
 log = pathlib.Path("{events}")
-while not (lock / "display-ready").is_file():
-    time.sleep(0.01)
-(lock / "lifecycle-ready").write_text(f"{{gen}} {{tok}} framebuffer8\\n")
-woke = [False]
-def on_usr1(_s, _f):
-    req = (lock / "sleep-request").read_text().strip().split()
-    cycle, allow_cover = req[2], req[3]
-    (lock / "sleep-ack").write_text(f"{{gen}} {{tok}} {{cycle}} {{allow_cover}} ok\\n")
-    with log.open("a") as fp: fp.write("cover_slept:" + cycle + ":" + allow_cover + "\\n")
-def on_usr2(_s, _f):
-    req = (lock / "wake-request").read_text().strip().split()
-    cycle = req[2]
-    (lock / "wake-ack").write_text(f"{{gen}} {{tok}} {{cycle}} ok\\n")
-    with log.open("a") as fp: fp.write("cover_woke:" + cycle + "\\n")
-    woke[0] = True
-signal.signal(signal.SIGUSR1, on_usr1)
-signal.signal(signal.SIGUSR2, on_usr2)
-with log.open("a") as fp: fp.write("ready\\n")
-deadline = time.monotonic() + 10.0
-while not woke[0] and time.monotonic() < deadline:
-    time.sleep(0.02)
-(lock / "ordinary-exit").write_text(f"{{gen}} {{tok}} {{os.getpid()}}\\n")
+mtype, flags, gen, _c, _p = recv_kipc()
+assert mtype == 1
+if flags & 0x4000:
+    dmtype, _df, dgen, _dc, _dp = recv_kipc()
+    assert dmtype == 2 and dgen == gen
+_ipc_sock.sendall(encode_kipc(3, 0x2000, gen))
+with log.open("a") as fp:
+    fp.write("ready\\n")
+smtype, sflags, sgen, scycle, _sp = recv_kipc()
+assert smtype == 4 and sgen == gen
+allow_cover = 1 if (sflags & 0x1000) else 0
+with log.open("a") as fp:
+    fp.write(f"cover_slept:{{scycle}}:{{allow_cover}}\\n")
+_ipc_sock.sendall(encode_kipc(5, 0x0C00 if allow_cover else 0x0400, gen, scycle))
+wmtype, _wf, wgen, wcycle, _wp = recv_kipc()
+assert wmtype == 6 and wgen == gen and wcycle == scycle
+_ipc_sock.sendall(encode_kipc(7, 0x0400, gen, wcycle))
+with log.open("a") as fp:
+    fp.write(f"cover_woke:{{wcycle}}\\n")
+send_ordinary_exit(gen)
 """,
             )
             proc = subprocess.Popen(
@@ -802,19 +855,19 @@ while not woke[0] and time.monotonic() < deadline:
             write_executable(
                 fx["app"] / "weread",
                 f"""#!/usr/bin/python3 -I
-import os, pathlib, sys, time
-lock = pathlib.Path(os.environ["KINDLE_SUP_DIR"])
-gen = os.environ["KINDLE_SUP_GEN"]
-tok = os.environ["KINDLE_SUP_NONCE"]
+import pathlib, time
+{KIPC_V2_PRELUDE}
 mode = os.environ["KINDLE_SUP_MODE"]
 wait = os.environ["KINDLE_SUP_WAIT_DISPLAY"]
-if wait == "1":
-    while not (lock / "display-ready").is_file():
-        time.sleep(0.01)
+mtype, flags, gen, _c, _p = recv_kipc()
+assert mtype == 1
+if flags & 0x4000:
+    dmtype, _df, dgen, _dc, _dp = recv_kipc()
+    assert dmtype == 2 and dgen == gen
 with open("{gens}", "a") as fp:
     fp.write(f"mode={{mode}} wait={{wait}}\\n")
 if mode == "resume":
-    (lock / "ordinary-exit").write_text(f"{{gen}} {{tok}} {{os.getpid()}}\\n")
+    send_ordinary_exit(gen)
     sys.exit(0)
 time.sleep(30)
 """,
@@ -860,10 +913,13 @@ time.sleep(30)
             write_executable(
                 fx["app"] / "weread",
                 f"""#!/usr/bin/python3 -I
-import os, pathlib, time
-lock = pathlib.Path(os.environ["KINDLE_SUP_DIR"])
-while not (lock / "display-ready").is_file():
-    time.sleep(0.01)
+import pathlib, time
+{KIPC_V2_PRELUDE}
+mtype, flags, gen, _c, _p = recv_kipc()
+assert mtype == 1
+if flags & 0x4000:
+    dmtype, _df, dgen, _dc, _dp = recv_kipc()
+    assert dmtype == 2 and dgen == gen
 pathlib.Path("{ready}").write_text("ok\\n")
 time.sleep(30)
 """,
@@ -914,16 +970,19 @@ time.sleep(30)
             write_executable(
                 fx["app"] / "weread",
                 f"""#!/usr/bin/python3 -I
-import json, os, pathlib, time
-lock = pathlib.Path(os.environ["KINDLE_SUP_DIR"])
-gen = os.environ["KINDLE_SUP_GEN"]
-tok = os.environ["KINDLE_SUP_NONCE"]
-while not (lock / "display-ready").is_file():
-    time.sleep(0.01)
+import json, pathlib
+{KIPC_V2_PRELUDE}
+mtype, flags, gen, _c, _p = recv_kipc()
+assert mtype == 1
+if flags & 0x4000:
+    dmtype, _df, dgen, _dc, _dp = recv_kipc()
+    assert dmtype == 2 and dgen == gen
 pathlib.Path("{report}").write_text(json.dumps({{
-    "snapshot": (lock / "native-snapshot").read_text().strip(),
+    "epdc": EPDC_NAMES[flags & 0x0003],
+    "portrait": (flags & 0x001C) >> 2,
+    "rot": (flags & 0x0060) >> 5,
 }}))
-(lock / "ordinary-exit").write_text(f"{{gen}} {{tok}} {{os.getpid()}}\\n")
+send_ordinary_exit(gen)
 """,
             )
             proc = subprocess.run(
@@ -935,7 +994,7 @@ pathlib.Path("{report}").write_text(json.dumps({{
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             info = json.loads(report.read_text(encoding="utf-8"))
-            self.assertIn(" Y8INV ", info["snapshot"])
+            self.assertEqual(info["epdc"], "Y8INV")
 
     def test_native_wifi_settings_handoff_and_return_cycle(self) -> None:
         with tempfile.TemporaryDirectory(prefix="weread-sup-wifi-") as tmp:
@@ -972,20 +1031,22 @@ if st == "open":
             write_executable(
                 fx["app"] / "weread",
                 f"""#!/usr/bin/python3 -I
-import os, pathlib, sys, time
+import pathlib
+{KIPC_V2_PRELUDE}
 lock = pathlib.Path(os.environ["KINDLE_SUP_DIR"])
-gen = os.environ["KINDLE_SUP_GEN"]
 tok = os.environ["KINDLE_SUP_NONCE"]
 mode = os.environ["KINDLE_SUP_MODE"]
-if os.environ.get("KINDLE_SUP_WAIT_DISPLAY") == "1":
-    while not (lock / "display-ready").is_file():
-        time.sleep(0.01)
+mtype, flags, gen, _c, _p = recv_kipc()
+assert mtype == 1
+if flags & 0x4000:
+    dmtype, _df, dgen, _dc, _dp = recv_kipc()
+    assert dmtype == 2 and dgen == gen
 with open("{gens}", "a") as fp:
     fp.write(f"gen={{gen}} mode={{mode}} ret={{os.environ.get('WEREAD_NATIVE_RETURN')}} res={{os.environ.get('WEREAD_NATIVE_RETURN_RESULT')}}\\n")
-if gen == "1":
+if gen == 1:
     (lock / "native-wifi-request").write_text(f"{{gen}} {{tok}}\\n")
     sys.exit(0)
-(lock / "ordinary-exit").write_text(f"{{gen}} {{tok}} {{os.getpid()}}\\n")
+send_ordinary_exit(gen)
 """,
             )
             proc = subprocess.run(
@@ -1017,14 +1078,14 @@ if gen == "1":
             )
             write_executable(
                 fx["app"] / "weread",
-                """#!/usr/bin/python3 -I
-import os, pathlib, time
-lock = pathlib.Path(os.environ["KINDLE_SUP_DIR"])
-gen = os.environ["KINDLE_SUP_GEN"]
-tok = os.environ["KINDLE_SUP_NONCE"]
-while not (lock / "display-ready").is_file():
-    time.sleep(0.01)
-(lock / "ordinary-exit").write_text(f"{gen} {tok} {os.getpid()}\\n")
+                f"""#!/usr/bin/python3 -I
+{KIPC_V2_PRELUDE}
+mtype, flags, gen, _c, _p = recv_kipc()
+assert mtype == 1
+if flags & 0x4000:
+    dmtype, _df, dgen, _dc, _dp = recv_kipc()
+    assert dmtype == 2 and dgen == gen
+send_ordinary_exit(gen)
 """,
             )
             proc = subprocess.run(

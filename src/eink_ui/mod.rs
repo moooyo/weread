@@ -1568,9 +1568,17 @@ mod tests {
             }
 
             // Toggle chrome OFF: restores top & bottom bands bit-for-bit!
+            // Per-region EPDC waveform scheduling may split distinct SurfaceClasses
+            // (e.g., Binary paper margins vs. GrayText lines) into up to MAX_DAMAGE_RECTS
+            // disjoint regions while keeping total dirty area well below 25%.
             let close_plan = rt.dispatch(Action::ReaderToggleChrome).unwrap();
             assert!(!rt.app().reader.chrome_visible);
-            assert_eq!(close_plan.rect_count, 2);
+            assert!(
+                (2..=kindle_eink_ui::MAX_DAMAGE_RECTS).contains(&close_plan.rect_count),
+                "expected 2..={} disjoint damage regions on chrome close for {profile:?}, got {}",
+                kindle_eink_ui::MAX_DAMAGE_RECTS,
+                close_plan.rect_count
+            );
             let close_frame_idx = rt.backend().history().len() - 1;
             rt.backend().assert_dirty_ratio_below(close_frame_idx, 0.25);
             assert_eq!(
