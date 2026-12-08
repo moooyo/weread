@@ -158,6 +158,7 @@ pub enum Action {
     },
     OpenAuth,
     SelectAuxTab(AuxTab),
+    WarmStartupDeferred,
     EnterSleepCover,
     ExitSleepCover,
 
@@ -289,6 +290,8 @@ pub struct WereadEinkApp {
     // Font store metadata
     pub shared_store_root: PathBuf,
     pub font_source_label: String,
+    pub font_fingerprint: u64,
+    covers_opened: bool,
 
     // Transient UI state
     pub toast: Option<String>,
@@ -335,7 +338,9 @@ impl WereadEinkApp {
             frontlight.set_warmth(6);
         }
 
-        let covers = CoverCache::open(&config.data_dir);
+        // Defer CoverCache::open (second SQLite DB) and cover image decoding
+        // until after Frame #1 paints so cold/warm startup skips cover I/O.
+        let covers = CoverCache::empty();
         let account_label = SessionFile::new(&config.data_dir)
             .load()
             .ok()
@@ -367,6 +372,7 @@ impl WereadEinkApp {
 
         let shared_store_root = loaded_fonts.shared_store_root.clone();
         let font_source_label = loaded_fonts.source_label();
+        let font_fingerprint = loaded_fonts.font_fingerprint;
         let sans_measurer = Arc::clone(&loaded_fonts.sans_measurer);
         let serif_measurer = Arc::clone(&loaded_fonts.serif_measurer);
         let font_registry = loaded_fonts.registry;
@@ -416,11 +422,13 @@ impl WereadEinkApp {
             import_candidates: Vec::new(),
             shared_store_root,
             font_source_label,
+            font_fingerprint,
+            covers_opened: false,
             toast: None,
             theme_snapshot: theme,
         };
 
-        app.reload_library();
+        app.reload_library_startup();
         app.navigate_initial_screen(config.initial_screen, &theme);
 
         Ok((app, font_registry, theme))
@@ -494,14 +502,47 @@ impl WereadEinkApp {
             .map(|b| b.id.clone())
     }
 
-    pub fn reload_library(&mut self) {
-        let books = self.store.book_metadata().unwrap_or_default();
-        for book in &books {
-            let _ = self.covers.load_or_get(&book.id, &book.cover_url);
+    /// Startup Frame #1 path: read book metadata only without opening the
+    /// cover SQLite cache or decoding covers for the entire library.
+    pub fn reload_library_startup(&mut self) {
+        self.library_books = self.store.book_metadata().unwrap_or_default();
+        self.search_results = self.library_books.clone();
+    }
+
+    /// Lazily open `CoverCache` and warm only the currently visible shelf page.
+    pub fn warm_visible_covers(&mut self) -> usize {
+        if !self.covers_opened {
+            self.covers = CoverCache::open(&self.data_dir);
+            self.covers_opened = true;
         }
-        self.library_books = books;
+        let page_size = if self.theme_snapshot.profile.is_scribe() {
+            8
+        } else {
+            6
+        };
+        let start = self.library_page * page_size;
+        let targets: Vec<(String, String)> = self
+            .filtered_library_books()
+            .into_iter()
+            .skip(start)
+            .take(page_size)
+            .map(|b| (b.id.clone(), b.cover_url.clone()))
+            .collect();
+        let mut loaded = 0usize;
+        for (id, url) in targets {
+            if self.covers.get_loaded(&id).is_none() && self.covers.load_or_get(&id, &url).is_some()
+            {
+                loaded += 1;
+            }
+        }
+        loaded
+    }
+
+    pub fn reload_library(&mut self) {
+        self.library_books = self.store.book_metadata().unwrap_or_default();
         self.recent_queries = self.store.recent_queries(6).unwrap_or_default();
         self.search_results = self.library_books.clone();
+        let _ = self.warm_visible_covers();
     }
 
     pub fn filtered_library_books(&self) -> Vec<&BookMetadata> {
@@ -960,6 +1001,14 @@ impl EinkApp for WereadEinkApp {
                 self.reload_auxiliary_data();
                 self.screen = Screen::Auxiliary;
                 ctx.request_refresh(RefreshIntent::UiNormal);
+            }
+            Action::WarmStartupDeferred => {
+                if self.recent_queries.is_empty() {
+                    self.recent_queries = self.store.recent_queries(6).unwrap_or_default();
+                }
+                if self.warm_visible_covers() > 0 {
+                    ctx.request_refresh(RefreshIntent::UiNormal);
+                }
             }
             Action::EnterSleepCover => {
                 self.show_sort_popover = false;

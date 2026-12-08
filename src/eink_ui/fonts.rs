@@ -25,6 +25,7 @@ pub struct LoadedFonts {
     pub shared_store_root: PathBuf,
     pub sans_path: Option<PathBuf>,
     pub serif_path: Option<PathBuf>,
+    pub font_fingerprint: u64,
     /// Keep `MAP_SHARED + MADV_RANDOM` handles pinned so page-cache sharing is
     /// guaranteed across processes sharing `/var/local/kindle-shared`.
     _shared_mappings: Vec<MmapSharedAsset>,
@@ -41,6 +42,7 @@ impl LoadedFonts {
             shared_store_root: data_dir.join("shared-fonts"),
             sans_path: None,
             serif_path: None,
+            font_fingerprint: 0,
             _shared_mappings: Vec::new(),
         }
     }
@@ -75,28 +77,7 @@ pub fn load_shared_fonts(data_dir: &Path) -> LoadedFonts {
     let mut mappings = Vec::new();
 
     let search_dirs = candidate_font_dirs(store.root(), data_dir);
-
-    let mut sans_path = find_matching_font(
-        &search_dirs,
-        &[
-            "notosanssc-regular",
-            "notosanscjksc-regular",
-            "notosanssc",
-            "stheiti",
-            "sans",
-        ],
-    );
-    let mut serif_path = find_matching_font(
-        &search_dirs,
-        &[
-            "notoserifsc-regular",
-            "notoserifcjksc-regular",
-            "notoserifsc",
-            "song",
-            "caecilia",
-            "serif",
-        ],
-    );
+    let (mut sans_path, mut serif_path) = find_sans_and_serif_single_pass(&search_dirs);
 
     // Promote user-provided fonts under `<data_dir>/fonts` into SharedAssetStore
     // so they benefit from OTTO fast-startup repacking and shared page cache.
@@ -150,6 +131,10 @@ pub fn load_shared_fonts(data_dir: &Path) -> LoadedFonts {
         }
     };
 
+    let font_fingerprint = compute_font_fingerprint(sans_path.as_deref(), serif_path.as_deref());
+    let warm_cache_path = data_dir.join("eink-glyph-cache.bin");
+    let _ = registry.load_warm_cache(&warm_cache_path, font_fingerprint);
+
     LoadedFonts {
         registry,
         sans_measurer,
@@ -157,8 +142,98 @@ pub fn load_shared_fonts(data_dir: &Path) -> LoadedFonts {
         shared_store_root: store.root().to_path_buf(),
         sans_path,
         serif_path,
+        font_fingerprint,
         _shared_mappings: mappings,
     }
+}
+
+fn compute_font_fingerprint(sans: Option<&Path>, serif: Option<&Path>) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for opt in [sans, serif] {
+        match opt {
+            Some(p) => {
+                feed(p.to_string_lossy().as_bytes());
+                let len = fs::metadata(p).map_or(0u64, |m| m.len());
+                feed(&len.to_le_bytes());
+            }
+            None => feed(&[0u8]),
+        }
+    }
+    h
+}
+
+/// Scan each candidate directory at most once (short-circuiting as soon as both
+/// Sans and Serif are found in `/var/local/kindle-shared/fonts`).
+fn find_sans_and_serif_single_pass(dirs: &[PathBuf]) -> (Option<PathBuf>, Option<PathBuf>) {
+    const SANS_PATTERNS: &[&str] = &[
+        "notosanssc-regular",
+        "notosanscjksc-regular",
+        "notosanssc",
+        "stheiti",
+        "sans",
+    ];
+    const SERIF_PATTERNS: &[&str] = &[
+        "notoserifsc-regular",
+        "notoserifcjksc-regular",
+        "notoserifsc",
+        "song",
+        "caecilia",
+        "serif",
+    ];
+
+    let mut sans_best: Option<(usize, PathBuf)> = None;
+    let mut serif_best: Option<(usize, PathBuf)> = None;
+
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        let mut fonts: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter_map(|path| {
+                let ext = path.extension()?.to_str()?;
+                if !ext.eq_ignore_ascii_case("otf") && !ext.eq_ignore_ascii_case("ttf") {
+                    return None;
+                }
+                let lower = path.file_name()?.to_str()?.to_ascii_lowercase();
+                if lower.starts_with("startupsans") {
+                    return None;
+                }
+                Some((lower, path))
+            })
+            .collect();
+        fonts.sort_by(|a, b| a.1.cmp(&b.1));
+
+        for (lower, path) in &fonts {
+            if sans_best.as_ref().is_none_or(|(rank, _)| *rank > 0) {
+                if let Some(rank) = SANS_PATTERNS.iter().position(|p| lower.contains(p)) {
+                    if sans_best.as_ref().is_none_or(|(best, _)| rank < *best) {
+                        sans_best = Some((rank, path.clone()));
+                    }
+                }
+            }
+            if serif_best.as_ref().is_none_or(|(rank, _)| *rank > 0) {
+                if let Some(rank) = SERIF_PATTERNS.iter().position(|p| lower.contains(p)) {
+                    if serif_best.as_ref().is_none_or(|(best, _)| rank < *best) {
+                        serif_best = Some((rank, path.clone()));
+                    }
+                }
+            }
+        }
+        // Stop scanning later directories once the primary shared store has both faces.
+        if sans_best.is_some() && serif_best.is_some() {
+            break;
+        }
+    }
+
+    (sans_best.map(|(_, p)| p), serif_best.map(|(_, p)| p))
 }
 
 fn select_shared_store(data_dir: &Path) -> SharedAssetStore {
@@ -184,39 +259,6 @@ fn candidate_font_dirs(shared_root: &Path, data_dir: &Path) -> Vec<PathBuf> {
         dirs.push(PathBuf::from("/usr/java/lib/fonts"));
     }
     dirs
-}
-
-fn find_matching_font(dirs: &[PathBuf], patterns: &[&str]) -> Option<PathBuf> {
-    for pattern in patterns {
-        for dir in dirs {
-            let Ok(entries) = fs::read_dir(dir) else {
-                continue;
-            };
-            let mut candidates: Vec<PathBuf> = entries
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| {
-                    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-                        return false;
-                    };
-                    if !ext.eq_ignore_ascii_case("otf") && !ext.eq_ignore_ascii_case("ttf") {
-                        return false;
-                    }
-                    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                        return false;
-                    };
-                    let lower = name.to_ascii_lowercase();
-                    // Prefer full faces over startup subsets when a full face exists.
-                    !lower.starts_with("startupsans") && lower.contains(pattern)
-                })
-                .collect();
-            candidates.sort();
-            if let Some(found) = candidates.into_iter().next() {
-                return Some(found);
-            }
-        }
-    }
-    None
 }
 
 fn promote_to_shared_store(store: &SharedAssetStore, source: &Path) -> Option<PathBuf> {

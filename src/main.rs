@@ -176,6 +176,15 @@ fn run_bench_with_backend<B: DisplayBackend>(
     rt.backend_mut().wait_for_complete()?;
     let first_screen_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
+    // Persist warm Frame #1 UI glyphs so subsequent launches skip skrifa
+    // rasterization on the library header and visible titles.
+    let glyph_cache_path = rt.app().data_dir.join("eink-glyph-cache.bin");
+    if rt.app().font_fingerprint != 0 && rt.fonts().atlas().misses() > 0 {
+        let _ = rt
+            .fonts()
+            .save_warm_cache(&glyph_cache_path, rt.app().font_fingerprint, 256);
+    }
+
     // Ensure reader has a multi-page book open if any readable book exists.
     let mut can_turn = rt.app().screen == Screen::Reader;
     if !can_turn {
@@ -328,6 +337,9 @@ fn run_kindle_mode(t0: Instant, args: &CliArgs, config: EinkAppConfig) -> Result
         }
     });
 
+    core.timers_mut()
+        .schedule_after(2, Duration::from_millis(16), Action::WarmStartupDeferred);
+
     if let Some(ms) = args.exit_after_ms {
         core.timers_mut()
             .schedule_after(1, Duration::from_millis(ms), Action::Quit);
@@ -336,6 +348,14 @@ fn run_kindle_mode(t0: Instant, args: &CliArgs, config: EinkAppConfig) -> Result
     let mut touch = EvdevTouchReader::discover(obs.xres, obs.yres)?;
     let supervisor = SupervisorSockEndpoint::from_env()?;
     run_kindle_event_loop(&mut core, touch.as_mut(), supervisor.as_ref())?;
+    let glyph_cache_path = core.runtime().app().data_dir.join("eink-glyph-cache.bin");
+    let fp = core.runtime().app().font_fingerprint;
+    if fp != 0 && core.runtime().fonts().atlas().misses() > 0 {
+        let _ = core
+            .runtime()
+            .fonts()
+            .save_warm_cache(&glyph_cache_path, fp, 256);
+    }
     Ok(())
 }
 
