@@ -176,17 +176,17 @@ fn run_bench_with_backend<B: DisplayBackend>(
     rt.backend_mut().wait_for_complete()?;
     let first_screen_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    // Ensure reader has a multi-page book open.
-    if rt.app().screen != Screen::Reader {
-        let book_id = rt
-            .app()
-            .first_readable_book_id()
-            .unwrap_or_else(|| "demo-0".to_owned());
-        let _ = rt.dispatch(Action::OpenReaderForBook {
-            book_id,
-            chapter_index: Some(0),
-        })?;
-        rt.backend_mut().wait_for_complete()?;
+    // Ensure reader has a multi-page book open if any readable book exists.
+    let mut can_turn = rt.app().screen == Screen::Reader;
+    if !can_turn {
+        if let Some(book_id) = rt.app().first_readable_book_id() {
+            let _ = rt.dispatch(Action::OpenReaderForBook {
+                book_id,
+                chapter_index: Some(0),
+            })?;
+            rt.backend_mut().wait_for_complete()?;
+            can_turn = rt.app().screen == Screen::Reader && rt.app().reader.page_count() > 1;
+        }
     }
 
     // Configure non-flashing cadence for the 6 measured page turns so full-refresh
@@ -199,21 +199,23 @@ fn run_bench_with_backend<B: DisplayBackend>(
 
     let mut page_turns_ms = Vec::with_capacity(6);
     let mut non_flashing_turns = 0usize;
-    for step in 0..6 {
-        let turn_start = Instant::now();
-        let action = if step % 2 == 0 || rt.app().reader.page_index + 1 < rt.app().reader.page_count()
-        {
-            Action::ReaderNextPage { swipe: None }
-        } else {
-            Action::ReaderPrevPage { swipe: None }
-        };
-        let plan = rt.dispatch(action)?;
-        rt.backend_mut().wait_for_complete()?;
-        let elapsed_ms = turn_start.elapsed().as_secs_f64() * 1000.0;
-        if !plan.flashing {
-            non_flashing_turns += 1;
+    if can_turn {
+        for step in 0..6 {
+            let turn_start = Instant::now();
+            let action =
+                if step % 2 == 0 || rt.app().reader.page_index + 1 < rt.app().reader.page_count() {
+                    Action::ReaderNextPage { swipe: None }
+                } else {
+                    Action::ReaderPrevPage { swipe: None }
+                };
+            let plan = rt.dispatch(action)?;
+            rt.backend_mut().wait_for_complete()?;
+            let elapsed_ms = turn_start.elapsed().as_secs_f64() * 1000.0;
+            if !plan.flashing {
+                non_flashing_turns += 1;
+            }
+            page_turns_ms.push(elapsed_ms);
         }
-        page_turns_ms.push(elapsed_ms);
     }
 
     let mut sorted = page_turns_ms.clone();
@@ -293,9 +295,6 @@ fn run_kindle_mode(t0: Instant, args: &CliArgs, config: EinkAppConfig) -> Result
 
     let mut effective_cfg = config;
     effective_cfg.profile = detected_profile;
-    if args.bench_perf.is_some() {
-        effective_cfg.demo = true;
-    }
 
     let (mut app, fonts, mut theme) = WereadEinkApp::open(effective_cfg, true)?;
     apply_aux_subtab(&mut app, &args.screen);
@@ -345,10 +344,7 @@ fn run_kindle_mode(_t0: Instant, _args: &CliArgs, _config: EinkAppConfig) -> Res
     bail!("--kindle mode is only supported on Linux Kindle targets");
 }
 
-fn run_headless_mode(t0: Instant, args: &CliArgs, mut config: EinkAppConfig) -> Result<()> {
-    if args.bench_perf.is_some() {
-        config.demo = true;
-    }
+fn run_headless_mode(t0: Instant, args: &CliArgs, config: EinkAppConfig) -> Result<()> {
     let profile = config.profile;
     let (mut app, fonts, theme) = WereadEinkApp::open(config, true)?;
     apply_aux_subtab(&mut app, &args.screen);
