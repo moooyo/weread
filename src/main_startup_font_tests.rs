@@ -1,5 +1,10 @@
 use super::*;
 
+const STARTUP_FONTS: &[(&str, &[u8])] = &[
+    ("StartupSansSC-Regular.otf.gz", STARTUP_SANS_REGULAR),
+    ("StartupSansSC-Bold.otf.gz", STARTUP_SANS_BOLD),
+];
+
 const FONTS: &[(&str, &[u8])] = &[
     ("NotoSansSC-Regular.otf", SANS_REGULAR),
     ("NotoSansSC-Medium.otf", SANS_MEDIUM),
@@ -131,6 +136,44 @@ fn static_metrics_preserve_owned_font_advances_kerning_and_fallbacks() {
 }
 
 #[test]
+fn startup_font_subsets_match_manifest_and_stay_compact() {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let manifest: serde_json::Value =
+        serde_json::from_str(include_str!("../assets/fonts/startup_manifest.json")).unwrap();
+    let faces = manifest["faces"].as_array().unwrap();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    assert_eq!(faces.len(), STARTUP_FONTS.len());
+    for (gz_name, bytes) in STARTUP_FONTS {
+        let entry = faces
+            .iter()
+            .find(|face| face["file"] == *gz_name)
+            .unwrap();
+        let compressed = std::fs::File::open(root.join(format!("assets/fonts/{gz_name}"))).unwrap();
+        let mut raw = Vec::new();
+        flate2::read::GzDecoder::new(compressed)
+            .read_to_end(&mut raw)
+            .unwrap();
+        assert_eq!(
+            raw.len() as u64,
+            entry["uncompressed_bytes"].as_u64().unwrap()
+        );
+        assert_eq!(
+            hex::encode(Sha256::digest(&raw)),
+            entry["uncompressed_sha256"].as_str().unwrap()
+        );
+        assert!(
+            bytes.len() <= 512 * 1024,
+            "{gz_name} startup subset exceeds 512 KiB budget: {} bytes",
+            bytes.len()
+        );
+        let metrics = TextMetrics::from_static_font(bytes, 0).unwrap();
+        assert!(metrics.measure("WeRead 书架 统计 设置", 24.0) > 0.0);
+    }
+}
+
+#[test]
 fn startup_font_registration_defers_secondary_serif_weights_until_completion() {
     super::font_budget_tests::initialize_font_test_platform();
     let ui = AppWindow::new().unwrap();
@@ -138,9 +181,8 @@ fn startup_font_registration_defers_secondary_serif_weights_until_completion() {
     let fonts = BundledFonts::load().unwrap();
     let (mut records, deferred, startup_blob_ids) =
         initialize_startup_fonts(&ui, fonts, directory.path().to_path_buf(), false).unwrap();
+    assert_eq!(startup_blob_ids.len(), 2);
     assert_ne!(startup_blob_ids[0], startup_blob_ids[1]);
-    assert_ne!(startup_blob_ids[1], startup_blob_ids[2]);
-    assert_ne!(startup_blob_ids[0], startup_blob_ids[2]);
     assert_eq!(
         (
             deferred.budget.shared_registrations,
@@ -151,23 +193,35 @@ fn startup_font_registration_defers_secondary_serif_weights_until_completion() {
     );
     let song = records.iter().find(|record| record.id == "song").unwrap();
     assert!(song.weights.is_empty());
+    assert_eq!(song.family, "StartupSansSC");
     assert_eq!(
         ui.global::<Theme>().get_serif_font().as_str(),
         song.family.as_str()
     );
     let hei = records.iter().find(|record| record.id == "hei").unwrap();
     assert!(hei.weights.is_empty());
+    assert_eq!(hei.family, "StartupSansSC");
     assert_eq!(
         ui.global::<Theme>().get_ui_font().as_str(),
         hei.family.as_str()
     );
     deferred.complete(&mut records).unwrap();
     let song = records.iter().find(|record| record.id == "song").unwrap();
+    assert_eq!(song.family, "Noto Serif CJK SC");
+    assert_eq!(
+        ui.global::<Theme>().get_serif_font().as_str(),
+        song.family.as_str()
+    );
     assert_eq!(
         song.weights.keys().copied().collect::<Vec<_>>(),
         vec![300, 400, 500, 700]
     );
     let hei = records.iter().find(|record| record.id == "hei").unwrap();
+    assert_eq!(hei.family, "Noto Sans CJK SC");
+    assert_eq!(
+        ui.global::<Theme>().get_ui_font().as_str(),
+        hei.family.as_str()
+    );
     assert_eq!(
         hei.weights.keys().copied().collect::<Vec<_>>(),
         vec![400, 500, 700]

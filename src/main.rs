@@ -220,6 +220,8 @@ struct PreparedFont {
 
 #[derive(Clone, Copy)]
 struct BundledFonts {
+    startup_sans_regular: &'static [u8],
+    startup_sans_bold: &'static [u8],
     sans_regular: &'static [u8],
     sans_medium: &'static [u8],
     sans_bold: &'static [u8],
@@ -232,6 +234,8 @@ struct BundledFonts {
 impl BundledFonts {
     fn load() -> Result<Self> {
         Ok(Self {
+            startup_sans_regular: STARTUP_SANS_REGULAR,
+            startup_sans_bold: STARTUP_SANS_BOLD,
             sans_regular: SANS_REGULAR,
             sans_medium: SANS_MEDIUM,
             sans_bold: SANS_BOLD,
@@ -681,29 +685,17 @@ fn run(arguments: Arguments) -> Result<()> {
     } else {
         data_dir.clone()
     };
-    let startup_dark_mode =
-        weread::preferences::startup_dark_mode_hint(&startup_data_dir).unwrap_or(false);
-    let startup = if wait_display_ready {
-        None
-    } else {
-        let screen = platform::StartupScreen::show(&platform, startup_dark_mode)
-            .context("Show the native startup screen")?;
-        startup_mark("startup_feedback_ready");
-        screen.set_stage(platform::StartupStage::Fonts);
-        Some(screen)
-    };
     let fonts = BundledFonts::load()?;
     startup_mark("fonts_loaded");
     if stop_requested() {
         return Ok(());
     }
 
-    if let Some(screen) = startup.as_ref() {
-        screen.set_stage(platform::StartupStage::Display);
-    }
     #[cfg(all(feature = "kindle", target_os = "linux"))]
     let _kindle_backend = if arguments.kindle {
-        Some(platform::install_kindle_backend(fonts.sans_regular)?)
+        Some(platform::install_kindle_backend(
+            fonts.startup_sans_regular,
+        )?)
     } else {
         None
     };
@@ -850,9 +842,6 @@ fn run(arguments: Arguments) -> Result<()> {
             }
             frame_request = platform::LibraryFrameRequest::claim();
         }
-    }
-    if let Some(screen) = startup.as_ref() {
-        screen.set_stage(platform::StartupStage::Library);
     }
     App::begin_state_open().context("Mark application state initialization")?;
     startup_mark("application_attach_begin");
@@ -1141,21 +1130,6 @@ fn run(arguments: Arguments) -> Result<()> {
     );
 
     let loop_result = (|| -> Result<()> {
-        // The normal backend opens and writes the panel only after this join.
-        #[cfg(all(feature = "kindle", target_os = "linux"))]
-        {
-            if let Some(screen) = startup {
-                let handoff = screen.finish().context("Finish native startup feedback")?;
-                if let Some(backend) = _kindle_backend.as_ref() {
-                    backend.attach_startup_handoff(handoff);
-                }
-            }
-        }
-        #[cfg(not(all(feature = "kindle", target_os = "linux")))]
-        if let Some(screen) = startup {
-            screen.finish().context("Finish native startup feedback")?;
-        }
-        startup_mark("startup_feedback_finished");
         ui.show()?;
         startup_mark("software_ready");
         if !native {
@@ -1525,12 +1499,8 @@ fn static_bundled_metrics(bytes: &'static [u8], face_index: u32) -> Result<TextM
 }
 
 struct DeferredFontRegistration {
+    ui: slint::Weak<AppWindow>,
     fonts: BundledFonts,
-    sans_family: String,
-    serif_family: String,
-    sans_regular_index: u32,
-    sans_bold_index: u32,
-    serif_bold_index: u32,
     data_dir: PathBuf,
     budget: FontBudget,
 }
@@ -1540,48 +1510,56 @@ impl DeferredFontRegistration {
         // Bundled static fonts are validated at build time and use zero-copy
         // static TextMetrics; reserve runtime FontBudget admission for external
         // custom fonts loaded from `data/fonts/`.
+        // Register all full bundled weights directly into the shared Fontique
+        // collection after Frame #1 has rendered with the compact Stage-1
+        // StartupSansSC subsets.
+        let sans_regular = register_bundled_font_direct(self.fonts.sans_regular, None, 400.0)?;
         let sans_regular_metrics =
-            static_bundled_metrics(self.fonts.sans_regular, self.sans_regular_index)?;
-        let sans_bold_metrics = static_bundled_metrics(self.fonts.sans_bold, self.sans_bold_index)?;
-        let serif_bold_metrics =
-            static_bundled_metrics(self.fonts.serif_bold, self.serif_bold_index)?;
-
-        // Register deferred bundled weights directly into the shared Fontique
-        // collection (Sans Medium 500 + Serif Light/Regular/Medium 300/400/500).
+            static_bundled_metrics(self.fonts.sans_regular, sans_regular.index)?;
         let sans_medium = register_bundled_font_direct(
             self.fonts.sans_medium,
-            Some(&self.sans_family),
+            Some(&sans_regular.family),
             500.0,
         )?;
-        let sans_medium_metrics = static_bundled_metrics(self.fonts.sans_medium, sans_medium.index)?;
-
-        let serif_regular = register_bundled_font_direct(
-            self.fonts.serif_regular,
-            Some(&self.serif_family),
-            400.0,
+        let sans_medium_metrics =
+            static_bundled_metrics(self.fonts.sans_medium, sans_medium.index)?;
+        let sans_bold = register_bundled_font_direct(
+            self.fonts.sans_bold,
+            Some(&sans_regular.family),
+            700.0,
         )?;
+        let sans_bold_metrics = static_bundled_metrics(self.fonts.sans_bold, sans_bold.index)?;
+
+        let serif_regular = register_bundled_font_direct(self.fonts.serif_regular, None, 400.0)?;
         let serif_regular_metrics =
             static_bundled_metrics(self.fonts.serif_regular, serif_regular.index)?;
-
         let serif_light = register_bundled_font_direct(
             self.fonts.serif_light,
-            Some(&self.serif_family),
+            Some(&serif_regular.family),
             300.0,
         )?;
-        let serif_light_metrics = static_bundled_metrics(self.fonts.serif_light, serif_light.index)?;
-
+        let serif_light_metrics =
+            static_bundled_metrics(self.fonts.serif_light, serif_light.index)?;
         let serif_medium = register_bundled_font_direct(
             self.fonts.serif_medium,
-            Some(&self.serif_family),
+            Some(&serif_regular.family),
             500.0,
         )?;
         let serif_medium_metrics =
             static_bundled_metrics(self.fonts.serif_medium, serif_medium.index)?;
+        let serif_bold = register_bundled_font_direct(
+            self.fonts.serif_bold,
+            Some(&serif_regular.family),
+            700.0,
+        )?;
+        let serif_bold_metrics =
+            static_bundled_metrics(self.fonts.serif_bold, serif_bold.index)?;
 
         let song = records
             .iter_mut()
             .find(|record| record.id == "song")
             .context("Bundled Song font record is missing")?;
+        song.family = serif_regular.family.clone();
         song.metrics = serif_regular_metrics.clone();
         song.weights.insert(300, serif_light_metrics);
         song.weights.insert(400, serif_regular_metrics);
@@ -1592,10 +1570,22 @@ impl DeferredFontRegistration {
             .iter_mut()
             .find(|record| record.id == "hei")
             .context("Bundled Hei font record is missing")?;
+        hei.family = sans_regular.family.clone();
         hei.metrics = sans_regular_metrics.clone();
         hei.weights.insert(400, sans_regular_metrics);
         hei.weights.insert(500, sans_medium_metrics);
         hei.weights.insert(700, sans_bold_metrics);
+
+        if let Some(ui) = self.ui.upgrade() {
+            ui.global::<Theme>()
+                .set_ui_font(sans_regular.family.clone().into());
+            ui.global::<Theme>()
+                .set_serif_font(serif_regular.family.clone().into());
+            ui.global::<KindleTheme>()
+                .set_sans_font(sans_regular.family.into());
+            ui.global::<KindleTheme>()
+                .set_serif_font(serif_regular.family.into());
+        }
 
         load_custom_fonts(&self.data_dir.join("fonts"), records, &mut self.budget)?;
         Ok(())
@@ -1607,37 +1597,39 @@ fn initialize_startup_fonts(
     fonts: BundledFonts,
     data_dir: PathBuf,
     sans_regular_preloaded: bool,
-) -> Result<(Vec<FontRecord>, DeferredFontRegistration, [u64; 3])> {
+) -> Result<(Vec<FontRecord>, DeferredFontRegistration, [u64; 2])> {
     // The software renderer reads this same shared Fontique collection.
-    // On Kindle, SlintContext already registered `fonts.sans_regular` as the
-    // default SansSerif family, so we reuse it directly without re-parsing.
-    // Library startup only needs Sans (400/700) and Serif Bold (700); Sans
-    // Medium (500), secondary Serif weights, TextMetrics construction, budget
-    // accounting, and user custom fonts complete right after the first Library
-    // frame is submitted.
-    let sans = if sans_regular_preloaded {
+    // On Kindle, SlintContext already registered `fonts.startup_sans_regular`
+    // as the default SansSerif family, so we reuse it directly without
+    // re-parsing. Only the two compact Stage-1 StartupSansSC subsets (400/700,
+    // placed in `.rodata.startup_hot`) register before Frame #1; all seven full
+    // Noto Sans/Serif weights (in `.rodata.cold_deferred`), TextMetrics
+    // construction, and user custom fonts complete right after the first
+    // Library frame is submitted.
+    let startup_sans = if sans_regular_preloaded {
         match lookup_preloaded_sans_regular() {
             Some(face) => face,
-            None => register_bundled_font_direct(fonts.sans_regular, None, 400.0)?,
+            None => register_bundled_font_direct(fonts.startup_sans_regular, None, 400.0)?,
         }
     } else {
-        register_bundled_font_direct(fonts.sans_regular, None, 400.0)?
+        register_bundled_font_direct(fonts.startup_sans_regular, None, 400.0)?
     };
-    let sans_bold = register_bundled_font_direct(fonts.sans_bold, Some(&sans.family), 700.0)?;
-    let serif_bold = register_bundled_font_direct(fonts.serif_bold, None, 700.0)?;
-    let startup_blob_ids = [sans.blob_id, sans_bold.blob_id, serif_bold.blob_id];
-    ui.global::<Theme>().set_ui_font(sans.family.clone().into());
+    let startup_sans_bold =
+        register_bundled_font_direct(fonts.startup_sans_bold, Some(&startup_sans.family), 700.0)?;
+    let startup_blob_ids = [startup_sans.blob_id, startup_sans_bold.blob_id];
     ui.global::<Theme>()
-        .set_serif_font(serif_bold.family.clone().into());
+        .set_ui_font(startup_sans.family.clone().into());
+    ui.global::<Theme>()
+        .set_serif_font(startup_sans.family.clone().into());
     ui.global::<KindleTheme>()
-        .set_sans_font(sans.family.clone().into());
+        .set_sans_font(startup_sans.family.clone().into());
     ui.global::<KindleTheme>()
-        .set_serif_font(serif_bold.family.clone().into());
+        .set_serif_font(startup_sans.family.clone().into());
     let records = vec![
         FontRecord {
             id: "song".into(),
             label: i18n::text("song_font"),
-            family: serif_bold.family.clone(),
+            family: startup_sans.family.clone(),
             metrics: TextMetrics::default(),
             weights: BTreeMap::new(),
             available: true,
@@ -1653,19 +1645,15 @@ fn initialize_startup_fonts(
         FontRecord {
             id: "hei".into(),
             label: i18n::text("hei_font"),
-            family: sans.family.clone(),
+            family: startup_sans.family,
             metrics: TextMetrics::default(),
             weights: BTreeMap::new(),
             available: true,
         },
     ];
     let deferred = DeferredFontRegistration {
+        ui: ui.as_weak(),
         fonts,
-        sans_family: sans.family,
-        serif_family: serif_bold.family,
-        sans_regular_index: sans.index,
-        sans_bold_index: sans_bold.index,
-        serif_bold_index: serif_bold.index,
         data_dir,
         budget: FontBudget::default(),
     };
