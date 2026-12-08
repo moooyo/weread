@@ -1,0 +1,1272 @@
+# trace-order: chronological
+# kindle-dev-kit chronological PC trace (unique_keys=1270, resolved_pcs=1395/1419, matched=0.34MB/4.03MB)
+main
+std::rt::lang_start::<core::result::Result<(), anyhow::Error>>::{closure#0}
+std::sys::backtrace::__rust_begin_short_backtrace::<fn() -> core::result::Result<(), anyhow::Error>, core::result::Result<(), anyhow::Error>>
+weread::main
+<core::iter::adapters::skip::Skip<std::env::Args> as core::iter::traits::iterator::Iterator>::next
+core::ptr::drop_glue::<alloc::vec::Vec<u8>>
+<alloc::raw_vec::RawVec<u8> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVecInner>::deallocate
+<str as core::cmp::PartialEq>::eq
+<core::option::Option<alloc::string::String> as anyhow::Context<alloc::string::String, core::convert::Infallible>>::context::<&str>
+core::ptr::drop_glue::<core::option::Option<std::path::PathBuf>>
+core::ptr::drop_glue::<core::iter::adapters::skip::Skip<std::env::Args>>
+<alloc::vec::Vec<u8> as core::clone::Clone>::clone
+<weread::eink_ui::Screen>::parse
+<str>::trim_matches::<<char>::is_whitespace>
+<alloc::vec::Vec<u8> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<u8, core::iter::adapters::map::Map<core::slice::iter::Iter<u8>, <[u8]>::to_ascii_lowercase::{closure#0}>>>::from_iter
+<alloc::vec::Vec<u8>>::extend_trusted::<core::iter::adapters::map::Map<core::slice::iter::Iter<u8>, <[u8]>::to_ascii_lowercase::{closure#0}>>
+<core::iter::adapters::map::Map<core::slice::iter::Iter<u8>, <[u8]>::to_ascii_lowercase::{closure#0}> as core::iter::traits::iterator::Iterator>::fold::<(), core::iter::traits::iterator::Iterator::for_each::call<u8, <alloc::vec::Vec<u8>>::extend_trusted<core::iter::adapters::map::Map<core::slice::iter::Iter<u8>, <[u8]>::to_ascii_lowercase::{closure#0}>>::{closure#0}>::{closure#0}>
+<kindle_eink_ui::runtime::linux_fb::KindleFbBackend>::open
+kindle_hw::epdc::probe_native_framebuffer
+kindle_hw::epdc::probe_native_framebuffer_checked
+kindle_hw::epdc::read_native_information
+<kindle_hw::epdc::FramebufferLayout>::from_information
+<weread::eink_ui::WereadEinkApp>::open
+std::fs::create_dir_all::<&std::path::PathBuf>
+<std::path::Path>::join::<&str>
+<weread::store::Store>::open::<std::path::PathBuf>
+<weread::store::Store>::open_unrecovered::<std::path::PathBuf>
+<std::path::Path>::new::<str>
+<&std::path::Path as core::cmp::PartialEq>::ne
+<core::iter::adapters::rev::Rev<std::path::Components> as core::iter::traits::iterator::Iterator>::eq_by::<core::iter::adapters::rev::Rev<std::path::Components>, <core::iter::adapters::rev::Rev<std::path::Components> as core::iter::traits::iterator::Iterator>::eq<core::iter::adapters::rev::Rev<std::path::Components>>::{closure#0}>
+<core::iter::adapters::rev::Rev<std::path::Components> as core::iter::traits::iterator::Iterator>::try_fold::<(), core::iter::traits::iterator::Iterator::try_for_each::call<std::path::Component, core::ops::control_flow::ControlFlow<core::ops::control_flow::ControlFlow<(), core::cmp::Ordering>>, core::iter::traits::iterator::iter_compare::compare<core::iter::adapters::rev::Rev<std::path::Components>, std::path::Component, (), core::iter::traits::iterator::Iterator::eq_by::compare<std::path::Component, std::path::Component, <core::iter::adapters::rev::Rev<std::path::Components> as core::iter::traits::iterator::Iterator>::eq<core::iter::adapters::rev::Rev<std::path::Components>>::{closure#0}>::{closure#0}>::{closure#0}>::{closure#0}, core::ops::control_flow::ControlFlow<core::ops::control_flow::ControlFlow<(), core::cmp::Ordering>>>
+<&std::ffi::os_str::OsStr as core::cmp::PartialEq>::eq
+std::fs::create_dir_all::<&std::path::Path>
+<core::result::Result<(), core::io::error::Error> as anyhow::Context<(), core::io::error::Error>>::context::<&str>
+rusqlite::path_to_cstring
+<rusqlite::inner_connection::InnerConnection>::open_with_flags
+alloc::boxed::box_new_uninit
+<alloc::alloc::Global>::alloc_impl_runtime
+<rusqlite::cache::StatementCache>::with_capacity
+foldhash::seed::gen_per_hasher_seed
+foldhash::seed::global::generate_global_seed
+foldhash::seed::global::generate_global_seed::{closure#0}
+<foldhash::seed::SharedSeed>::from_u64
+<hashbrown::table::HashTable<core::ptr::non_null::NonNull<hashlink::linked_hash_map::Node<alloc::sync::Arc<str>, rusqlite::raw_statement::RawStatement>>>>::new
+core::ptr::drop_glue::<alloc::ffi::c_str::CString>
+core::ptr::drop_glue::<alloc::boxed::Box<[u8]>>
+<alloc::alloc::Global as core::alloc::Allocator>::deallocate
+<core::result::Result<rusqlite::Connection, rusqlite::error::Error> as anyhow::Context<rusqlite::Connection, rusqlite::error::Error>>::context::<&str>
+<kindle_hw::sqlite_pragma::SqliteOpenPolicy>::for_path
+kindle_hw::storage_io::is_fat_filesystem_path
+<rusqlite::Connection>::busy_timeout
+<core::cell::RefCell<rusqlite::inner_connection::InnerConnection>>::borrow_mut
+<rusqlite::inner_connection::InnerConnection>::decode_result
+rusqlite::error::decode_result_raw
+<rusqlite::Connection>::pragma_query_value::<alloc::string::String, <weread::store::Store>::open_unrecovered<std::path::PathBuf>::{closure#1}>
+<rusqlite::pragma::Sql>::new
+<rusqlite::pragma::Sql>::push_pragma
+<rusqlite::pragma::Sql>::push_keyword
+rusqlite::pragma::is_identifier
+<core::str::iter::CharIndices as core::iter::traits::iterator::Iterator>::next
+core::str::validations::next_code_point::<core::slice::iter::Iter<u8>>
+<alloc::vec::Vec<u8>>::append_elements
+<alloc::string::String>::push
+<rusqlite::pragma::Sql as core::ops::deref::Deref>::deref
+<rusqlite::Connection>::prepare
+<rusqlite::inner_connection::InnerConnection>::prepare
+<rusqlite::statement::Statement>::query_row::<alloc::string::String, [&dyn rusqlite::types::to_sql::ToSql + core::marker::Sync + core::marker::Send; 0], <weread::store::Store>::open_unrecovered<std::path::PathBuf>::{closure#1}>
+<rusqlite::statement::Statement>::query::<[&dyn rusqlite::types::to_sql::ToSql + core::marker::Sync + core::marker::Send; 0]>
+<[&dyn rusqlite::types::to_sql::ToSql + core::marker::Sync + core::marker::Send; 0] as rusqlite::params::Params>::__bind_in
+<rusqlite::raw_statement::RawStatement>::bind_parameter_count
+<rusqlite::row::Rows>::get_expected_row
+<rusqlite::row::Rows>::next
+<rusqlite::raw_statement::RawStatement>::step
+<rusqlite::row::Row>::get::<usize, alloc::string::String>
+<rusqlite::raw_statement::RawStatement>::column_count
+<rusqlite::statement::Statement>::value_ref
+<alloc::string::String as rusqlite::types::from_sql::FromSql>::column_result
+<rusqlite::types::value_ref::ValueRef>::as_str
+<u8 as <[_]>::to_vec_in::ConvertVec>::to_vec::<alloc::alloc::Global>
+<alloc::raw_vec::RawVecInner>::with_capacity_in
+<alloc::raw_vec::RawVecInner>::try_allocate_in
+core::ptr::drop_glue::<rusqlite::row::Rows>
+<rusqlite::row::Rows>::reset
+<rusqlite::raw_statement::RawStatement>::reset
+core::ptr::drop_glue::<core::result::Result<(), rusqlite::error::Error>>
+core::ptr::drop_glue::<rusqlite::statement::Statement>
+core::mem::swap::<rusqlite::raw_statement::RawStatement>
+core::ptr::swap_nonoverlapping_bytes::swap_nonoverlapping_chunks::<4>
+core::ptr::drop_glue::<rusqlite::raw_statement::RawStatement>
+<rusqlite::raw_statement::RawStatement as core::ops::drop::Drop>::drop
+<rusqlite::raw_statement::RawStatement>::finalize_
+<alloc::collections::btree::map::BTreeMap<rusqlite::util::small_cstr::SmallCString, usize> as core::ops::drop::Drop>::drop
+<alloc::collections::btree::map::IntoIter<rusqlite::util::small_cstr::SmallCString, usize> as core::ops::drop::Drop>::drop
+<alloc::collections::btree::map::IntoIter<rusqlite::util::small_cstr::SmallCString, usize>>::dying_next
+<alloc::collections::btree::navigate::LazyLeafRange<alloc::collections::btree::node::marker::Dying, rusqlite::util::small_cstr::SmallCString, usize>>::take_front
+<rusqlite::Connection>::decode_result
+<core::cell::RefCell<rusqlite::inner_connection::InnerConnection>>::borrow
+<kindle_hw::sqlite_pragma::SqliteOpenPolicy>::pragma_batch_sql_for_current_journal_mode
+<&str as core::fmt::Display>::fmt
+<rusqlite::Connection>::execute_batch
+<str as core::ops::index::Index<core::ops::range::RangeFrom<usize>>>::index
+core::ptr::drop_glue::<core::option::Option<alloc::sync::Arc<str>>>
+<weread::store::TextEncoding>::read
+<rusqlite::Connection>::pragma_query_value::<alloc::string::String, <weread::store::TextEncoding>::read::{closure#0}>
+<rusqlite::statement::Statement>::query_row::<alloc::string::String, [&dyn rusqlite::types::to_sql::ToSql + core::marker::Sync + core::marker::Send; 0], <weread::store::TextEncoding>::read::{closure#0}>
+weread::store::initialize_schema
+<rusqlite::Connection>::pragma_query_value::<i64, weread::store::initialize_schema::{closure#0}>
+<rusqlite::statement::Statement>::query_row::<i64, [&dyn rusqlite::types::to_sql::ToSql + core::marker::Sync + core::marker::Send; 0], weread::store::initialize_schema::{closure#0}>
+<rusqlite::row::Row>::get::<usize, i64>
+<rusqlite::statement::Statement>::query_row::<i64, [&dyn rusqlite::types::to_sql::ToSql + core::marker::Sync + core::marker::Send; 0], weread::store::initialize_schema::{closure#1}>
+<rusqlite::Connection>::pragma_query_value::<i64, weread::store::initialize_schema::{closure#2}>
+<rusqlite::statement::Statement>::query_row::<i64, [&dyn rusqlite::types::to_sql::ToSql + core::marker::Sync + core::marker::Send; 0], weread::store::initialize_schema::{closure#2}>
+<rusqlite::transaction::Transaction>::commit
+<rusqlite::transaction::Transaction>::commit_
+core::ptr::drop_glue::<rusqlite::transaction::Transaction>
+<rusqlite::Connection>::is_autocommit
+std::fs::metadata::<&std::path::Path>
+<weread::store::Store>::recover_interrupted_tasks
+<rusqlite::statement::Statement>::query_row::<bool, [&dyn rusqlite::types::to_sql::ToSql + core::marker::Sync + core::marker::Send; 0], <weread::store::Store>::recover_interrupted_tasks::{closure#0}>
+<rusqlite::row::Row>::get::<usize, bool>
+weread::demo::seed
+<weread::store::Store>::setting::<bool>
+<rusqlite::statement::Statement>::query_row::<alloc::string::String, [&str; 1], <weread::store::Store>::setting<bool>::{closure#0}>
+<rusqlite::statement::Statement>::query::<[&str; 1]>
+<[&str; 1] as rusqlite::params::Params>::__bind_in
+<rusqlite::statement::Statement>::bind_parameter::<&&str>
+rusqlite::str_for_sqlite
+core::ptr::drop_glue::<rusqlite::types::to_sql::ToSqlOutput>
+<core::result::Result<alloc::string::String, rusqlite::error::Error> as rusqlite::OptionalExtension<alloc::string::String>>::optional
+core::ptr::drop_glue::<rusqlite::error::Error>
+serde_json::de::from_slice::<alloc::vec::Vec<weread::demo::DemoBook>>
+serde_json::de::from_trait::<serde_json::read::SliceRead, alloc::vec::Vec<weread::demo::DemoBook>>
+<&mut serde_json::de::Deserializer<serde_json::read::SliceRead> as serde_core::de::Deserializer>::deserialize_seq::<<alloc::vec::Vec<_> as serde_core::de::Deserialize>::deserialize::VecVisitor<weread::demo::DemoBook>>
+<serde_json::de::Deserializer<serde_json::read::SliceRead>>::parse_whitespace
+<serde_json::read::SliceRead as serde_json::read::Read>::peek
+<<alloc::vec::Vec<_> as serde_core::de::Deserialize>::deserialize::VecVisitor<weread::demo::DemoBook> as serde_core::de::Visitor>::visit_seq::<serde_json::de::SeqAccess<serde_json::read::SliceRead>>
+<serde_json::de::SeqAccess<serde_json::read::SliceRead> as serde_core::de::SeqAccess>::next_element_seed::<core::marker::PhantomData<weread::demo::DemoBook>>
+<serde_json::de::SeqAccess<_> as serde_core::de::SeqAccess>::next_element_seed::has_next_element::<serde_json::read::SliceRead>
+<weread::demo::DemoBook as serde_core::de::Deserialize>::deserialize::<&mut serde_json::de::Deserializer<serde_json::read::SliceRead>>
+<&mut serde_json::de::Deserializer<serde_json::read::SliceRead> as serde_core::de::Deserializer>::deserialize_struct::<<weread::demo::DemoBook as serde_core::de::Deserialize>::deserialize::__Visitor>
+<serde_json::de::MapAccess<serde_json::read::SliceRead> as serde_core::de::MapAccess>::next_key_seed::<core::marker::PhantomData<<weread::demo::DemoBook as serde_core::de::Deserialize>::deserialize::__Field>>
+<serde_json::de::MapAccess<_> as serde_core::de::MapAccess>::next_key_seed::has_next_key::<serde_json::read::SliceRead>
+<serde_json::read::SliceRead as serde_json::read::Read>::parse_str
+<serde_json::read::SliceRead>::skip_to_escape
+<<weread::demo::DemoBook as serde_core::de::Deserialize>::deserialize::__FieldVisitor as serde_core::de::Visitor>::visit_str::<serde_json::error::Error>
+<serde_json::de::MapAccess<serde_json::read::SliceRead> as serde_core::de::MapAccess>::next_value_seed::<core::marker::PhantomData<alloc::string::String>>
+<serde_json::de::Deserializer<serde_json::read::SliceRead>>::parse_object_colon
+<&mut serde_json::de::Deserializer<serde_json::read::SliceRead> as serde_core::de::Deserializer>::deserialize_str::<serde_core::de::impls::StringVisitor>
+core::ptr::drop_glue::<core::option::Option<alloc::string::String>>
+<serde_json::de::Deserializer<serde_json::read::SliceRead>>::end_map
+<alloc::raw_vec::RawVec<weread::demo::DemoBook>>::grow_one
+<alloc::raw_vec::RawVecInner>::grow_amortized
+<serde_json::de::Deserializer<serde_json::read::SliceRead>>::end_seq
+<serde_json::de::Deserializer<serde_json::read::SliceRead>>::end
+alloc::fmt::format
+weread::i18n::text
+<std::sync::once::Once>::call_once_force::<<std::sync::once_lock::OnceLock<alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>>>::initialize<<std::sync::once_lock::OnceLock<alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>>>::get_or_init<weread::i18n::text::{closure#0}>::{closure#0}, !>::{closure#0}>::{closure#0}
+<core::result::Result<&str, core::str::error::Utf8Error>>::expect
+serde_json::de::from_str::<alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>>
+serde_json::de::from_trait::<serde_json::read::StrRead, alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>>
+<&mut serde_json::de::Deserializer<serde_json::read::StrRead> as serde_core::de::Deserializer>::deserialize_map::<<alloc::collections::btree::map::BTreeMap<_, _> as serde_core::de::Deserialize>::deserialize::MapVisitor<alloc::string::String, alloc::string::String>>
+<serde_json::de::Deserializer<serde_json::read::StrRead>>::parse_whitespace
+<serde_json::de::MapAccess<serde_json::read::StrRead> as serde_core::de::MapAccess>::next_key_seed::<core::marker::PhantomData<alloc::string::String>>
+<serde_json::de::MapAccess<_> as serde_core::de::MapAccess>::next_key_seed::has_next_key::<serde_json::read::StrRead>
+<alloc::string::String as serde_core::de::Deserialize>::deserialize::<serde_json::de::MapKey<serde_json::read::StrRead>>
+<serde_json::read::StrRead as serde_json::read::Read>::parse_str
+<serde_json::de::MapAccess<serde_json::read::StrRead> as serde_core::de::MapAccess>::next_value_seed::<core::marker::PhantomData<alloc::string::String>>
+<serde_json::de::Deserializer<serde_json::read::StrRead>>::parse_object_colon
+<&mut serde_json::de::Deserializer<serde_json::read::StrRead> as serde_core::de::Deserializer>::deserialize_str::<serde_core::de::impls::StringVisitor>
+<alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>>::insert
+<alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>>::entry
+<alloc::collections::btree::map::entry::VacantEntry<alloc::string::String, alloc::string::String>>::insert_entry
+<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Owned, alloc::string::String, alloc::string::String, alloc::collections::btree::node::marker::Leaf>>::new_leaf::<alloc::alloc::Global>
+<alloc::boxed::Box<alloc::collections::btree::node::LeafNode<alloc::string::String, alloc::string::String>>>::new_uninit_in
+<alloc::boxed::Box<alloc::collections::btree::node::LeafNode<alloc::string::String, alloc::string::String>>>::try_new_uninit_in
+<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Mut, alloc::string::String, alloc::string::String, alloc::collections::btree::node::marker::Leaf>>::push_with_handle
+<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Mut, alloc::string::String, alloc::string::String, alloc::collections::btree::node::marker::LeafOrInternal>>::search_tree::<alloc::string::String>
+<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Mut, alloc::string::String, alloc::string::String, alloc::collections::btree::node::marker::LeafOrInternal>>::find_key_index::<alloc::string::String>
+<alloc::vec::Vec<u8> as core::cmp::Ord>::cmp
+<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Mut, alloc::string::String, alloc::string::String, alloc::collections::btree::node::marker::Leaf>, alloc::collections::btree::node::marker::Edge>>::insert_recursing::<alloc::alloc::Global, <alloc::collections::btree::map::entry::VacantEntry<alloc::string::String, alloc::string::String>>::insert_entry::{closure#0}>
+<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Mut, alloc::string::String, alloc::string::String, alloc::collections::btree::node::marker::Leaf>, alloc::collections::btree::node::marker::Edge>>::insert::<alloc::alloc::Global>
+<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Mut, alloc::string::String, alloc::string::String, alloc::collections::btree::node::marker::Leaf>, alloc::collections::btree::node::marker::Edge>>::insert_fit
+alloc::collections::btree::node::slice_insert::<alloc::string::String>
+<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Mut, alloc::string::String, alloc::string::String, alloc::collections::btree::node::marker::Leaf>, alloc::collections::btree::node::marker::KV>>::split::<alloc::alloc::Global>
+<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Mut, alloc::string::String, alloc::string::String, alloc::collections::btree::node::marker::Leaf>, alloc::collections::btree::node::marker::KV>>::split_leaf_data
+alloc::collections::btree::node::move_to_slice::<alloc::string::String>
+alloc::collections::btree::mem::replace::<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Owned, alloc::string::String, alloc::string::String, alloc::collections::btree::node::marker::LeafOrInternal>, (), alloc::collections::btree::mem::take_mut<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Owned, alloc::string::String, alloc::string::String, alloc::collections::btree::node::marker::LeafOrInternal>, <alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Owned, alloc::string::String, alloc::string::String, alloc::collections::btree::node::marker::LeafOrInternal>>::push_internal_level<alloc::alloc::Global>::{closure#0}>::{closure#0}>
+<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Owned, alloc::string::String, alloc::string::String, alloc::collections::btree::node::marker::Internal>>::new_internal::<alloc::alloc::Global>
+<alloc::boxed::Box<alloc::collections::btree::node::InternalNode<alloc::string::String, alloc::string::String>>>::new_uninit_in
+<alloc::boxed::Box<alloc::collections::btree::node::InternalNode<alloc::string::String, alloc::string::String>>>::try_new_uninit_in
+<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Owned, alloc::string::String, alloc::string::String, alloc::collections::btree::node::marker::Internal>>::from_new_internal::<alloc::alloc::Global>
+<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Mut, alloc::string::String, alloc::string::String, alloc::collections::btree::node::marker::Internal>>::correct_childrens_parent_links::<core::ops::range::RangeInclusive<usize>>
+<core::ops::range::RangeInclusive<usize> as core::iter::traits::iterator::Iterator>::next
+<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Mut, alloc::string::String, alloc::string::String, alloc::collections::btree::node::marker::Internal>>::push
+<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Mut, alloc::string::String, alloc::string::String, alloc::collections::btree::node::marker::Internal>, alloc::collections::btree::node::marker::Edge>>::insert::<alloc::alloc::Global>
+<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Mut, alloc::string::String, alloc::string::String, alloc::collections::btree::node::marker::Internal>, alloc::collections::btree::node::marker::Edge>>::insert_fit
+<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Mut, alloc::string::String, alloc::string::String, alloc::collections::btree::node::marker::Internal>>::correct_childrens_parent_links::<core::ops::range::Range<usize>>
+<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Mut, alloc::string::String, alloc::string::String, alloc::collections::btree::node::marker::Internal>, alloc::collections::btree::node::marker::KV>>::split::<alloc::alloc::Global>
+<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Mut, alloc::string::String, alloc::string::String, alloc::collections::btree::node::marker::Internal>, alloc::collections::btree::node::marker::KV>>::split_leaf_data
+alloc::collections::btree::node::move_to_slice::<core::ptr::non_null::NonNull<alloc::collections::btree::node::LeafNode<alloc::string::String, alloc::string::String>>>
+<serde_json::de::Deserializer<serde_json::read::StrRead>>::end_map
+<serde_json::de::Deserializer<serde_json::read::StrRead>>::end
+<alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>>::get::<str>
+<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Immut, alloc::string::String, alloc::string::String, alloc::collections::btree::node::marker::LeafOrInternal>>::search_tree::<str>
+<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Immut, alloc::string::String, alloc::string::String, alloc::collections::btree::node::marker::LeafOrInternal>>::find_key_index::<str>
+<str as core::cmp::Ord>::cmp
+<core::option::Option<&alloc::string::String>>::cloned
+<weread::store::Store>::upsert_book
+weread::store::validate_identifier
+<<char>::is_whitespace as core::str::pattern::MultiCharEq>::matches
+<str>::contains::<char>
+<u8 as core::slice::cmp::SliceContains>::slice_contains
+core::slice::memchr::memchr
+weread::store::validate_progress
+<rusqlite::Connection>::unchecked_transaction
+weread::store::cached_counts_for_books_on::<core::iter::sources::once::Once<&str>>
+<weread::store::BodyLengthOperation>::new
+<std::thread::local::LocalKey<core::cell::Cell<(u64, u64)>>>::with::<<std::hash::random::RandomState>::new::{closure#0}, std::hash::random::RandomState>
+<<std::hash::random::RandomState>::new::KEYS::{K#0}::{closure#1} as core::ops::function::FnOnce<(core::option::Option<&mut core::option::Option<core::cell::Cell<(u64, u64)>>>,)>>::call_once
+<weread::store::BodyLengthOperation>::charge_input
+weread::store::selected_cached_bytes
+<std::collections::hash::set::HashSet<&str>>::insert
+<hashbrown::map::HashMap<&str, (), std::hash::random::RandomState>>::insert
+<std::hash::random::RandomState as core::hash::BuildHasher>::hash_one::<&&str>
+<&str as core::hash::Hash>::hash::<std::hash::random::DefaultHasher>
+<std::hash::random::DefaultHasher as core::hash::Hasher>::write_str
+<core::hash::sip::Hasher<core::hash::sip::Sip13Rounds> as core::hash::Hasher>::write
+core::hash::sip::u8to64_le
+<std::hash::random::DefaultHasher as core::hash::Hasher>::finish
+<core::hash::sip::Sip13Rounds as core::hash::sip::Sip>::c_rounds
+<hashbrown::raw::RawTable<(&str, ())>>::reserve::<hashbrown::map::make_hasher<&str, (), std::hash::random::RandomState>::{closure#0}>
+<hashbrown::raw::RawTableInner>::fallible_with_capacity::<alloc::alloc::Global>
+<hashbrown::raw::RawTableInner>::new_uninitialized::<alloc::alloc::Global>
+<hashbrown::raw::TableLayout>::calculate_layout_for
+core::intrinsics::typed_swap_nonoverlapping::<hashbrown::raw::RawTableInner>
+core::ptr::drop_glue::<hashbrown::scopeguard::ScopeGuard<hashbrown::raw::RawTableInner, <hashbrown::raw::RawTableInner>::prepare_resize<alloc::alloc::Global>::{closure#0}>>
+<hashbrown::raw::RawTableInner>::find_or_find_insert_index_inner
+<hashbrown::control::bitmask::BitMaskIter as core::iter::traits::iterator::Iterator>::next
+<hashbrown::raw::RawTableInner>::find_insert_index_in_group
+<hashbrown::raw::RawTableInner>::fix_insert_index
+<rusqlite::statement::Statement>::query::<&[&dyn rusqlite::types::to_sql::ToSql]>
+<&[&dyn rusqlite::types::to_sql::ToSql] as rusqlite::params::Params>::__bind_in
+<rusqlite::statement::Statement>::bind_parameter::<&&dyn rusqlite::types::to_sql::ToSql>
+<&str as rusqlite::types::to_sql::ToSql>::to_sql
+<i64 as rusqlite::types::to_sql::ToSql>::to_sql
+<alloc::raw_vec::RawVec<(&str, alloc::vec::Vec<i64>)>>::grow_one
+<weread::store::BodyLengthOperation>::evaluate
+<hashbrown::map::IterMut<i64, weread::store::BodyLengthRow> as core::iter::traits::iterator::Iterator>::next
+core::iter::adapters::try_process::<core::iter::adapters::map::Map<alloc::vec::into_iter::IntoIter<(&str, alloc::vec::Vec<i64>)>, weread::store::cached_counts_for_books_on<core::iter::sources::once::Once<&str>>::{closure#0}>, (&str, i64), core::result::Result<core::convert::Infallible, anyhow::Error>, <core::result::Result<std::collections::hash::map::HashMap<&str, i64>, anyhow::Error> as core::iter::traits::collect::FromIterator<core::result::Result<(&str, i64), anyhow::Error>>>::from_iter<core::iter::adapters::map::Map<alloc::vec::into_iter::IntoIter<(&str, alloc::vec::Vec<i64>)>, weread::store::cached_counts_for_books_on<core::iter::sources::once::Once<&str>>::{closure#0}>>::{closure#0}, std::collections::hash::map::HashMap<&str, i64>>
+<std::collections::hash::map::HashMap<&str, i64> as core::iter::traits::collect::FromIterator<(&str, i64)>>::from_iter::<core::iter::adapters::GenericShunt<core::iter::adapters::map::Map<alloc::vec::into_iter::IntoIter<(&str, alloc::vec::Vec<i64>)>, weread::store::cached_counts_for_books_on<core::iter::sources::once::Once<&str>>::{closure#0}>, core::result::Result<core::convert::Infallible, anyhow::Error>>>
+<std::hash::random::RandomState as core::default::Default>::default
+<hashbrown::map::HashMap<&str, i64, std::hash::random::RandomState> as core::iter::traits::collect::Extend<(&str, i64)>>::extend::<core::iter::adapters::GenericShunt<core::iter::adapters::map::Map<alloc::vec::into_iter::IntoIter<(&str, alloc::vec::Vec<i64>)>, weread::store::cached_counts_for_books_on<core::iter::sources::once::Once<&str>>::{closure#0}>, core::result::Result<core::convert::Infallible, anyhow::Error>>>
+<hashbrown::raw::RawTable<(&str, i64)>>::reserve::<hashbrown::map::make_hasher<&str, i64, std::hash::random::RandomState>::{closure#0}>
+<core::iter::adapters::GenericShunt<core::iter::adapters::map::Map<alloc::vec::into_iter::IntoIter<(&str, alloc::vec::Vec<i64>)>, weread::store::cached_counts_for_books_on<core::iter::sources::once::Once<&str>>::{closure#0}>, core::result::Result<core::convert::Infallible, anyhow::Error>> as core::iter::traits::iterator::Iterator>::try_fold::<(), <core::ops::try_trait::NeverShortCircuit<()>>::wrap_mut_2<(), (&str, i64), core::iter::traits::iterator::Iterator::for_each::call<(&str, i64), <hashbrown::map::HashMap<&str, i64, std::hash::random::RandomState> as core::iter::traits::collect::Extend<(&str, i64)>>::extend<core::iter::adapters::GenericShunt<core::iter::adapters::map::Map<alloc::vec::into_iter::IntoIter<(&str, alloc::vec::Vec<i64>)>, weread::store::cached_counts_for_books_on<core::iter::sources::once::Once<&str>>::{closure#0}>, core::result::Result<core::convert::Infallible, anyhow::Error>>>::{closure#0}>::{closure#0}>::{closure#0}, core::ops::try_trait::NeverShortCircuit<()>>
+<core::iter::adapters::map::Map<alloc::vec::into_iter::IntoIter<(&str, alloc::vec::Vec<i64>)>, weread::store::cached_counts_for_books_on<core::iter::sources::once::Once<&str>>::{closure#0}> as core::iter::traits::iterator::Iterator>::try_fold::<(), <core::iter::adapters::GenericShunt<core::iter::adapters::map::Map<alloc::vec::into_iter::IntoIter<(&str, alloc::vec::Vec<i64>)>, weread::store::cached_counts_for_books_on<core::iter::sources::once::Once<&str>>::{closure#0}>, core::result::Result<core::convert::Infallible, anyhow::Error>> as core::iter::traits::iterator::Iterator>::try_fold<(), <core::ops::try_trait::NeverShortCircuit<()>>::wrap_mut_2<(), (&str, i64), core::iter::traits::iterator::Iterator::for_each::call<(&str, i64), <hashbrown::map::HashMap<&str, i64, std::hash::random::RandomState> as core::iter::traits::collect::Extend<(&str, i64)>>::extend<core::iter::adapters::GenericShunt<core::iter::adapters::map::Map<alloc::vec::into_iter::IntoIter<(&str, alloc::vec::Vec<i64>)>, weread::store::cached_counts_for_books_on<core::iter::sources::once::Once<&str>>::{closure#0}>, core::result::Result<core::convert::Infallible, anyhow::Error>>>::{closure#0}>::{closure#0}>::{closure#0}, core::ops::try_trait::NeverShortCircuit<()>>::{closure#0}, core::ops::control_flow::ControlFlow<core::ops::try_trait::NeverShortCircuit<()>>>
+<alloc::vec::into_iter::IntoIter<(&str, alloc::vec::Vec<i64>)> as core::iter::traits::iterator::Iterator>::try_fold::<(), core::iter::adapters::map::map_try_fold<(&str, alloc::vec::Vec<i64>), core::result::Result<(&str, i64), anyhow::Error>, (), core::ops::control_flow::ControlFlow<core::ops::try_trait::NeverShortCircuit<()>>, weread::store::cached_counts_for_books_on<core::iter::sources::once::Once<&str>>::{closure#0}, <core::iter::adapters::GenericShunt<core::iter::adapters::map::Map<alloc::vec::into_iter::IntoIter<(&str, alloc::vec::Vec<i64>)>, weread::store::cached_counts_for_books_on<core::iter::sources::once::Once<&str>>::{closure#0}>, core::result::Result<core::convert::Infallible, anyhow::Error>> as core::iter::traits::iterator::Iterator>::try_fold<(), <core::ops::try_trait::NeverShortCircuit<()>>::wrap_mut_2<(), (&str, i64), core::iter::traits::iterator::Iterator::for_each::call<(&str, i64), <hashbrown::map::HashMap<&str, i64, std::hash::random::RandomState> as core::iter::traits::collect::Extend<(&str, i64)>>::extend<core::iter::adapters::GenericShunt<core::iter::adapters::map::Map<alloc::vec::into_iter::IntoIter<(&str, alloc::vec::Vec<i64>)>, weread::store::cached_counts_for_books_on<core::iter::sources::once::Once<&str>>::{closure#0}>, core::result::Result<core::convert::Infallible, anyhow::Error>>>::{closure#0}>::{closure#0}>::{closure#0}, core::ops::try_trait::NeverShortCircuit<()>>::{closure#0}>::{closure#0}, core::ops::control_flow::ControlFlow<core::ops::try_trait::NeverShortCircuit<()>>>
+<alloc::vec::into_iter::IntoIter<i64> as core::ops::drop::Drop>::drop
+<<alloc::vec::into_iter::IntoIter<_, _> as core::ops::drop::Drop>::drop::DropGuard<i64, alloc::alloc::Global> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVec<i64> as core::ops::drop::Drop>::drop
+<hashbrown::map::HashMap<&str, i64, std::hash::random::RandomState>>::insert
+<alloc::vec::into_iter::IntoIter<(&str, alloc::vec::Vec<i64>)> as core::ops::drop::Drop>::drop
+core::ptr::drop_glue::<[(&str, alloc::vec::Vec<i64>)]>
+<<alloc::vec::into_iter::IntoIter<_, _> as core::ops::drop::Drop>::drop::DropGuard<(&str, alloc::vec::Vec<i64>), alloc::alloc::Global> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVec<(&str, alloc::vec::Vec<i64>)> as core::ops::drop::Drop>::drop
+<hashbrown::raw::RawTable<(&str, ())> as core::ops::drop::Drop>::drop
+<hashbrown::raw::RawTableInner>::drop_inner_table::<(&str, ()), alloc::alloc::Global>
+<hashbrown::raw::RawTable<(i64, weread::store::BodyLengthRow)> as core::ops::drop::Drop>::drop
+<hashbrown::raw::RawTableInner>::drop_inner_table::<(i64, weread::store::BodyLengthRow), alloc::alloc::Global>
+<std::hash::random::RandomState as core::hash::BuildHasher>::hash_one::<&str>
+<str as hashbrown::Equivalent<&str>>::equivalent
+<hashbrown::raw::RawTable<(&str, i64)> as core::ops::drop::Drop>::drop
+<hashbrown::raw::RawTableInner>::drop_inner_table::<(&str, i64), alloc::alloc::Global>
+<rusqlite::Connection>::execute::<&[&dyn rusqlite::types::to_sql::ToSql]>
+<alloc::string::String as rusqlite::types::to_sql::ToSql>::to_sql
+<f32 as rusqlite::types::to_sql::ToSql>::to_sql
+<u32 as rusqlite::types::to_sql::ToSql>::to_sql
+<bool as rusqlite::types::to_sql::ToSql>::to_sql
+<rusqlite::statement::Statement>::execute_with_bound_parameters
+core::ptr::drop_glue::<weread::domain::Book>
+<alloc::vec::into_iter::IntoIter<weread::demo::DemoBook> as core::ops::drop::Drop>::drop
+core::ptr::drop_glue::<[weread::demo::DemoBook]>
+<<alloc::vec::into_iter::IntoIter<_, _> as core::ops::drop::Drop>::drop::DropGuard<weread::demo::DemoBook, alloc::alloc::Global> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVec<weread::demo::DemoBook> as core::ops::drop::Drop>::drop
+serde_json::de::from_slice::<alloc::vec::Vec<weread::demo::DemoChapter>>
+serde_json::de::from_trait::<serde_json::read::SliceRead, alloc::vec::Vec<weread::demo::DemoChapter>>
+<&mut serde_json::de::Deserializer<serde_json::read::SliceRead> as serde_core::de::Deserializer>::deserialize_seq::<<alloc::vec::Vec<_> as serde_core::de::Deserialize>::deserialize::VecVisitor<weread::demo::DemoChapter>>
+<<alloc::vec::Vec<_> as serde_core::de::Deserialize>::deserialize::VecVisitor<weread::demo::DemoChapter> as serde_core::de::Visitor>::visit_seq::<serde_json::de::SeqAccess<serde_json::read::SliceRead>>
+<serde_json::de::SeqAccess<serde_json::read::SliceRead> as serde_core::de::SeqAccess>::next_element_seed::<core::marker::PhantomData<weread::demo::DemoChapter>>
+<weread::demo::DemoChapter as serde_core::de::Deserialize>::deserialize::<&mut serde_json::de::Deserializer<serde_json::read::SliceRead>>
+<&mut serde_json::de::Deserializer<serde_json::read::SliceRead> as serde_core::de::Deserializer>::deserialize_struct::<<weread::demo::DemoChapter as serde_core::de::Deserialize>::deserialize::__Visitor>
+<serde_json::de::MapAccess<serde_json::read::SliceRead> as serde_core::de::MapAccess>::next_key_seed::<core::marker::PhantomData<<weread::demo::DemoChapter as serde_core::de::Deserialize>::deserialize::__Field>>
+<<weread::demo::DemoChapter as serde_core::de::Deserialize>::deserialize::__FieldVisitor as serde_core::de::Visitor>::visit_str::<serde_json::error::Error>
+serde_json::read::parse_escape::<serde_json::read::SliceRead>
+<alloc::raw_vec::RawVec<weread::demo::DemoChapter>>::grow_one
+<weread::store::Store>::upsert_chapter
+<rusqlite::statement::Statement>::query_row::<bool, [&alloc::string::String; 1], weread::store::upsert_chapter_on::{closure#0}>
+<rusqlite::statement::Statement>::query::<[&alloc::string::String; 1]>
+<[&alloc::string::String; 1] as rusqlite::params::Params>::__bind_in
+<rusqlite::statement::Statement>::bind_parameter::<&&alloc::string::String>
+<weread::domain::ContentStatus>::as_str
+<core::option::Option<alloc::string::String> as rusqlite::types::to_sql::ToSql>::to_sql
+weread::store::update_cached_count
+<rusqlite::row::Row>::get::<usize, u8>
+<weread::store::BodyLengthOperation>::add
+<std::collections::hash::map::HashMap<i64, weread::store::BodyLengthRow>>::get::<i64>
+<hashbrown::map::HashMap<i64, weread::store::BodyLengthRow, std::hash::random::RandomState>>::insert
+<std::hash::random::RandomState as core::hash::BuildHasher>::hash_one::<&i64>
+<hashbrown::raw::RawTable<(i64, weread::store::BodyLengthRow)>>::reserve::<hashbrown::map::make_hasher<i64, weread::store::BodyLengthRow, std::hash::random::RandomState>::{closure#0}>
+<alloc::vec::Vec<i64>>::push
+<alloc::raw_vec::RawVec<i64>>::grow_one
+<hashbrown::raw::RawIterRange<(i64, weread::store::BodyLengthRow)>>::next_impl::<false>
+<rusqlite::statement::Statement>::query_row::<core::option::Option<bool>, [&i64; 1], <weread::store::BodyLengthOperation>::evaluate::{closure#0}>
+<rusqlite::statement::Statement>::bind_parameter::<&&i64>
+<rusqlite::row::Row>::get::<usize, core::option::Option<bool>>
+<weread::store::BodyLengthOperation>::positive
+<hashbrown::raw::RawTable<(&str, i64)> as core::iter::traits::collect::IntoIterator>::into_iter
+<hashbrown::raw::RawTable<(&str, i64)>>::into_allocation
+<hashbrown::raw::RawIntoIter<(&str, i64)> as core::iter::traits::iterator::Iterator>::next
+<hashbrown::raw::RawIterRange<(&str, i64)>>::next_impl::<false>
+<hashbrown::raw::RawIntoIter<(&str, i64)> as core::ops::drop::Drop>::drop
+core::ptr::drop_glue::<weread::domain::Chapter>
+<alloc::vec::into_iter::IntoIter<weread::demo::DemoChapter> as core::ops::drop::Drop>::drop
+core::ptr::drop_glue::<[weread::demo::DemoChapter]>
+<<alloc::vec::into_iter::IntoIter<_, _> as core::ops::drop::Drop>::drop::DropGuard<weread::demo::DemoChapter, alloc::alloc::Global> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVec<weread::demo::DemoChapter> as core::ops::drop::Drop>::drop
+<weread::store::Store>::save_position
+core::ptr::drop_glue::<weread::domain::ReadingPosition>
+<chrono::offset::utc::Utc>::now
+<chrono::naive::date::NaiveDate>::from_num_days_from_ce_opt
+chrono::naive::date::cycle_to_yo
+<chrono::naive::internals::YearFlags>::from_year_mod_400
+<chrono::naive::date::NaiveDate>::from_ordinal_and_flags
+<chrono::time_delta::TimeDelta>::days
+chrono::expect::<chrono::time_delta::TimeDelta>
+<chrono::datetime::DateTime<chrono::offset::utc::Utc> as core::ops::arith::Sub<chrono::time_delta::TimeDelta>>::sub
+<chrono::naive::datetime::NaiveDateTime>::checked_sub_signed
+<chrono::naive::time::NaiveTime>::overflowing_add_signed
+<chrono::naive::date::NaiveDate>::checked_sub_signed
+<chrono::naive::date::NaiveDate>::add_days
+<chrono::offset::utc::Utc as chrono::offset::TimeZone>::from_utc_datetime
+<chrono::datetime::DateTime<chrono::offset::utc::Utc>>::timestamp
+<chrono::naive::date::NaiveDate>::num_days_from_ce
+<weread::store::Store>::record_session
+<core::option::Option<i64> as anyhow::Context<i64, core::convert::Infallible>>::context::<&str>
+core::ptr::drop_glue::<weread::domain::ReadingSession>
+<weread::store::Store>::set_setting::<bool>
+<bool as serde_core::ser::Serialize>::serialize::<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>>>
+<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>> as serde_core::ser::Serializer>::serialize_bool
+<alloc::vec::Vec<u8>>::extend_from_slice
+<alloc::vec::Vec<u8> as alloc::vec::spec_extend::SpecExtend<&u8, core::slice::iter::Iter<u8>>>::spec_extend
+<weread::store::Store>::set_encoded_setting
+weread::demo::seed_feeds
+<weread::store::Store>::chapters
+<rusqlite::statement::Statement>::query_map::<weread::domain::Chapter, [&str; 1], <weread::store::Store>::chapters::{closure#0}>
+core::iter::adapters::try_process::<rusqlite::row::MappedRows<<weread::store::Store>::chapters::{closure#0}>, weread::domain::Chapter, core::result::Result<core::convert::Infallible, rusqlite::error::Error>, <core::result::Result<alloc::vec::Vec<weread::domain::Chapter>, rusqlite::error::Error> as core::iter::traits::collect::FromIterator<core::result::Result<weread::domain::Chapter, rusqlite::error::Error>>>::from_iter<rusqlite::row::MappedRows<<weread::store::Store>::chapters::{closure#0}>>::{closure#0}, alloc::vec::Vec<weread::domain::Chapter>>
+<alloc::vec::Vec<weread::domain::Chapter> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<weread::domain::Chapter, core::iter::adapters::GenericShunt<rusqlite::row::MappedRows<<weread::store::Store>::chapters::{closure#0}>, core::result::Result<core::convert::Infallible, rusqlite::error::Error>>>>::from_iter
+<core::iter::adapters::GenericShunt<rusqlite::row::MappedRows<<weread::store::Store>::chapters::{closure#0}>, core::result::Result<core::convert::Infallible, rusqlite::error::Error>> as core::iter::traits::iterator::Iterator>::next
+<core::iter::adapters::GenericShunt<rusqlite::row::MappedRows<<weread::store::Store>::chapters::{closure#0}>, core::result::Result<core::convert::Infallible, rusqlite::error::Error>> as core::iter::traits::iterator::Iterator>::try_fold::<(), core::iter::traits::iterator::Iterator::try_for_each::call<weread::domain::Chapter, core::ops::control_flow::ControlFlow<weread::domain::Chapter>, core::ops::control_flow::ControlFlow<weread::domain::Chapter>::Break>::{closure#0}, core::ops::control_flow::ControlFlow<weread::domain::Chapter>>
+<&mut <weread::store::Store>::chapters::{closure#0} as core::ops::function::FnOnce<(&rusqlite::row::Row,)>>::call_once
+<rusqlite::row::Row>::get::<&str, core::option::Option<alloc::string::String>>
+<&str as rusqlite::row::RowIndex>::idx
+<rusqlite::raw_statement::RawStatement>::column_name
+<[u8]>::eq_ignore_ascii_case_simple
+<core::option::Option<alloc::string::String> as rusqlite::types::from_sql::FromSql>::column_result
+<rusqlite::row::Row>::get::<&str, alloc::string::String>
+<weread::domain::ContentStatus>::parse
+<rusqlite::row::Row>::get::<&str, u32>
+<alloc::vec::Vec<weread::domain::Chapter>>::extend_desugared::<core::iter::adapters::GenericShunt<rusqlite::row::MappedRows<<weread::store::Store>::chapters::{closure#0}>, core::result::Result<core::convert::Infallible, rusqlite::error::Error>>>
+core::ptr::drop_glue::<core::ops::control_flow::ControlFlow<weread::domain::Chapter>>
+<alloc::vec::Vec<weread::source::types::MpArticle>>::push
+<alloc::raw_vec::RawVec<weread::source::types::MpArticle>>::grow_one
+<alloc::string::String as core::fmt::Display>::fmt
+<str>::split::<char>
+<char as core::str::pattern::Pattern>::into_searcher
+core::char::methods::encode_utf8_raw
+core::char::methods::encode_utf8_raw_unchecked
+<alloc::string::String as core::iter::traits::collect::FromIterator<alloc::string::String>>::from_iter::<core::iter::adapters::map::Map<core::str::iter::Split<char>, weread::demo::seed_feeds::{closure#0}>>
+<core::str::iter::Split<char> as core::iter::traits::iterator::Iterator>::next
+<core::str::pattern::CharSearcher as core::str::pattern::Searcher>::next_match
+weread::demo::seed_feeds::{closure#0}
+<core::iter::adapters::map::Map<core::str::iter::Split<char>, weread::demo::seed_feeds::{closure#0}> as core::iter::traits::iterator::Iterator>::fold::<(), core::iter::traits::iterator::Iterator::for_each::call<alloc::string::String, <alloc::string::String as core::iter::traits::collect::Extend<alloc::string::String>>::extend<core::iter::adapters::map::Map<core::str::iter::Split<char>, weread::demo::seed_feeds::{closure#0}>>::{closure#0}>::{closure#0}>
+<core::str::iter::SplitInternal<char>>::get_end
+<weread::store::Store>::set_setting::<alloc::string::String>
+<alloc::string::String as serde_core::ser::Serialize>::serialize::<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>>>
+<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>> as serde_core::ser::Serializer>::serialize_str
+serde_json::ser::format_escaped_str::<&mut alloc::vec::Vec<u8>, serde_json::ser::CompactFormatter>
+<&mut alloc::vec::Vec<u8> as core::io::write::Write>::write_all
+serde_json::ser::format_escaped_str_contents::<&mut alloc::vec::Vec<u8>, serde_json::ser::CompactFormatter>
+<[u8]>::split_at
+<alloc::vec::into_iter::IntoIter<weread::domain::Chapter> as core::ops::drop::Drop>::drop
+core::ptr::drop_glue::<[weread::domain::Chapter]>
+<<alloc::vec::into_iter::IntoIter<_, _> as core::ops::drop::Drop>::drop::DropGuard<weread::domain::Chapter, alloc::alloc::Global> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVec<weread::domain::Chapter> as core::ops::drop::Drop>::drop
+<alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::vec::Vec<weread::source::types::MpArticle>>>::insert
+<alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::vec::Vec<weread::source::types::MpArticle>>>::entry
+<alloc::collections::btree::map::entry::VacantEntry<alloc::string::String, alloc::vec::Vec<weread::source::types::MpArticle>>>::insert_entry
+<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Owned, alloc::string::String, alloc::vec::Vec<weread::source::types::MpArticle>, alloc::collections::btree::node::marker::Leaf>>::new_leaf::<alloc::alloc::Global>
+<alloc::boxed::Box<alloc::collections::btree::node::LeafNode<alloc::string::String, alloc::vec::Vec<weread::source::types::MpArticle>>>>::new_uninit_in
+<alloc::boxed::Box<alloc::collections::btree::node::LeafNode<alloc::string::String, alloc::vec::Vec<weread::source::types::MpArticle>>>>::try_new_uninit_in
+<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Mut, alloc::string::String, alloc::vec::Vec<weread::source::types::MpArticle>, alloc::collections::btree::node::marker::Leaf>>::push_with_handle
+<weread::store::Store>::set_setting::<alloc::vec::Vec<weread::source::types::MpAccount>>
+<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>> as serde_core::ser::Serializer>::collect_seq::<&alloc::vec::Vec<weread::source::types::MpAccount>>
+<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>> as serde_core::ser::Serializer>::serialize_seq
+<serde_json::ser::CompactFormatter as serde_json::ser::Formatter>::begin_array_value::<&mut alloc::vec::Vec<u8>>
+<weread::source::types::MpAccount as serde_core::ser::Serialize>::serialize::<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>>>
+<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>> as serde_core::ser::Serializer>::serialize_map
+<serde_json::ser::Compound<&mut alloc::vec::Vec<u8>, serde_json::ser::CompactFormatter> as serde_core::ser::SerializeMap>::serialize_entry::<str, alloc::string::String>
+<serde_json::ser::Compound<&mut alloc::vec::Vec<u8>, serde_json::ser::CompactFormatter> as serde_core::ser::SerializeMap>::serialize_key::<str>
+<serde_json::ser::CompactFormatter as serde_json::ser::Formatter>::begin_object_key::<&mut alloc::vec::Vec<u8>>
+<serde_json::ser::CompactFormatter as serde_json::ser::Formatter>::begin_object_value::<&mut alloc::vec::Vec<u8>>
+<serde_json::ser::Compound<&mut alloc::vec::Vec<u8>, serde_json::ser::CompactFormatter> as serde_core::ser::SerializeMap>::serialize_entry::<str, i64>
+<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>> as serde_core::ser::Serializer>::serialize_i64
+<itoa::Buffer>::format::<i64>
+<u64 as itoa::Unsigned>::fmt
+<core::result::Result<u64, core::num::error::TryFromIntError>>::expect
+itoa::slice_buffer_to_str
+<serde_json::ser::Compound<&mut alloc::vec::Vec<u8>, serde_json::ser::CompactFormatter> as serde_core::ser::SerializeMap>::serialize_entry::<str, u32>
+<u32 as serde_core::ser::Serialize>::serialize::<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>>>
+<itoa::Buffer>::format::<u32>
+<u32 as itoa::Unsigned>::fmt
+<core::result::Result<u32, core::num::error::TryFromIntError>>::expect
+<serde_json::ser::Compound<&mut alloc::vec::Vec<u8>, serde_json::ser::CompactFormatter> as serde_core::ser::SerializeMap>::end
+<serde_json::ser::CompactFormatter as serde_json::ser::Formatter>::end_object::<&mut alloc::vec::Vec<u8>>
+<serde_json::ser::Compound<&mut alloc::vec::Vec<u8>, serde_json::ser::CompactFormatter> as serde_core::ser::SerializeSeq>::end
+<serde_json::ser::CompactFormatter as serde_json::ser::Formatter>::end_array::<&mut alloc::vec::Vec<u8>>
+<alloc::vec::Vec<weread::source::types::MpAccount> as core::ops::drop::Drop>::drop
+core::ptr::drop_glue::<weread::source::types::MpAccount>
+<alloc::raw_vec::RawVec<weread::source::types::MpAccount> as core::ops::drop::Drop>::drop
+<weread::store::Store>::set_setting::<alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::vec::Vec<weread::source::types::MpArticle>>>
+<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>> as serde_core::ser::Serializer>::collect_map::<&alloc::string::String, &alloc::vec::Vec<weread::source::types::MpArticle>, &alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::vec::Vec<weread::source::types::MpArticle>>>
+<alloc::collections::btree::map::Iter<alloc::string::String, alloc::vec::Vec<weread::source::types::MpArticle>> as core::iter::traits::iterator::Iterator>::next
+<alloc::collections::btree::navigate::LazyLeafRange<alloc::collections::btree::node::marker::Immut, alloc::string::String, alloc::vec::Vec<weread::source::types::MpArticle>>>::init_front
+<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Immut, alloc::string::String, alloc::vec::Vec<weread::source::types::MpArticle>, alloc::collections::btree::node::marker::Leaf>, alloc::collections::btree::node::marker::Edge>>::next_kv
+<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Immut, alloc::string::String, alloc::vec::Vec<weread::source::types::MpArticle>, alloc::collections::btree::node::marker::LeafOrInternal>, alloc::collections::btree::node::marker::KV>>::next_leaf_edge
+<serde_json::ser::Compound<&mut alloc::vec::Vec<u8>, serde_json::ser::CompactFormatter> as serde_core::ser::SerializeMap>::serialize_entry::<&alloc::string::String, &alloc::vec::Vec<weread::source::types::MpArticle>>
+<alloc::string::String as serde_core::ser::Serialize>::serialize::<serde_json::ser::MapKeySerializer<&mut alloc::vec::Vec<u8>, serde_json::ser::CompactFormatter>>
+<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>> as serde_core::ser::Serializer>::collect_seq::<&alloc::vec::Vec<weread::source::types::MpArticle>>
+<weread::source::types::MpArticle as serde_core::ser::Serialize>::serialize::<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>>>
+<alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::vec::Vec<weread::source::types::MpArticle>> as core::ops::drop::Drop>::drop
+<alloc::collections::btree::map::IntoIter<alloc::string::String, alloc::vec::Vec<weread::source::types::MpArticle>> as core::ops::drop::Drop>::drop
+<alloc::collections::btree::map::IntoIter<alloc::string::String, alloc::vec::Vec<weread::source::types::MpArticle>>>::dying_next
+<alloc::collections::btree::navigate::LazyLeafRange<alloc::collections::btree::node::marker::Dying, alloc::string::String, alloc::vec::Vec<weread::source::types::MpArticle>>>::init_front
+<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Dying, alloc::string::String, alloc::vec::Vec<weread::source::types::MpArticle>, alloc::collections::btree::node::marker::Leaf>, alloc::collections::btree::node::marker::Edge>>::deallocating_next::<alloc::alloc::Global>
+<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Dying, alloc::string::String, alloc::vec::Vec<weread::source::types::MpArticle>, alloc::collections::btree::node::marker::LeafOrInternal>, alloc::collections::btree::node::marker::KV>>::next_leaf_edge
+core::ptr::drop_glue::<alloc::vec::Vec<weread::source::types::MpArticle>>
+<alloc::vec::Vec<weread::source::types::MpArticle> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVec<weread::source::types::MpArticle> as core::ops::drop::Drop>::drop
+<alloc::collections::btree::navigate::LazyLeafRange<alloc::collections::btree::node::marker::Dying, alloc::string::String, alloc::vec::Vec<weread::source::types::MpArticle>>>::take_front
+<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Dying, alloc::string::String, alloc::vec::Vec<weread::source::types::MpArticle>, alloc::collections::btree::node::marker::Leaf>, alloc::collections::btree::node::marker::Edge>>::deallocating_end::<alloc::alloc::Global>
+<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Dying, alloc::string::String, alloc::vec::Vec<weread::source::types::MpArticle>, alloc::collections::btree::node::marker::LeafOrInternal>>::deallocate_and_ascend::<alloc::alloc::Global>
+weread::eink_ui::fonts::load_shared_fonts
+<kindle_fonts::shared_store::SharedAssetStore>::new::<&std::path::Path>
+std::fs::create_dir_all::<std::path::PathBuf>
+<std::fs::DirBuilder>::create::<&std::path::Path>
+core::ptr::drop_glue::<core::result::Result<(), core::io::error::Error>>
+<kindle_eink_ui::font::FontRegistry>::new_fallback
+<kindle_fonts::shared_store::SharedAssetStore>::root
+<alloc::vec::Vec<std::path::PathBuf>>::push
+<alloc::raw_vec::RawVec<std::path::PathBuf>>::grow_one
+weread::eink_ui::fonts::find_matching_font
+std::fs::read_dir::<&std::path::PathBuf>
+<alloc::vec::Vec<std::path::PathBuf> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<std::path::PathBuf, core::iter::adapters::filter::Filter<core::iter::adapters::map::Map<core::iter::adapters::flatten::Flatten<std::fs::ReadDir>, weread::eink_ui::fonts::find_matching_font::{closure#0}>, weread::eink_ui::fonts::find_matching_font::{closure#1}>>>::from_iter
+<core::iter::adapters::filter::Filter<core::iter::adapters::map::Map<core::iter::adapters::flatten::Flatten<std::fs::ReadDir>, weread::eink_ui::fonts::find_matching_font::{closure#0}>, weread::eink_ui::fonts::find_matching_font::{closure#1}> as core::iter::traits::iterator::Iterator>::next
+<core::iter::adapters::map::Map<core::iter::adapters::flatten::Flatten<std::fs::ReadDir>, weread::eink_ui::fonts::find_matching_font::{closure#0}> as core::iter::traits::iterator::Iterator>::try_fold::<(), core::iter::traits::iterator::Iterator::find::check<std::path::PathBuf, &mut weread::eink_ui::fonts::find_matching_font::{closure#1}>::{closure#0}, core::ops::control_flow::ControlFlow<std::path::PathBuf>>
+<core::result::Result<std::fs::DirEntry, core::io::error::Error> as core::iter::traits::collect::IntoIterator>::into_iter
+core::ptr::drop_glue::<std::fs::DirEntry>
+core::ptr::drop_glue::<alloc::sync::Arc<std::sys::fs::unix::InnerReadDir>>
+<&mut weread::eink_ui::fonts::find_matching_font::{closure#1} as core::ops::function::FnMut<(&std::path::PathBuf,)>>::call_mut
+<std::ffi::os_str::OsStr>::to_str
+<str>::eq_ignore_ascii_case
+<str>::starts_with::<&str>
+<&str as core::str::pattern::Pattern>::is_contained_in
+<core::str::pattern::StrSearcher as core::str::pattern::Searcher>::next_match
+<core::str::pattern::TwoWaySearcher>::next::<core::str::pattern::MatchOnly>
+core::ptr::drop_glue::<core::result::IntoIter<std::fs::DirEntry>>
+<alloc::vec::Vec<std::path::PathBuf>>::extend_desugared::<core::iter::adapters::filter::Filter<core::iter::adapters::map::Map<core::iter::adapters::flatten::Flatten<std::fs::ReadDir>, weread::eink_ui::fonts::find_matching_font::{closure#0}>, weread::eink_ui::fonts::find_matching_font::{closure#1}>>
+core::ptr::drop_glue::<core::option::Option<std::fs::ReadDir>>
+core::ptr::drop_glue::<core::ops::control_flow::ControlFlow<std::path::PathBuf>>
+core::ptr::drop_glue::<core::iter::adapters::flatten::Flatten<std::fs::ReadDir>>
+core::ptr::drop_glue::<core::option::Option<core::result::IntoIter<std::fs::DirEntry>>>
+<[std::path::PathBuf]>::sort
+<alloc::vec::into_iter::IntoIter<std::path::PathBuf> as core::ops::drop::Drop>::drop
+<<alloc::vec::into_iter::IntoIter<_, _> as core::ops::drop::Drop>::drop::DropGuard<std::path::PathBuf, alloc::alloc::Global> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVec<std::path::PathBuf> as core::ops::drop::Drop>::drop
+<std::path::Path>::starts_with::<std::path::PathBuf>
+weread::eink_ui::fonts::load_mapped_skrifa_face
+<kindle_fonts::shared_store::MmapSharedAsset>::open
+kindle_fonts::shared_store::validate_open_path
+kindle_fonts::shared_store::reject_symlinks_in_existing_path
+<alloc::vec::Vec<std::path::Component> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<std::path::Component, std::path::Components>>::from_iter
+<alloc::vec::Vec<std::path::Component>>::extend_desugared::<std::path::Components>
+<alloc::vec::Vec<std::path::Component>>::reserve
+std::fs::symlink_metadata::<&std::path::PathBuf>
+<alloc::vec::into_iter::IntoIter<std::path::Component> as core::ops::drop::Drop>::drop
+<<alloc::vec::into_iter::IntoIter<_, _> as core::ops::drop::Drop>::drop::DropGuard<std::path::Component, alloc::alloc::Global> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVec<std::path::Component> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVec<kindle_fonts::shared_store::MmapSharedAsset>>::grow_one
+<kindle_eink_ui::font::skrifa_impl::SkrifaFace>::from_file::<&std::path::Path>
+<kindle_eink_ui::font::skrifa_impl::MmapFont>::open::<&std::path::Path>
+<std::fs::File>::open::<&std::path::Path>
+<kindle_eink_ui::font::skrifa_impl::SkrifaFace>::from_mmap
+<read_fonts::FontRef>::from_index
+<read_fonts::FileRef>::new
+<read_fonts::CollectionRef>::new
+<read_fonts::TTCHeader>::ttc_tag
+<read_fonts::font_data::FontData>::read_at::<font_types::tag::Tag>
+<font_types::tag::Tag as font_types::raw::Scalar>::read
+<font_types::tag::Tag as font_types::raw::Scalar>::from_raw
+<read_fonts::FontRef>::new
+<read_fonts::FontRef>::with_table_directory
+<read_fonts::TableDirectory>::sfnt_version
+<read_fonts::TableDirectory>::table_records
+<read_fonts::TableDirectory>::table_records_byte_range
+<read_fonts::TableDirectory>::num_tables
+<read_fonts::font_data::FontData>::read_array::<read_fonts::TableRecord>
+<read_fonts::TableRecord>::tag
+<[u8; 4] as core::cmp::Ord>::cmp
+<kindle_eink_ui::font::FontRegistry>::set_sans
+<alloc::sync::Arc<dyn kindle_eink_ui::font::FontFaceEngine>>::drop_slow
+<kindle_eink_ui::font::FontRegistry>::set_serif
+core::ptr::drop_glue::<alloc::vec::Vec<std::path::PathBuf>>
+<alloc::vec::Vec<std::path::PathBuf> as core::ops::drop::Drop>::drop
+<weread::store::Store>::setting::<weread::preferences::AppPreferences>
+<rusqlite::statement::Statement>::query_row::<alloc::string::String, [&str; 1], <weread::store::Store>::setting<weread::preferences::AppPreferences>::{closure#0}>
+<weread::preferences::AppPreferences>::for_device
+<weread::preferences::AppPreferences as core::default::Default>::default
+<weread::preferences::ReaderPreferences as core::default::Default>::default
+<weread::preferences::ArticlePreferences as core::default::Default>::default
+weread::preferences::sync_startup_dark_mode_hint
+weread::preferences::startup_dark_mode_hint
+<std::fs::File>::open::<std::path::PathBuf>
+core::ptr::drop_glue::<core::io::error::Error>
+<std::path::Path>::join::<alloc::string::String>
+std::fs::write::<&std::path::PathBuf, &[u8]>
+std::fs::rename::<&std::path::PathBuf, &std::path::PathBuf>
+<kindle_eink_ui::theme::ThemeMetrics>::for_profile
+<kindle_hw::profile::DeviceProfile>::name
+<kindle_eink_ui::kindle_loop::FrontlightControl>::set_brightness
+<kindle_eink_ui::kindle_loop::FrontlightControl>::set_warmth
+<weread::eink_ui::covers::CoverCache>::open
+<weread::cache::FileCache>::open_deferred_maintenance::<&std::path::PathBuf>
+<weread::cache::FileCache>::open_inner::<&std::path::PathBuf>
+std::fs::canonicalize::<&std::path::Path>
+<core::result::Result<std::path::PathBuf, core::io::error::Error> as anyhow::Context<std::path::PathBuf, core::io::error::Error>>::context::<&str>
+core::ptr::drop_glue::<core::result::Result<std::fs::Metadata, core::io::error::Error>>
+<rusqlite::Connection>::pragma_query_value::<alloc::string::String, <weread::cache::FileCache>::open_inner<&std::path::PathBuf>::{closure#0}>
+<rusqlite::statement::Statement>::query_row::<alloc::string::String, [&dyn rusqlite::types::to_sql::ToSql + core::marker::Sync + core::marker::Send; 0], <weread::cache::FileCache>::open_inner<&std::path::PathBuf>::{closure#0}>
+<rusqlite::statement::Statement>::query_row::<i64, [&dyn rusqlite::types::to_sql::ToSql + core::marker::Sync + core::marker::Send; 0], <weread::cache::FileCache>::open_inner<&std::path::PathBuf>::{closure#1}>
+std::fs::metadata::<&std::path::PathBuf>
+std::fs::set_permissions::<&std::path::PathBuf>
+std::fs::set_permissions::<std::path::PathBuf>
+<weread::cache::CacheTextEncoding>::read
+<rusqlite::Connection>::pragma_query_value::<alloc::string::String, <weread::cache::CacheTextEncoding>::read::{closure#0}>
+<rusqlite::statement::Statement>::query_row::<alloc::string::String, [&dyn rusqlite::types::to_sql::ToSql + core::marker::Sync + core::marker::Send; 0], <weread::cache::CacheTextEncoding>::read::{closure#0}>
+<weread::session::SessionFile>::new
+<weread::session::SessionFile>::load
+std::fs::symlink_metadata::<&std::path::Path>
+<core::io::error::Error>::kind
+<weread::eink_ui::reader_view::ReaderState>::empty
+<alloc::sync::Arc<str> as core::convert::From<&str>>::from
+<alloc::sync::Arc<[u8]>>::copy_from_slice
+<alloc::sync::Arc<[u8]>>::allocate_for_slice
+<alloc::sync::Arc<[u8]>>::allocate_for_layout::<<alloc::sync::Arc<[u8]>>::allocate_for_slice::{closure#0}, <alloc::sync::Arc<[u8]>>::allocate_for_slice::{closure#1}>
+<alloc::sync::Arc<str>>::from_raw_in
+alloc::sync::data_offset::<str>
+<alloc::string::String as core::cmp::PartialEq<&str>>::eq
+<weread::eink_ui::fonts::LoadedFonts>::source_label
+<kindle_eink_ui::text_input::TextInputState>::new::<&str>
+<kindle_ime::ImeController<weread::eink_ui::ImeTarget>>::new
+<kindle_ime::PinyinInput as core::default::Default>::default
+<weread::eink_ui::WereadEinkApp>::reload_library
+<weread::store::Store>::book_metadata
+<weread::store::Store>::book_metadata_with_limits
+<rusqlite::statement::Statement>::query_row::<(i64, i64, i64, i64, bool), [&dyn rusqlite::types::to_sql::ToSql + core::marker::Sync + core::marker::Send; 0], weread::store::book_metadata_preflight::{closure#3}>
+weread::store::book_metadata_admit
+weread::store::book_metadata_mul
+weread::store::book_metadata_add
+<weread::store::TextEncoding>::utf8_upper
+<weread::store::TextEncoding>::utf8_upper_total
+<alloc::vec::Vec<weread::domain::BookMetadata>>::with_capacity
+<rusqlite::row::Row>::get::<usize, f32>
+weread::store::book_metadata_text
+<rusqlite::row::Row>::get_ref::<usize>
+<rusqlite::row::Row>::get::<usize, u32>
+<alloc::vec::Vec<weread::domain::BookMetadata>>::push
+<core::result::Result<alloc::vec::Vec<weread::domain::BookMetadata>, anyhow::Error>>::unwrap_or_default
+<weread::eink_ui::covers::CoverCache>::load_or_get
+<std::collections::hash::map::HashMap<alloc::string::String, core::option::Option<kindle_eink_ui::types::GrayImageRef>>>::get::<str>
+<weread::cache::FileCache>::get
+<weread::cache::VerificationScope>::new
+<alloc::rc::Rc<core::cell::RefCell<weread::cache::DestinationProtection>>>::new
+<weread::cache::InventoryBudget>::rows
+<weread::cache::InventoryBudget>::admit
+<weread::cache::InventoryBudget>::mul
+<weread::cache::InventoryBudget>::add
+<weread::cache::InventoryBudget>::retain
+<weread::cache::InventoryBudget>::work
+<weread::cache::InventoryBudget>::scratch
+<weread::cache::FileCache>::inventory_revision
+<rusqlite::Connection>::pragma_query_value::<u64, <weread::cache::FileCache>::inventory_revision::{closure#0}>
+<rusqlite::statement::Statement>::query_row::<u64, [&dyn rusqlite::types::to_sql::ToSql + core::marker::Sync + core::marker::Send; 0], <weread::cache::FileCache>::inventory_revision::{closure#0}>
+<rusqlite::row::Row>::get::<usize, u64>
+<alloc::vec::Vec<(&str, core::option::Option<weread::cache::EntrySpan>)>>::with_capacity
+<rusqlite::Connection>::prepare_cached
+<rusqlite::cache::StatementCache>::get
+<core::cell::RefCell<hashlink::lru_cache::LruCache<alloc::sync::Arc<str>, rusqlite::raw_statement::RawStatement>>>::borrow_mut
+<str as core::hash::Hash>::hash::<hashlink::DefaultHasher>
+foldhash::hash_bytes_medium
+<hashlink::DefaultHasher as core::hash::Hasher>::finish
+<hashbrown::control::bitmask::BitMask>::lowest_set_bit
+<rusqlite::Connection>::prepare_with_flags
+<rusqlite::cache::CachedStatement as core::ops::deref::DerefMut>::deref_mut
+<rusqlite::statement::Statement>::query_row::<(bool, bool, i64, i64), [&str; 1], <weread::cache::FileCache>::plan_borrowed_key_inspection<core::iter::sources::once::Once<&str>>::{closure#0}>
+<core::result::Result<(bool, bool, i64, i64), rusqlite::error::Error> as rusqlite::OptionalExtension<(bool, bool, i64, i64)>>::optional
+core::ptr::drop_glue::<rusqlite::cache::CachedStatement>
+<rusqlite::cache::StatementCache>::cache_stmt
+hashlink::linked_hash_map::hash_key::<hashlink::DefaultHashBuilder, alloc::sync::Arc<str>>
+<alloc::sync::Arc<str> as core::hash::Hash>::hash::<hashlink::DefaultHasher>
+<hashbrown::table::HashTable<core::ptr::non_null::NonNull<hashlink::linked_hash_map::Node<alloc::sync::Arc<str>, rusqlite::raw_statement::RawStatement>>>>::insert_unique::<<hashlink::linked_hash_map::RawVacantEntryMut<alloc::sync::Arc<str>, rusqlite::raw_statement::RawStatement, hashlink::DefaultHashBuilder>>::insert_with_hasher<<hashlink::linked_hash_map::RawVacantEntryMut<alloc::sync::Arc<str>, rusqlite::raw_statement::RawStatement, hashlink::DefaultHashBuilder>>::insert_hashed_nocheck::{closure#0}>::{closure#0}>
+<hashbrown::raw::RawTableInner>::find_insert_slot
+<hashbrown::raw::RawTableInner>::ctrl_slice
+<alloc::vec::Vec<(&str, core::option::Option<weread::cache::EntrySpan>)>>::push
+<alloc::collections::btree::map::BTreeMap<&str, core::option::Option<weread::cache::EntrySpan>> as core::iter::traits::collect::FromIterator<(&str, core::option::Option<weread::cache::EntrySpan>)>>::from_iter::<alloc::vec::into_iter::IntoIter<(&str, core::option::Option<weread::cache::EntrySpan>)>>
+<alloc::vec::Vec<(&str, core::option::Option<weread::cache::EntrySpan>)> as alloc::vec::spec_from_iter::SpecFromIter<(&str, core::option::Option<weread::cache::EntrySpan>), alloc::vec::into_iter::IntoIter<(&str, core::option::Option<weread::cache::EntrySpan>)>>>::from_iter
+<alloc::collections::btree::map::BTreeMap<&str, core::option::Option<weread::cache::EntrySpan>>>::bulk_build_from_sorted_iter::<alloc::vec::Vec<(&str, core::option::Option<weread::cache::EntrySpan>)>>
+<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Owned, &str, core::option::Option<weread::cache::EntrySpan>, alloc::collections::btree::node::marker::Leaf>>::new_leaf::<alloc::alloc::Global>
+<alloc::boxed::Box<alloc::collections::btree::node::LeafNode<&str, core::option::Option<weread::cache::EntrySpan>>>>::new_uninit_in
+<alloc::boxed::Box<alloc::collections::btree::node::LeafNode<&str, core::option::Option<weread::cache::EntrySpan>>>>::try_new_uninit_in
+<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Owned, &str, core::option::Option<weread::cache::EntrySpan>, alloc::collections::btree::node::marker::LeafOrInternal>>::bulk_push::<alloc::collections::btree::dedup_sorted_iter::DedupSortedIter<&str, core::option::Option<weread::cache::EntrySpan>, alloc::vec::into_iter::IntoIter<(&str, core::option::Option<weread::cache::EntrySpan>)>>, alloc::alloc::Global>
+<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Mut, &str, core::option::Option<weread::cache::EntrySpan>, alloc::collections::btree::node::marker::LeafOrInternal>>::last_leaf_edge
+<alloc::collections::btree::dedup_sorted_iter::DedupSortedIter<&str, core::option::Option<weread::cache::EntrySpan>, alloc::vec::into_iter::IntoIter<(&str, core::option::Option<weread::cache::EntrySpan>)>> as core::iter::traits::iterator::Iterator>::next
+<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Mut, &str, core::option::Option<weread::cache::EntrySpan>, alloc::collections::btree::node::marker::Leaf>>::push_with_handle
+<alloc::vec::into_iter::IntoIter<(&str, core::option::Option<weread::cache::EntrySpan>)> as core::ops::drop::Drop>::drop
+<<alloc::vec::into_iter::IntoIter<_, _> as core::ops::drop::Drop>::drop::DropGuard<(&str, core::option::Option<weread::cache::EntrySpan>), alloc::alloc::Global> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVec<(&str, core::option::Option<weread::cache::EntrySpan>)> as core::ops::drop::Drop>::drop
+<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Owned, &str, core::option::Option<weread::cache::EntrySpan>, alloc::collections::btree::node::marker::LeafOrInternal>>::fix_right_border_of_plentiful
+<weread::cache::FileCache>::inspect_planned_inventory_keys
+<core::cell::RefCell<weread::cache::DestinationProtection>>::borrow_mut
+<core::cell::RefCell<weread::cache::DestinationProtection>>::borrow
+<weread::cache::DestinationProtection>::validate
+<hashbrown::map::Iter<alloc::string::String, core::option::Option<weread::cache::ObjectStamp>> as core::iter::traits::iterator::Iterator>::next
+<alloc::collections::btree::map::IntoIter<&str, core::option::Option<weread::cache::EntrySpan>> as core::iter::traits::iterator::Iterator>::next
+<alloc::collections::btree::map::IntoIter<&str, core::option::Option<weread::cache::EntrySpan>>>::dying_next
+<alloc::collections::btree::navigate::LazyLeafRange<alloc::collections::btree::node::marker::Dying, &str, core::option::Option<weread::cache::EntrySpan>>>::init_front
+<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Dying, &str, core::option::Option<weread::cache::EntrySpan>, alloc::collections::btree::node::marker::Leaf>, alloc::collections::btree::node::marker::Edge>>::deallocating_next::<alloc::alloc::Global>
+<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Dying, &str, core::option::Option<weread::cache::EntrySpan>, alloc::collections::btree::node::marker::LeafOrInternal>, alloc::collections::btree::node::marker::KV>>::next_leaf_edge
+<weread::cache::FileCache>::bounded_entry
+<weread::cache::FileCache>::entry_matches
+<rusqlite::statement::Statement>::query_row::<bool, [&str; 1], <weread::cache::FileCache>::entry_matches::{closure#2}>
+<alloc::collections::btree::map::BTreeMap<alloc::string::String, weread::cache::InspectedEntry>>::insert
+<alloc::collections::btree::map::BTreeMap<alloc::string::String, weread::cache::InspectedEntry>>::entry
+<alloc::collections::btree::map::entry::VacantEntry<alloc::string::String, weread::cache::InspectedEntry>>::insert_entry
+<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Owned, alloc::string::String, weread::cache::InspectedEntry, alloc::collections::btree::node::marker::Leaf>>::new_leaf::<alloc::alloc::Global>
+<alloc::boxed::Box<alloc::collections::btree::node::LeafNode<alloc::string::String, weread::cache::InspectedEntry>>>::new_uninit_in
+<alloc::boxed::Box<alloc::collections::btree::node::LeafNode<alloc::string::String, weread::cache::InspectedEntry>>>::try_new_uninit_in
+<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Mut, alloc::string::String, weread::cache::InspectedEntry, alloc::collections::btree::node::marker::Leaf>>::push_with_handle
+core::ptr::drop_glue::<core::option::Option<weread::cache::InspectedEntry>>
+<alloc::collections::btree::navigate::LazyLeafRange<alloc::collections::btree::node::marker::Dying, &str, core::option::Option<weread::cache::EntrySpan>>>::take_front
+<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Dying, &str, core::option::Option<weread::cache::EntrySpan>, alloc::collections::btree::node::marker::Leaf>, alloc::collections::btree::node::marker::Edge>>::deallocating_end::<alloc::alloc::Global>
+<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Dying, &str, core::option::Option<weread::cache::EntrySpan>, alloc::collections::btree::node::marker::LeafOrInternal>>::deallocate_and_ascend::<alloc::alloc::Global>
+<alloc::collections::btree::map::IntoIter<&str, core::option::Option<weread::cache::EntrySpan>> as core::ops::drop::Drop>::drop
+core::ptr::drop_glue::<core::option::Option<alloc::collections::btree::map::BTreeMap<&str, &weread::cache::PlannedRemoval>>>
+<weread::cache::CacheInspection>::finish
+<alloc::collections::btree::map::Iter<alloc::string::String, weread::cache::InspectedEntry> as core::iter::traits::iterator::Iterator>::next
+<alloc::collections::btree::navigate::LazyLeafRange<alloc::collections::btree::node::marker::Immut, alloc::string::String, weread::cache::InspectedEntry>>::init_front
+<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Immut, alloc::string::String, weread::cache::InspectedEntry, alloc::collections::btree::node::marker::Leaf>, alloc::collections::btree::node::marker::Edge>>::next_kv
+<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Immut, alloc::string::String, weread::cache::InspectedEntry, alloc::collections::btree::node::marker::LeafOrInternal>, alloc::collections::btree::node::marker::KV>>::next_leaf_edge
+<alloc::collections::btree::map::Values<alloc::string::String, weread::cache::InspectedEntry> as core::iter::traits::iterator::Iterator>::next
+<alloc::collections::btree::map::BTreeMap<alloc::string::String, weread::cache::InspectedEntry>>::get::<str>
+<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Immut, alloc::string::String, weread::cache::InspectedEntry, alloc::collections::btree::node::marker::LeafOrInternal>>::search_tree::<str>
+<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Immut, alloc::string::String, weread::cache::InspectedEntry, alloc::collections::btree::node::marker::LeafOrInternal>>::find_key_index::<str>
+<core::option::Option<&std::path::PathBuf>>::cloned
+core::ptr::drop_glue::<weread::cache::CacheInspection>
+<alloc::collections::btree::map::BTreeMap<alloc::string::String, weread::cache::InspectedEntry> as core::ops::drop::Drop>::drop
+<alloc::collections::btree::map::IntoIter<alloc::string::String, weread::cache::InspectedEntry> as core::ops::drop::Drop>::drop
+<alloc::collections::btree::map::IntoIter<alloc::string::String, weread::cache::InspectedEntry>>::dying_next
+<alloc::collections::btree::navigate::LazyLeafRange<alloc::collections::btree::node::marker::Dying, alloc::string::String, weread::cache::InspectedEntry>>::init_front
+<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Dying, alloc::string::String, weread::cache::InspectedEntry, alloc::collections::btree::node::marker::Leaf>, alloc::collections::btree::node::marker::Edge>>::deallocating_next::<alloc::alloc::Global>
+<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Dying, alloc::string::String, weread::cache::InspectedEntry, alloc::collections::btree::node::marker::LeafOrInternal>, alloc::collections::btree::node::marker::KV>>::next_leaf_edge
+core::ptr::drop_glue::<weread::cache::InspectedEntry>
+core::ptr::drop_glue::<core::option::Option<weread::cache::Entry>>
+<alloc::collections::btree::navigate::LazyLeafRange<alloc::collections::btree::node::marker::Dying, alloc::string::String, weread::cache::InspectedEntry>>::take_front
+<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Dying, alloc::string::String, weread::cache::InspectedEntry, alloc::collections::btree::node::marker::Leaf>, alloc::collections::btree::node::marker::Edge>>::deallocating_end::<alloc::alloc::Global>
+<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Dying, alloc::string::String, weread::cache::InspectedEntry, alloc::collections::btree::node::marker::LeafOrInternal>>::deallocate_and_ascend::<alloc::alloc::Global>
+core::ptr::drop_glue::<alloc::rc::Rc<core::cell::RefCell<weread::cache::DestinationProtection>>>
+core::ptr::drop_glue::<weread::cache::VerificationScope>
+<hashbrown::raw::RawTable<(alloc::string::String, weread::cache::VerifiedObject)> as core::ops::drop::Drop>::drop
+<hashbrown::raw::RawTableInner>::drop_inner_table::<(alloc::string::String, weread::cache::VerifiedObject), alloc::alloc::Global>
+<hashbrown::raw::RawTable<(alloc::string::String, weread::cache::PrepaidObject)> as core::ops::drop::Drop>::drop
+<hashbrown::raw::RawTableInner>::drop_inner_table::<(alloc::string::String, weread::cache::PrepaidObject), alloc::alloc::Global>
+<alloc::rc::Rc<core::cell::RefCell<weread::cache::DestinationProtection>>>::drop_slow
+<hashbrown::raw::RawTable<(alloc::string::String, core::option::Option<weread::cache::ObjectStamp>)> as core::ops::drop::Drop>::drop
+<hashbrown::raw::RawTableInner>::drop_inner_table::<(alloc::string::String, core::option::Option<weread::cache::ObjectStamp>), alloc::alloc::Global>
+<alloc::rc::Weak<core::cell::RefCell<weread::cache::DestinationProtection>, &alloc::alloc::Global> as core::ops::drop::Drop>::drop
+<&alloc::alloc::Global as core::alloc::Allocator>::deallocate
+<hashlink::linked_hash_map::RawOccupiedEntryMut<alloc::sync::Arc<str>, rusqlite::raw_statement::RawStatement, hashlink::DefaultHashBuilder>>::remove_entry
+core::ptr::drop_glue::<alloc::sync::Arc<str>>
+<alloc::sync::Arc<str>>::drop_slow
+<alloc::sync::Weak<str, &alloc::alloc::Global> as core::ops::drop::Drop>::drop
+<[core::mem::maybe_uninit::MaybeUninit<alloc::string::String>; 3] as core::array::iter::iter_inner::PartialDrop>::partial_drop
+<[core::mem::maybe_uninit::MaybeUninit<alloc::string::String>] as core::array::iter::iter_inner::PartialDrop>::partial_drop
+<core::option::Option<kindle_eink_ui::types::GrayImageRef> as core::clone::Clone>::clone
+<hashbrown::map::HashMap<alloc::string::String, core::option::Option<kindle_eink_ui::types::GrayImageRef>, std::hash::random::RandomState>>::insert
+<std::hash::random::RandomState as core::hash::BuildHasher>::hash_one::<&alloc::string::String>
+<hashbrown::raw::RawTable<(alloc::string::String, core::option::Option<kindle_eink_ui::types::GrayImageRef>)>>::reserve::<hashbrown::map::make_hasher<alloc::string::String, core::option::Option<kindle_eink_ui::types::GrayImageRef>, std::hash::random::RandomState>::{closure#0}>
+core::ptr::drop_glue::<core::option::Option<kindle_eink_ui::types::GrayImageRef>>
+<hashbrown::raw::RawTable<(alloc::string::String, core::option::Option<kindle_eink_ui::types::GrayImageRef>)>>::reserve_rehash::<hashbrown::map::make_hasher<alloc::string::String, core::option::Option<kindle_eink_ui::types::GrayImageRef>, std::hash::random::RandomState>::{closure#0}>::{closure#0}
+<hashbrown::raw::RawTableInner>::find_insert_index
+core::ptr::drop_glue::<alloc::vec::Vec<weread::domain::BookMetadata>>
+<alloc::vec::Vec<weread::domain::BookMetadata> as core::ops::drop::Drop>::drop
+core::ptr::drop_glue::<[weread::domain::BookMetadata]>
+<alloc::raw_vec::RawVec<weread::domain::BookMetadata> as core::ops::drop::Drop>::drop
+<weread::store::Store>::recent_queries
+<rusqlite::statement::Statement>::query_map::<alloc::string::String, [i64; 1], <weread::store::Store>::recent_queries::{closure#0}>
+<rusqlite::statement::Statement>::query::<[i64; 1]>
+<rusqlite::statement::Statement>::bind_parameter::<&i64>
+core::iter::adapters::try_process::<rusqlite::row::MappedRows<<weread::store::Store>::recent_queries::{closure#0}>, alloc::string::String, core::result::Result<core::convert::Infallible, rusqlite::error::Error>, <core::result::Result<alloc::vec::Vec<alloc::string::String>, rusqlite::error::Error> as core::iter::traits::collect::FromIterator<core::result::Result<alloc::string::String, rusqlite::error::Error>>>::from_iter<rusqlite::row::MappedRows<<weread::store::Store>::recent_queries::{closure#0}>>::{closure#0}, alloc::vec::Vec<alloc::string::String>>
+<alloc::vec::Vec<alloc::string::String> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<alloc::string::String, core::iter::adapters::GenericShunt<rusqlite::row::MappedRows<<weread::store::Store>::recent_queries::{closure#0}>, core::result::Result<core::convert::Infallible, rusqlite::error::Error>>>>::from_iter
+<core::iter::adapters::GenericShunt<rusqlite::row::MappedRows<<weread::store::Store>::recent_queries::{closure#0}>, core::result::Result<core::convert::Infallible, rusqlite::error::Error>> as core::iter::traits::iterator::Iterator>::next
+<core::iter::adapters::GenericShunt<rusqlite::row::MappedRows<<weread::store::Store>::recent_queries::{closure#0}>, core::result::Result<core::convert::Infallible, rusqlite::error::Error>> as core::iter::traits::iterator::Iterator>::try_fold::<(), core::iter::traits::iterator::Iterator::try_for_each::call<alloc::string::String, core::ops::control_flow::ControlFlow<alloc::string::String>, core::ops::control_flow::ControlFlow<alloc::string::String>::Break>::{closure#0}, core::ops::control_flow::ControlFlow<alloc::string::String>>
+<core::result::Result<alloc::vec::Vec<alloc::string::String>, anyhow::Error>>::unwrap_or_default
+core::ptr::drop_glue::<alloc::vec::Vec<alloc::string::String>>
+<alloc::vec::Vec<alloc::string::String> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVec<alloc::string::String> as core::ops::drop::Drop>::drop
+<alloc::vec::Vec<weread::domain::BookMetadata> as core::clone::Clone>::clone
+<weread::domain::BookMetadata as core::clone::Clone>::clone
+core::ptr::drop_glue::<alloc::sync::Arc<dyn kindle_text_layout::metrics::GlyphMeasurer + core::marker::Sync + core::marker::Send>>
+core::ptr::drop_glue::<alloc::vec::Vec<kindle_fonts::shared_store::MmapSharedAsset>>
+<alloc::vec::Vec<kindle_fonts::shared_store::MmapSharedAsset> as core::ops::drop::Drop>::drop
+<kindle_fonts::shared_store::MmapSharedAsset as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVec<kindle_fonts::shared_store::MmapSharedAsset> as core::ops::drop::Drop>::drop
+weread::apply_aux_subtab
+<kindle_eink_ui::theme::ThemeMetrics>::for_profile_oriented
+<weread::eink_ui::WereadEinkApp>::refresh_policy_config
+<kindle_eink_ui::arena::FrameArena<weread::eink_ui::Action>>::new
+<kindle_eink_ui::display_list::DisplayList>::new
+<kindle_eink_ui::diff::TileDiffer>::new
+core::ptr::drop_glue::<kindle_eink_ui::font::FontRegistry>
+core::ptr::drop_glue::<alloc::sync::Arc<dyn kindle_eink_ui::font::FontFaceEngine>>
+<alloc::vec::Vec<core::option::Option<kindle_hw::weighted_lru::Node<kindle_eink_ui::font::GlyphKey, kindle_eink_ui::font::GlyphBitmap>>> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVec<core::option::Option<kindle_hw::weighted_lru::Node<kindle_eink_ui::font::GlyphKey, kindle_eink_ui::font::GlyphBitmap>>> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVec<usize> as core::ops::drop::Drop>::drop
+<hashbrown::raw::RawTable<(kindle_eink_ui::font::GlyphKey, usize)> as core::ops::drop::Drop>::drop
+<hashbrown::raw::RawTableInner>::drop_inner_table::<(kindle_eink_ui::font::GlyphKey, usize), alloc::alloc::Global>
+<kindle_eink_ui::runtime::EinkRuntime<weread::eink_ui::WereadEinkApp, kindle_eink_ui::runtime::linux_fb::KindleFbBackend>>::render_frame
+<kindle_eink_ui::surface::SurfaceGeometry>::logical_size
+<kindle_eink_ui::diff::TileDiffer>::resize
+<kindle_eink_ui::arena::FrameArena<weread::eink_ui::Action>>::begin
+<weread::eink_ui::WereadEinkApp as kindle_eink_ui::runtime::EinkApp>::view
+weread::eink_ui::screens::render_library_screen
+<weread::eink_ui::WereadEinkApp>::filtered_library_books
+<alloc::vec::Vec<&weread::domain::BookMetadata> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<&weread::domain::BookMetadata, core::iter::adapters::filter::Filter<core::iter::adapters::filter::Filter<core::slice::iter::Iter<weread::domain::BookMetadata>, <weread::eink_ui::WereadEinkApp>::filtered_library_books::{closure#0}>, <weread::eink_ui::WereadEinkApp>::filtered_library_books::{closure#1}>>>::from_iter
+<core::iter::adapters::filter::Filter<core::iter::adapters::filter::Filter<core::slice::iter::Iter<weread::domain::BookMetadata>, <weread::eink_ui::WereadEinkApp>::filtered_library_books::{closure#0}>, <weread::eink_ui::WereadEinkApp>::filtered_library_books::{closure#1}> as core::iter::traits::iterator::Iterator>::next
+<&mut <weread::eink_ui::WereadEinkApp>::filtered_library_books::{closure#1} as core::ops::function::FnMut<(&&weread::domain::BookMetadata,)>>::call_mut
+<alloc::vec::Vec<&weread::domain::BookMetadata>>::extend_desugared::<core::iter::adapters::filter::Filter<core::iter::adapters::filter::Filter<core::slice::iter::Iter<weread::domain::BookMetadata>, <weread::eink_ui::WereadEinkApp>::filtered_library_books::{closure#0}>, <weread::eink_ui::WereadEinkApp>::filtered_library_books::{closure#1}>>
+<alloc::vec::Vec<&weread::domain::BookMetadata>>::reserve
+<usize>::div_ceil
+<kindle_eink_ui::arena::Ui<weread::eink_ui::Action>>::zstack::<weread::eink_ui::screens::render_library_screen::{closure#0}>
+<kindle_eink_ui::arena::Ui<weread::eink_ui::Action>>::container::<weread::eink_ui::screens::render_library_screen::{closure#0}>
+<kindle_eink_ui::arena::FrameArena<weread::eink_ui::Action>>::push_node
+<alloc::vec::Vec<u32>>::push_mut
+<kindle_eink_ui::arena::Ui<weread::eink_ui::Action>>::panel::<weread::eink_ui::screens::render_library_screen::{closure#0}::{closure#0}>
+<kindle_eink_ui::arena::Ui<weread::eink_ui::Action>>::container::<weread::eink_ui::screens::render_library_screen::{closure#0}::{closure#0}>
+kindle_eink_ui::widgets::page_header::<weread::eink_ui::Action>
+<kindle_eink_ui::arena::Ui<weread::eink_ui::Action>>::container::<kindle_eink_ui::widgets::page_header<weread::eink_ui::Action>::{closure#0}>
+<kindle_eink_ui::arena::Ui<weread::eink_ui::Action>>::container::<kindle_eink_ui::widgets::page_header<weread::eink_ui::Action>::{closure#0}::{closure#0}>
+kindle_eink_ui::widgets::icon_button::<weread::eink_ui::Action>
+<kindle_eink_ui::arena::Ui<weread::eink_ui::Action>>::container::<kindle_eink_ui::widgets::icon_button<weread::eink_ui::Action>::{closure#0}>
+<kindle_eink_ui::arena::Ui<weread::eink_ui::Action>>::icon
+<alloc::vec::Vec<kindle_eink_ui::arena::TouchBinding<weread::eink_ui::Action>>>::push_mut
+<kindle_eink_ui::arena::Ui<weread::eink_ui::Action>>::text_with_layout
+<kindle_eink_ui::arena::FrameArena<weread::eink_ui::Action>>::intern_str
+<kindle_eink_ui::arena::Ui<weread::eink_ui::Action>>::hstack::<weread::eink_ui::screens::render_library_screen::{closure#0}::{closure#0}::{closure#0}>
+<kindle_eink_ui::arena::Ui<weread::eink_ui::Action>>::container::<weread::eink_ui::screens::render_library_screen::{closure#0}::{closure#0}::{closure#0}>
+kindle_eink_ui::widgets::filter_chip::<weread::eink_ui::Action>
+<kindle_eink_ui::arena::Ui<weread::eink_ui::Action>>::container::<kindle_eink_ui::widgets::filter_chip<weread::eink_ui::Action>::{closure#0}>
+<kindle_eink_ui::arena::Ui<weread::eink_ui::Action>>::container::<kindle_eink_ui::widgets::filter_chip<weread::eink_ui::Action>::{closure#0}::{closure#0}>
+<kindle_eink_ui::arena::Ui<weread::eink_ui::Action>>::vstack::<weread::eink_ui::screens::render_library_screen::{closure#0}::{closure#0}::{closure#1}>
+<kindle_eink_ui::arena::Ui<weread::eink_ui::Action>>::container::<weread::eink_ui::screens::render_library_screen::{closure#0}::{closure#0}::{closure#1}>
+<kindle_eink_ui::arena::Ui<weread::eink_ui::Action>>::grid::<weread::eink_ui::screens::render_library_screen::{closure#0}::{closure#0}::{closure#1}::{closure#0}>
+<kindle_eink_ui::arena::Ui<weread::eink_ui::Action>>::container::<weread::eink_ui::screens::render_library_screen::{closure#0}::{closure#0}::{closure#1}::{closure#0}>
+<weread::eink_ui::covers::CoverCache>::get_loaded
+<str as hashbrown::Equivalent<alloc::string::String>>::equivalent
+weread::eink_ui::screens::format_book_progress
+kindle_eink_ui::widgets::cover_card::<weread::eink_ui::Action>
+<kindle_eink_ui::arena::Ui<weread::eink_ui::Action>>::container::<kindle_eink_ui::widgets::cover_card<weread::eink_ui::Action>::{closure#0}>
+<kindle_eink_ui::arena::Ui<weread::eink_ui::Action>>::container::<kindle_eink_ui::widgets::cover_card<weread::eink_ui::Action>::{closure#0}::{closure#1}>
+kindle_eink_ui::widgets::page_bar::<weread::eink_ui::Action>
+<usize as core::cmp::Ord>::clamp
+<kindle_eink_ui::arena::Ui<weread::eink_ui::Action>>::container::<kindle_eink_ui::widgets::page_bar<weread::eink_ui::Action>::{closure#0}>
+<kindle_eink_ui::arena::Ui<weread::eink_ui::Action>>::container::<kindle_eink_ui::widgets::page_bar<weread::eink_ui::Action>::{closure#0}::{closure#0}>
+kindle_eink_ui::widgets::action_button::<weread::eink_ui::Action>
+<kindle_eink_ui::arena::Ui<weread::eink_ui::Action>>::container::<kindle_eink_ui::widgets::action_button<weread::eink_ui::Action>::{closure#0}>
+<kindle_eink_ui::arena::Ui<weread::eink_ui::Action>>::container::<kindle_eink_ui::widgets::action_button<weread::eink_ui::Action>::{closure#0}::{closure#0}>
+weread::eink_ui::screens::render_bottom_nav
+kindle_eink_ui::widgets::bottom_nav::<weread::eink_ui::Action>
+<kindle_eink_ui::arena::Ui<weread::eink_ui::Action>>::container::<kindle_eink_ui::widgets::bottom_nav<weread::eink_ui::Action>::{closure#0}>
+<kindle_eink_ui::arena::Ui<weread::eink_ui::Action>>::container::<kindle_eink_ui::widgets::bottom_nav<weread::eink_ui::Action>::{closure#0}::{closure#0}>
+<kindle_eink_ui::arena::Ui<weread::eink_ui::Action>>::container::<kindle_eink_ui::widgets::bottom_nav<weread::eink_ui::Action>::{closure#0}::{closure#0}::{closure#0}>
+<kindle_eink_ui::arena::Ui<weread::eink_ui::Action>>::container::<kindle_eink_ui::widgets::bottom_nav<weread::eink_ui::Action>::{closure#0}::{closure#0}::{closure#0}::{closure#0}>
+<kindle_eink_ui::arena::Ui<weread::eink_ui::Action>>::container::<kindle_eink_ui::widgets::bottom_nav<weread::eink_ui::Action>::{closure#0}::{closure#0}::{closure#0}::{closure#1}>
+<weread::eink_ui::Action as core::clone::Clone>::clone
+<core::option::Option<alloc::string::String>>::as_deref
+weread::eink_ui::screens::render_toast_overlay
+<alloc::raw_vec::RawVec<&weread::domain::BookMetadata> as core::ops::drop::Drop>::drop
+core::ptr::drop_glue::<alloc::vec::Vec<u32>>
+<alloc::raw_vec::RawVec<u32> as core::ops::drop::Drop>::drop
+kindle_eink_ui::layout::compute_layout::<weread::eink_ui::Action>
+kindle_eink_ui::layout::measure_node::<weread::eink_ui::Action>
+<alloc::vec::Vec<u32> as alloc::vec::spec_from_iter::SpecFromIter<u32, kindle_eink_ui::arena::ChildIter<weread::eink_ui::Action>>>::from_iter
+<kindle_eink_ui::arena::ChildIter<weread::eink_ui::Action> as core::iter::traits::iterator::Iterator>::next
+<alloc::vec::Vec<u32>>::reserve
+kindle_eink_ui::layout::resolve_size_constraint
+<kindle_eink_ui::arena::FrameArena<weread::eink_ui::Action>>::text_slice
+<kindle_eink_ui::font::FontRegistry>::measure_text
+<kindle_eink_ui::font::skrifa_impl::SkrifaFace as kindle_eink_ui::font::FontFaceEngine>::advance
+<kindle_eink_ui::font::skrifa_impl::SkrifaFace>::lookup_advance
+<kindle_eink_ui::font::skrifa_impl::SkrifaFace>::lookup_glyph_id
+<read_fonts::FontRef as skrifa::provider::MetadataProvider>::charmap
+<skrifa::charmap::Charmap>::new
+<read_fonts::FontRef as read_fonts::table_provider::TableProvider>::expect_table::<read_fonts::tables::cmap::Cmap>
+<read_fonts::FontRef as read_fonts::table_provider::TableProvider>::expect_data_for_tag
+<read_fonts::FontRef>::table_data
+<read_fonts::FontRef>::table_data::{closure#0}
+<read_fonts::font_data::FontData>::slice::<core::ops::range::Range<usize>>
+<[u8]>::get::<(core::ops::range::Bound<usize>, core::ops::range::Bound<usize>)>
+<read_fonts::tables::cmap::Cmap as read_fonts::read::FontRead>::read
+<read_fonts::tables::cmap::Cmap>::encoding_records
+<read_fonts::tables::cmap::Cmap>::encoding_records_byte_range
+<read_fonts::tables::cmap::Cmap>::num_tables
+<read_fonts::font_data::FontData>::read_array::<read_fonts::tables::cmap::EncodingRecord>
+<read_fonts::tables::cmap::EncodingRecord>::platform_id
+<read_fonts::tables::cmap::EncodingRecord>::encoding_id
+<skrifa::charmap::SupportedSubtable>::from_cmap_record
+<read_fonts::tables::cmap::EncodingRecord>::subtable
+<read_fonts::tables::cmap::EncodingRecord>::subtable_offset
+<font_types::offset::Offset32 as font_types::raw::Scalar>::from_raw
+<font_types::offset::Offset32 as read_fonts::offset::ResolveOffset>::resolve::<read_fonts::tables::cmap::CmapSubtable>
+<read_fonts::tables::cmap::CmapSubtable as read_fonts::read::FontRead>::read
+<read_fonts::tables::cmap::CmapIterLimits>::default_for_font
+<read_fonts::FontRef as read_fonts::table_provider::TableProvider>::expect_table::<read_fonts::tables::maxp::Maxp>
+<read_fonts::tables::maxp::Maxp>::num_glyphs
+<skrifa::charmap::CodepointSubtable>::map
+<skrifa::charmap::CodepointSubtable>::map_impl
+<read_fonts::tables::cmap::Cmap4>::map_codepoint::<u32>
+<read_fonts::tables::cmap::Cmap4>::seg_count_x2
+<read_fonts::tables::cmap::Cmap4>::start_code
+<read_fonts::tables::cmap::Cmap4>::start_code_byte_range
+<read_fonts::tables::cmap::Cmap4>::reserved_pad_byte_range
+<read_fonts::tables::cmap::Cmap4>::end_code_byte_range
+<read_fonts::font_data::FontData>::read_array::<font_types::raw::BigEndian<u16>>
+<read_fonts::tables::cmap::Cmap4>::end_code
+<read_fonts::tables::cmap::Cmap4>::lookup_glyph_id
+<read_fonts::tables::cmap::Cmap4>::id_delta
+<read_fonts::tables::cmap::Cmap4>::id_delta_byte_range
+<read_fonts::font_data::FontData>::read_array::<font_types::raw::BigEndian<i16>>
+<read_fonts::tables::cmap::Cmap4>::id_range_offsets
+<read_fonts::tables::cmap::Cmap4>::id_range_offsets_byte_range
+<read_fonts::FontRef as read_fonts::table_provider::TableProvider>::data_for_tag
+<read_fonts::tables::maxp::Maxp as read_fonts::read::FontRead>::read
+<read_fonts::tables::head::Head as read_fonts::read::FontRead>::read
+<read_fonts::tables::head::Head>::units_per_em
+<skrifa::instance::Size>::fixed_linear_scale
+<font_types::fixed::Fixed as core::ops::arith::Div>::div
+<skrifa::instance::LocationRef>::effective_coords
+<skrifa::instance::LocationRef>::is_default
+<read_fonts::tables::hhea::Hhea as read_fonts::read::FontRead>::read
+<read_fonts::tables::hhea::Hhea>::number_of_h_metrics
+<read_fonts::tables::hmtx::Hmtx>::read
+<read_fonts::tables::hmtx::Hmtx>::h_metrics
+<read_fonts::tables::hmtx::Hmtx>::left_side_bearings
+<read_fonts::tables::hmtx::Hmtx>::left_side_bearings_byte_range
+<read_fonts::tables::head::Head>::index_to_loc_format
+<skrifa::metrics::GlyphMetrics>::advance_width
+<read_fonts::tables::hmtx::LongMetric>::advance
+<font_types::fixed::Fixed>::mul_div
+<std::hash::random::RandomState as core::hash::BuildHasher>::hash_one::<&(u16, u32)>
+<std::hash::random::DefaultHasher as core::hash::Hasher>::write
+<std::hash::random::RandomState as core::hash::BuildHasher>::hash_one::<&char>
+kindle_eink_ui::layout::arrange_node::<weread::eink_ui::Action>
+<core::slice::iter::Iter<u32> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size
+core::ptr::drop_glue::<alloc::vec::Vec<(i32, i32)>>
+<kindle_eink_ui::types::RectI32>::expand_to_min_clamped
+<kindle_eink_ui::display_list::DisplayList>::build_from_arena::<weread::eink_ui::Action>
+<kindle_eink_ui::display_list::DisplayList>::clear
+kindle_eink_ui::display_list::emit_node::<weread::eink_ui::Action>
+<kindle_eink_ui::types::RectI32>::intersect
+<alloc::vec::Vec<kindle_eink_ui::display_list::TaggedCmd>>::push_mut
+<kindle_eink_ui::display_list::DisplayList>::intern_str
+<kindle_eink_ui::diff::TileDiffer>::diff
+<kindle_eink_ui::surface::PhysicalSurface>::render_display_list
+<kindle_eink_ui::surface::PhysicalSurface>::fill_rect
+kindle_eink_ui::icons::draw_icon
+<kindle_eink_ui::icons::IconPainter>::line
+<kindle_eink_ui::icons::IconPainter>::put_cov
+<kindle_eink_ui::surface::PhysicalSurface>::draw_text
+<kindle_eink_ui::font::skrifa_impl::SkrifaFace as kindle_eink_ui::font::FontFaceEngine>::metrics
+<read_fonts::tables::head::Head>::x_min
+<read_fonts::tables::head::Head>::y_min
+<read_fonts::tables::head::Head>::x_max
+<read_fonts::tables::head::Head>::y_max
+<read_fonts::tables::post::Post as read_fonts::read::FontRead>::read
+<read_fonts::tables::post::Post>::is_fixed_pitch
+<read_fonts::tables::post::Post>::italic_angle
+<read_fonts::tables::post::Post>::underline_position
+<read_fonts::tables::post::Post>::underline_thickness
+<read_fonts::tables::hhea::Hhea>::advance_width_max
+<read_fonts::tables::os2::Os2 as read_fonts::read::FontRead>::read
+<read_fonts::tables::os2::Os2>::fs_selection
+<read_fonts::font_data::FontData>::read_at::<read_fonts::tables::os2::SelectionFlags>
+<read_fonts::tables::os2::Os2>::x_avg_char_width
+<read_fonts::tables::os2::Os2>::s_cap_height
+<read_fonts::tables::os2::Os2>::s_cap_height_byte_range
+<read_fonts::tables::os2::Os2>::sx_height_byte_range
+<read_fonts::tables::os2::Os2>::ul_code_page_range_2_byte_range
+<read_fonts::tables::os2::Os2>::ul_code_page_range_1_byte_range
+<read_fonts::tables::os2::Os2>::version
+<read_fonts::tables::os2::Os2>::sx_height
+<read_fonts::tables::os2::Os2>::y_strikeout_position
+<read_fonts::tables::os2::Os2>::y_strikeout_size
+<read_fonts::tables::hhea::Hhea>::ascender
+<read_fonts::tables::hhea::Hhea>::descender
+<read_fonts::tables::hhea::Hhea>::line_gap
+<std::hash::random::RandomState as core::hash::BuildHasher>::hash_one::<&u16>
+<kindle_eink_ui::font::GlyphAtlas>::get_or_rasterize
+<kindle_eink_ui::font::skrifa_impl::SkrifaFace as kindle_eink_ui::font::FontFaceEngine>::rasterize
+<read_fonts::FontRef as skrifa::provider::MetadataProvider>::outline_glyphs
+<skrifa::outline::OutlineGlyphCollection>::new
+<read_fonts::FontRef as read_fonts::table_provider::TableProvider>::expect_table::<read_fonts::tables::varc::Varc>
+<skrifa::outline::glyf::Outlines>::new
+<read_fonts::FontRef as read_fonts::table_provider::TableProvider>::expect_table::<read_fonts::tables::head::Head>
+<read_fonts::tables::head::Head>::flags
+<read_fonts::FontRef as read_fonts::table_provider::TableProvider>::loca::<core::option::Option<bool>>
+<skrifa::outline::cff::Outlines>::new
+<read_fonts::FontRef as read_fonts::table_provider::TableProvider>::expect_table::<read_fonts::ps::cff::v2::Cff2>
+<read_fonts::FontRef as read_fonts::table_provider::TableProvider>::expect_table::<read_fonts::ps::cff::v1::Cff>
+<read_fonts::ps::cff::v1::Cff as read_fonts::read::FontRead>::read
+<read_fonts::ps::cff::v1::CffHeader>::trailing_data
+<read_fonts::ps::cff::v1::CffHeader>::trailing_data_byte_range
+<read_fonts::ps::cff::v1::CffHeader>::_padding_byte_range
+<read_fonts::ps::cff::v1::CffHeader>::hdr_size
+<read_fonts::ps::cff::v1::Index>::size_in_bytes
+<read_fonts::ps::cff::v1::Index>::count
+<read_fonts::ps::cff::v1::Index>::offsets
+<read_fonts::ps::cff::v1::Index>::offsets_byte_range
+<read_fonts::ps::cff::v1::Index>::off_size
+<read_fonts::ps::cff::v1::Index>::get_offset
+read_fonts::ps::cff::index::read_offset
+<skrifa::outline::metrics::GlyphHMetrics>::new
+<read_fonts::FontRef as read_fonts::table_provider::TableProvider>::hmtx
+<read_fonts::FontRef as read_fonts::table_provider::TableProvider>::expect_table::<read_fonts::tables::hhea::Hhea>
+<read_fonts::FontRef as read_fonts::table_provider::TableProvider>::expect_table::<read_fonts::tables::hvar::Hvar>
+<read_fonts::ps::cff::v1::Cff>::top_dicts
+<read_fonts::ps::cff::v1::Index>::get
+<read_fonts::ps::cff::v1::Index>::data
+<read_fonts::ps::cff::v1::Index>::data_byte_range
+<read_fonts::ps::cff::v1::Cff>::offset_data
+<skrifa::outline::cff::TopDict>::new
+read_fonts::ps::cff::dict::entries
+<core::iter::sources::from_fn::FromFn<read_fonts::ps::cff::dict::entries::{closure#0}> as core::iter::traits::iterator::Iterator>::next
+<read_fonts::font_data::Cursor>::remaining_bytes
+read_fonts::ps::cff::dict::parse_token
+<read_fonts::font_data::Cursor>::read::<u8>
+<read_fonts::font_data::FontData>::read_at::<u8>
+read_fonts::ps::num::parse_int
+<read_fonts::ps::cff::stack::Stack>::push::<read_fonts::ps::cff::stack::Number>
+<read_fonts::ps::cff::stack::Stack>::push_impl
+read_fonts::ps::cff::dict::parse_entry
+<read_fonts::font_data::Cursor>::position
+<read_fonts::ps::cff::stack::Stack>::pop_i32
+<read_fonts::ps::cff::stack::Stack>::get_i32
+<read_fonts::ps::cff::stack::Stack>::pop_fixed
+<read_fonts::font_data::Cursor>::read::<i16>
+<read_fonts::font_data::FontData>::read_at::<i16>
+<read_fonts::ps::num::BcdComponents>::parse
+<read_fonts::ps::num::BcdComponents>::value
+<read_fonts::font_data::Cursor>::read::<i32>
+<read_fonts::font_data::FontData>::read_at::<i32>
+<read_fonts::ps::cff::v1::FdSelect as read_fonts::read::FontRead>::read
+<read_fonts::ps::cff::index::Index>::new
+<read_fonts::ps::cff::v1::Cff>::global_subrs
+<skrifa::outline::OutlineGlyphCollection>::get
+<skrifa::outline::cff::Outlines as core::clone::Clone>::clone
+<skrifa::outline::cff::Outlines>::subfont_index
+<read_fonts::ps::cff::v1::FdSelect>::font_index
+<read_fonts::ps::cff::v1::FdSelectFormat3>::ranges
+<read_fonts::ps::cff::v1::FdSelectFormat3>::ranges_byte_range
+<read_fonts::ps::cff::v1::FdSelectFormat3>::n_ranges
+<read_fonts::font_data::FontData>::read_array::<read_fonts::ps::cff::v1::FdSelectRange3>
+<skrifa::outline::hint::HintingInstance>::new::<skrifa::instance::LocationRef, skrifa::outline::hint::HintingOptions>
+<skrifa::outline::hint::HintingInstance>::reconfigure::<skrifa::instance::LocationRef, skrifa::outline::hint::HintingOptions>
+<skrifa::outline::hint::Engine>::resolve_auto_fallback
+<skrifa::outline::cff::Outlines>::subfont_count
+<read_fonts::ps::cff::index::Index>::count
+<skrifa::outline::cff::Outlines>::subfont
+<read_fonts::ps::cff::index::Index>::get
+<read_fonts::font_data::FontData>::read_array::<u8>
+<skrifa::outline::cff::hint::HintParams as core::default::Default>::default
+<read_fonts::ps::hinting::Blues as core::default::Default>::default
+<[(font_types::fixed::Fixed, font_types::fixed::Fixed); 7] as core::default::Default>::default
+<read_fonts::ps::hinting::Blues>::values
+<[skrifa::outline::cff::hint::BlueZone; 12] as core::ops::index::IndexMut<core::ops::range::RangeTo<usize>>>::index_mut
+core::ptr::drop_glue::<skrifa::outline::hint::HinterKind>
+core::ptr::drop_glue::<core::option::Option<skrifa::outline::hint::HintingInstance>>
+<skrifa::outline::DrawSettings>::hinted
+<skrifa::outline::OutlineGlyph>::draw::<skrifa::outline::DrawSettings, kindle_eink_ui::font::skrifa_impl::YFlipPen>
+<skrifa::outline::hint::HintingInstance>::is_enabled
+<skrifa::outline::cff::Outlines>::draw::<kindle_eink_ui::font::skrifa_impl::YFlipPen>
+<read_fonts::font_data::FontData>::read_at::<font_types::uint24::Uint24>
+<font_types::uint24::Uint24 as font_types::raw::Scalar>::read
+<font_types::uint24::Uint24>::from_be_bytes
+<skrifa::outline::cff::Subfont>::subrs
+<skrifa::outline::cff::Subfont>::blend_state
+<skrifa::outline::cff::hint::HintingSink<read_fonts::ps::cs::NopFilterSink<skrifa::outline::cff::PenSink<kindle_eink_ui::font::skrifa_impl::YFlipPen>>>>::new
+<skrifa::outline::cff::hint::HintMap>::new
+<skrifa::outline::cff::CharstringEvaluator>::evaluate::<skrifa::outline::cff::hint::HintingSink<read_fonts::ps::cs::NopFilterSink<skrifa::outline::cff::PenSink<kindle_eink_ui::font::skrifa_impl::YFlipPen>>>>
+<read_fonts::ps::cs::Evaluator<skrifa::outline::cff::hint::HintingSink<read_fonts::ps::cs::NopFilterSink<skrifa::outline::cff::PenSink<kindle_eink_ui::font::skrifa_impl::YFlipPen>>>>>::evaluate_impl
+<read_fonts::ps::cs::Operator>::read
+<read_fonts::ps::cs::Evaluator<skrifa::outline::cff::hint::HintingSink<read_fonts::ps::cs::NopFilterSink<skrifa::outline::cff::PenSink<kindle_eink_ui::font::skrifa_impl::YFlipPen>>>>>::evaluate_operator
+<read_fonts::ps::cff::stack::Stack>::get_fixed
+<skrifa::outline::cff::hint::HintingSink<read_fonts::ps::cs::NopFilterSink<skrifa::outline::cff::PenSink<kindle_eink_ui::font::skrifa_impl::YFlipPen>>> as read_fonts::ps::cs::CommandSink>::move_to
+skrifa::outline::cff::hint::trunc
+<skrifa::outline::cff::hint::HintMap>::build
+<skrifa::outline::cff::hint::HintMap>::insert
+<skrifa::outline::cff::hint::HintMap>::adjust
+<skrifa::outline::cff::hint::HintMap>::transform
+<read_fonts::ps::cs::Evaluator<skrifa::outline::cff::hint::HintingSink<read_fonts::ps::cs::NopFilterSink<skrifa::outline::cff::PenSink<kindle_eink_ui::font::skrifa_impl::YFlipPen>>>>>::emit_line
+<read_fonts::ps::cs::NopFilterSink<skrifa::outline::cff::PenSink<kindle_eink_ui::font::skrifa_impl::YFlipPen>>>::flush_pending
+<read_fonts::ps::cs::Evaluator<skrifa::outline::cff::hint::HintingSink<read_fonts::ps::cs::NopFilterSink<skrifa::outline::cff::PenSink<kindle_eink_ui::font::skrifa_impl::YFlipPen>>>>>::emit_curves::<3>
+<skrifa::outline::cff::hint::HintingSink<read_fonts::ps::cs::NopFilterSink<skrifa::outline::cff::PenSink<kindle_eink_ui::font::skrifa_impl::YFlipPen>>> as read_fonts::ps::cs::CommandSink>::curve_to
+<kindle_eink_ui::raster::BoundedRasterizer>::flatten_cubic
+<read_fonts::ps::cff::stack::Stack>::fixed_array::<2>
+<read_fonts::ps::cs::NopFilterSink<skrifa::outline::cff::PenSink<kindle_eink_ui::font::skrifa_impl::YFlipPen>> as read_fonts::ps::cs::CommandSink>::close
+<kindle_eink_ui::raster::BoundedRasterizer>::rasterize
+kindle_eink_ui::raster::eink_gamma_lut
+<core::iter::adapters::take::Take<core::iter::adapters::enumerate::Enumerate<core::slice::iter::IterMut<u8>>> as core::iter::traits::iterator::Iterator>::nth
+<alloc::sync::Arc<[u8]> as core::convert::From<alloc::vec::Vec<u8>>>::from
+core::ptr::drop_glue::<std::sync::poison::mutex::MutexGuard<kindle_eink_ui::font::skrifa_impl::SkrifaCache>>
+<hashbrown::map::HashMap<kindle_eink_ui::font::GlyphKey, usize, std::hash::random::RandomState>>::remove::<kindle_eink_ui::font::GlyphKey>
+<std::hash::random::RandomState as core::hash::BuildHasher>::hash_one::<&kindle_eink_ui::font::GlyphKey>
+<kindle_eink_ui::surface::PhysicalSurface>::blit_glyph
+<(&[u8], &read_fonts::ps::cff::index::Index, &read_fonts::ps::cff::index::Index, &read_fonts::ps::cff::index::Index) as read_fonts::ps::cs::CharstringContext>::subr
+<read_fonts::ps::cff::index::Index>::subr_bias
+<read_fonts::ps::cs::Evaluator<skrifa::outline::cff::hint::HintingSink<read_fonts::ps::cs::NopFilterSink<skrifa::outline::cff::PenSink<kindle_eink_ui::font::skrifa_impl::YFlipPen>>>>>::read_width
+<(&[u8], &read_fonts::ps::cff::index::Index, &read_fonts::ps::cff::index::Index, &read_fonts::ps::cff::index::Index) as read_fonts::ps::cs::CharstringContext>::global_subr
+core::ptr::drop_glue::<skrifa::outline::hint::HintingOptions>
+<kindle_hw::weighted_lru::WeightedLru<kindle_eink_ui::font::GlyphKey, kindle_eink_ui::font::GlyphBitmap>>::unlink
+<kindle_eink_ui::icons::IconPainter>::circle_stroke
+<kindle_eink_ui::surface::PhysicalSurface>::stroke_rect
+<kindle_eink_ui::icons::IconPainter>::polyline
+core::unicode::unicode_data::white_space::lookup
+<kindle_eink_ui::runtime::linux_fb::KindleFbBackend as kindle_eink_ui::runtime::DisplayBackend>::present
+<kindle_eink_ui::runtime::linux_fb::KindleFbBackend>::invoke_abi
+<kindle_eink_ui::runtime::linux_fb::KindleFbBackend as kindle_eink_ui::runtime::DisplayBackend>::wait_for_complete
+<weread::eink_ui::WereadEinkApp>::first_readable_book_id
+<kindle_eink_ui::runtime::EinkRuntime<weread::eink_ui::WereadEinkApp, kindle_eink_ui::runtime::linux_fb::KindleFbBackend>>::dispatch
+<weread::eink_ui::WereadEinkApp as kindle_eink_ui::runtime::EinkApp>::update
+<weread::eink_ui::WereadEinkApp>::open_reader
+<weread::store::Store>::book
+<rusqlite::statement::Statement>::query_row::<weread::domain::Book, [&str; 1], weread::store::read_book>
+weread::store::read_book
+<rusqlite::row::Row>::get::<&str, f32>
+<rusqlite::row::Row>::get::<&str, bool>
+<core::result::Result<weread::domain::Book, rusqlite::error::Error> as rusqlite::OptionalExtension<weread::domain::Book>>::optional
+<core::result::Result<core::option::Option<weread::domain::Book>, anyhow::Error>>::ok
+<weread::store::Store>::chapter_metadata
+weread::store::chapter_headers_on
+<rusqlite::statement::Statement>::query_row::<(i64, i64, i64, i64, i64, i64, bool), &[&dyn rusqlite::types::to_sql::ToSql], weread::store::chapter_headers_on::{closure#0}>
+<core::result::Result<usize, core::num::error::TryFromIntError> as anyhow::Context<usize, core::num::error::TryFromIntError>>::context::<&str>
+weread::store::cache_text
+alloc::vec::in_place_collect::from_iter_in_place::<core::iter::adapters::map::Map<alloc::vec::into_iter::IntoIter<weread::store::ChapterMetadata>, <weread::store::Store>::chapter_metadata::{closure#0}>, weread::domain::Chapter>
+<core::iter::adapters::map::Map<alloc::vec::into_iter::IntoIter<weread::store::ChapterMetadata>, <weread::store::Store>::chapter_metadata::{closure#0}> as core::iter::traits::iterator::Iterator>::try_fold::<alloc::vec::in_place_drop::InPlaceDrop<weread::domain::Chapter>, alloc::vec::in_place_collect::write_in_place_with_drop<weread::domain::Chapter>::{closure#0}, core::result::Result<alloc::vec::in_place_drop::InPlaceDrop<weread::domain::Chapter>, !>>
+<alloc::vec::into_iter::IntoIter<weread::store::ChapterMetadata> as core::iter::traits::iterator::Iterator>::try_fold::<alloc::vec::in_place_drop::InPlaceDrop<weread::domain::Chapter>, core::iter::adapters::map::map_try_fold<weread::store::ChapterMetadata, weread::domain::Chapter, alloc::vec::in_place_drop::InPlaceDrop<weread::domain::Chapter>, core::result::Result<alloc::vec::in_place_drop::InPlaceDrop<weread::domain::Chapter>, !>, <weread::store::Store>::chapter_metadata::{closure#0}, alloc::vec::in_place_collect::write_in_place_with_drop<weread::domain::Chapter>::{closure#0}>::{closure#0}, core::result::Result<alloc::vec::in_place_drop::InPlaceDrop<weread::domain::Chapter>, !>>
+<alloc::vec::into_iter::IntoIter<weread::store::ChapterMetadata>>::forget_allocation_drop_remaining
+<alloc::raw_vec::RawVec<weread::store::ChapterMetadata> as core::ops::drop::Drop>::drop
+core::ptr::drop_glue::<[weread::store::ChapterMetadata]>
+<alloc::alloc::Global>::shrink_impl_runtime
+<alloc::vec::into_iter::IntoIter<weread::store::ChapterMetadata> as core::ops::drop::Drop>::drop
+<<alloc::vec::into_iter::IntoIter<_, _> as core::ops::drop::Drop>::drop::DropGuard<weread::store::ChapterMetadata, alloc::alloc::Global> as core::ops::drop::Drop>::drop
+<core::result::Result<alloc::vec::Vec<weread::domain::Chapter>, anyhow::Error>>::unwrap_or_default
+<weread::store::Store>::position
+weread::store::position_metadata_on
+weread::store::selected_chapter_id
+<rusqlite::statement::Statement>::query_row::<(i64, bool, i64, i64), [&str; 1], weread::store::position_metadata_on::{closure#0}>
+<core::result::Result<(i64, bool, i64, i64), rusqlite::error::Error> as rusqlite::OptionalExtension<(i64, bool, i64, i64)>>::optional
+core::ptr::drop_glue::<alloc::vec::Vec<weread::domain::Chapter>>
+<alloc::vec::Vec<weread::domain::Chapter> as core::ops::drop::Drop>::drop
+weread::eink_ui::load_bounded_bookmarks
+<weread::store::Store>::bookmark_geometry_page
+weread::store::bookmark_input_id
+<rusqlite::statement::Statement>::query_row::<i64, [&str; 1], <weread::store::Store>::bookmark_geometry_page::{closure#0}>
+<rusqlite::statement::Statement>::query_row::<bool, [&str; 1], weread::store::bookmark_geometries_on::{closure#0}>
+<core::option::Option<u32> as rusqlite::types::to_sql::ToSql>::to_sql
+<alloc::vec::Vec<weread::store::BookmarkHeader> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVec<weread::store::BookmarkHeader> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVec<weread::store::BookmarkGeometry> as core::ops::drop::Drop>::drop
+core::ptr::drop_glue::<alloc::vec::Vec<weread::domain::Bookmark>>
+<alloc::vec::Vec<weread::domain::Bookmark> as core::ops::drop::Drop>::drop
+core::ptr::drop_glue::<[weread::domain::Bookmark]>
+<alloc::raw_vec::RawVec<weread::domain::Bookmark> as core::ops::drop::Drop>::drop
+weread::eink_ui::load_bounded_annotations
+<weread::store::Store>::annotation_headers_page
+<weread::store::Store>::annotation_headers_page_with_limits
+weread::store::annotation_input_id
+weread::store::annotation_admit
+<rusqlite::statement::Statement>::query_row::<bool, [&str; 1], weread::store::annotation_numeric_types_on::{closure#0}>
+<rusqlite::statement::Statement>::query_row::<i64, &[&dyn rusqlite::types::to_sql::ToSql], weread::store::annotation_count_on::{closure#0}>
+<core::option::Option<&str> as rusqlite::types::to_sql::ToSql>::to_sql
+<alloc::vec::into_iter::IntoIter<weread::store::AnnotationMetadata> as core::ops::drop::Drop>::drop
+<<alloc::vec::into_iter::IntoIter<_, _> as core::ops::drop::Drop>::drop::DropGuard<weread::store::AnnotationMetadata, alloc::alloc::Global> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVec<weread::store::AnnotationMetadata> as core::ops::drop::Drop>::drop
+core::ptr::drop_glue::<alloc::vec::Vec<weread::store::AnnotationHeader>>
+<alloc::vec::Vec<weread::store::AnnotationHeader> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVec<weread::store::AnnotationHeader> as core::ops::drop::Drop>::drop
+core::ptr::drop_glue::<alloc::vec::Vec<weread::domain::Annotation>>
+<alloc::vec::Vec<weread::domain::Annotation> as core::ops::drop::Drop>::drop
+core::ptr::drop_glue::<[weread::domain::Annotation]>
+<alloc::raw_vec::RawVec<weread::domain::Annotation> as core::ops::drop::Drop>::drop
+<weread::eink_ui::WereadEinkApp>::load_reader_chapter
+<weread::store::Store>::chapter_body
+<rusqlite::statement::Statement>::query_row::<core::option::Option<alloc::string::String>, &[&dyn rusqlite::types::to_sql::ToSql], <weread::store::Store>::chapter_body::{closure#0}>
+<rusqlite::row::Row>::get::<usize, core::option::Option<alloc::string::String>>
+<core::result::Result<core::option::Option<alloc::string::String>, rusqlite::error::Error> as rusqlite::OptionalExtension<core::option::Option<alloc::string::String>>>::optional
+<core::result::Result<core::option::Option<alloc::string::String>, anyhow::Error>>::ok
+<weread::eink_ui::reader_view::ReaderState>::byte_offset_for_char
+<core::str::iter::CharIndices as core::iter::traits::iterator::Iterator::advance_by::SpecAdvanceBy>::spec_advance_by
+<weread::eink_ui::WereadEinkApp>::active_measurer
+<weread::eink_ui::reader_view::ReaderState>::repaginate
+kindle_text_layout::paginate::paginate::<weread::eink_ui::reader_view::ArcMeasurer>
+<kindle_text_layout::paginate::Paginator<weread::eink_ui::reader_view::ArcMeasurer>>::from_byte_offset
+<alloc::vec::Vec<kindle_text_layout::paginate::LaidOutPage> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<kindle_text_layout::paginate::LaidOutPage, kindle_text_layout::paginate::Paginator<weread::eink_ui::reader_view::ArcMeasurer>>>::from_iter
+<kindle_text_layout::paginate::Paginator<weread::eink_ui::reader_view::ArcMeasurer> as core::iter::traits::iterator::Iterator>::next
+<kindle_text_layout::paginate::Paginator<weread::eink_ui::reader_view::ArcMeasurer>>::fill_next_paragraph
+<str>::trim_start_matches::<[char; 3]>
+<[char; 3] as core::str::pattern::MultiCharEq>::matches
+<char as core::slice::cmp::SliceContains>::slice_contains
+<str>::trim_end_matches::<[char; 3]>
+<core::str::iter::CharIndices as core::iter::traits::double_ended::DoubleEndedIterator>::next_back
+kindle_text_layout::paginate::wrap_paragraph_into::<weread::eink_ui::reader_view::ArcMeasurer, <kindle_text_layout::paginate::Paginator<weread::eink_ui::reader_view::ArcMeasurer>>::fill_next_paragraph::{closure#0}>
+kindle_text_layout::paginate::build_clusters_into::<weread::eink_ui::reader_view::ArcMeasurer>
+<alloc::vec::Vec<kindle_text_layout::paginate::Cluster>>::reserve
+<weread::eink_ui::reader_view::ArcMeasurer as kindle_text_layout::metrics::GlyphMeasurer>::advance
+<kindle_eink_ui::font::skrifa_impl::SkrifaFace as kindle_text_layout::metrics::GlyphMeasurer>::advance
+<read_fonts::tables::cmap::Cmap4>::glyph_id_array
+<read_fonts::tables::cmap::Cmap4>::glyph_id_array_byte_range
+kindle_text_layout::paginate::can_break_between
+kindle_text_layout::kinsoku::is_cjk_breakable
+<alloc::collections::vec_deque::VecDeque<kindle_text_layout::paginate::LaidOutLine>>::push_back_mut
+<alloc::collections::vec_deque::VecDeque<kindle_text_layout::paginate::LaidOutLine>>::grow
+<alloc::raw_vec::RawVec<kindle_text_layout::paginate::LaidOutLine>>::grow_one
+<alloc::collections::vec_deque::VecDeque<kindle_text_layout::paginate::LaidOutLine>>::pop_front
+<alloc::vec::Vec<kindle_text_layout::paginate::LaidOutPage>>::extend_desugared::<kindle_text_layout::paginate::Paginator<weread::eink_ui::reader_view::ArcMeasurer>>
+core::ptr::drop_glue::<kindle_text_layout::paginate::Paginator<weread::eink_ui::reader_view::ArcMeasurer>>
+<alloc::raw_vec::RawVec<kindle_text_layout::paginate::Cluster> as core::ops::drop::Drop>::drop
+<alloc::collections::vec_deque::VecDeque<kindle_text_layout::paginate::LaidOutLine> as core::ops::drop::Drop>::drop
+<alloc::collections::vec_deque::VecDeque<kindle_text_layout::paginate::LaidOutLine>>::slice_ranges::<core::ops::range::RangeFull>
+core::slice::index::range::<core::ops::range::RangeFull>
+<alloc::raw_vec::RawVec<kindle_text_layout::paginate::LaidOutLine> as core::ops::drop::Drop>::drop
+<kindle_text_layout::paginate::DocumentPages>::page_for_byte_offset
+<alloc::vec::Vec<kindle_text_layout::paginate::LaidOutPage> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVec<kindle_text_layout::paginate::LaidOutPage> as core::ops::drop::Drop>::drop
+<weread::eink_ui::WereadEinkApp>::persist_reader_position
+<weread::eink_ui::reader_view::ReaderState>::current_char_offset
+<core::ops::range::RangeTo<usize> as core::slice::index::SliceIndex<str>>::index
+<core::str::iter::Chars as core::iter::traits::iterator::Iterator>::count
+<weread::eink_ui::reader_view::ReaderState>::progress_ratio
+<weread::store::Store>::save_position_and_progress
+core::ptr::drop_glue::<core::result::Result<(), anyhow::Error>>
+core::ptr::drop_glue::<core::option::Option<weread::domain::ReadingPosition>>
+core::ptr::drop_glue::<core::option::Option<weread::domain::Book>>
+<kindle_eink_ui::runtime::AppContext<weread::eink_ui::Action>>::request_refresh
+<alloc::collections::vec_deque::VecDeque<weread::eink_ui::Action>>::pop_front
+core::ptr::drop_glue::<weread::eink_ui::Action>
+weread::eink_ui::reader_view::render_reader_screen
+<kindle_eink_ui::arena::Ui<weread::eink_ui::Action>>::zstack::<weread::eink_ui::reader_view::render_reader_screen::{closure#0}>
+<kindle_eink_ui::arena::Ui<weread::eink_ui::Action>>::container::<weread::eink_ui::reader_view::render_reader_screen::{closure#0}>
+<kindle_eink_ui::arena::Ui<weread::eink_ui::Action>>::panel::<weread::eink_ui::reader_view::render_reader_screen::{closure#0}::{closure#0}>
+<kindle_eink_ui::arena::Ui<weread::eink_ui::Action>>::container::<weread::eink_ui::reader_view::render_reader_screen::{closure#0}::{closure#0}>
+<alloc::vec::Vec<kindle_text_layout::paginate::LaidOutLine> as core::clone::Clone>::clone
+<kindle_eink_ui::arena::Ui<weread::eink_ui::Action>>::text_page
+<kindle_eink_ui::surface::PhysicalSurface>::draw_text_page
+<kindle_eink_ui::font::FontRegistry>::glyph
+core::ptr::drop_glue::<alloc::collections::vec_deque::VecDeque<weread::eink_ui::Action>>
+core::ptr::drop_glue::<[weread::eink_ui::Action]>
+core::ptr::drop_glue::<alloc::raw_vec::RawVec<weread::eink_ui::Action>>
+<alloc::vec::Vec<f64>>::with_capacity
+<weread::eink_ui::WereadEinkApp>::step_reader_page
+core::ptr::drop_glue::<kindle_eink_ui::arena::TextPagePayload>
+core::ptr::drop_glue::<kindle_text_layout::paginate::LaidOutPage>
+<kindle_eink_ui::arena::Ui<weread::eink_ui::Action>>::vstack::<weread::eink_ui::reader_view::render_reader_screen::{closure#0}::{closure#2}>
+<kindle_eink_ui::arena::Ui<weread::eink_ui::Action>>::container::<weread::eink_ui::reader_view::render_reader_screen::{closure#0}::{closure#2}>
+kindle_eink_ui::widgets::toast::<weread::eink_ui::Action>
+<kindle_eink_ui::arena::Ui<weread::eink_ui::Action>>::container::<kindle_eink_ui::widgets::toast<weread::eink_ui::Action>::{closure#0}>
+<alloc::vec::Vec<f64>>::push
+<weread::eink_ui::reader_view::ReaderState>::page_count
+<alloc::vec::Vec<f64> as core::clone::Clone>::clone
+core::slice::sort::shared::smallsort::insert_tail::<f64, <[f64]>::sort_by<weread::run_bench_with_backend<kindle_eink_ui::runtime::linux_fb::KindleFbBackend>::{closure#1}>::{closure#0}>
+<core::slice::iter::Iter<f64> as core::iter::traits::iterator::Iterator>::sum::<f64>
+<alloc::vec::Vec<f64> as core::ops::index::Index<usize>>::index
+<kindle_hw::profile::DeviceProfile>::id
+<std::path::Display as alloc::string::ToString>::to_string
+<alloc::string::String as core::fmt::Write>::write_str
+serde_json::ser::to_string_pretty::<weread::PerfBenchReport>
+<serde_json::ser::Compound<&mut alloc::vec::Vec<u8>, serde_json::ser::PrettyFormatter> as serde_core::ser::SerializeStruct>::serialize_field::<&str>
+<serde_json::ser::Compound<&mut alloc::vec::Vec<u8>, serde_json::ser::PrettyFormatter> as serde_core::ser::SerializeMap>::serialize_key::<str>
+<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>, serde_json::ser::PrettyFormatter> as serde_core::ser::Serializer>::serialize_str
+<serde_json::ser::PrettyFormatter as serde_json::ser::Formatter>::begin_object_value::<&mut alloc::vec::Vec<u8>>
+<serde_json::ser::Compound<&mut alloc::vec::Vec<u8>, serde_json::ser::PrettyFormatter> as serde_core::ser::SerializeStruct>::serialize_field::<alloc::string::String>
+<serde_json::ser::Compound<&mut alloc::vec::Vec<u8>, serde_json::ser::PrettyFormatter> as serde_core::ser::SerializeStruct>::serialize_field::<f64>
+<f64 as serde_core::ser::Serialize>::serialize::<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>, serde_json::ser::PrettyFormatter>>
+<zmij::Buffer>::format_finite::<f64>
+<f64 as zmij::private::Sealed>::write_to_zmij_buffer
+zmij::to_decimal::<f64, u64>
+<zmij::Pow10SignificandTable>::get_unchecked
+zmij::umul192_hi128
+zmij::to_bcd8
+<serde_json::ser::PrettyFormatter as serde_json::ser::Formatter>::end_array::<&mut alloc::vec::Vec<u8>>
+<itoa::Buffer>::format::<u64>
+std::fs::write::<&std::path::PathBuf, alloc::string::String>
+core::ptr::drop_glue::<weread::PerfBenchReport>
+core::ptr::drop_glue::<alloc::vec::Vec<f64>>
+<alloc::raw_vec::RawVec<f64> as core::ops::drop::Drop>::drop
+core::ptr::drop_glue::<kindle_eink_ui::runtime::EinkRuntime<weread::eink_ui::WereadEinkApp, kindle_eink_ui::runtime::linux_fb::KindleFbBackend>>
+core::ptr::drop_glue::<weread::eink_ui::WereadEinkApp>
+core::ptr::drop_glue::<rusqlite::Connection>
+<hashbrown::table::HashTable<core::ptr::non_null::NonNull<hashlink::linked_hash_map::Node<alloc::sync::Arc<str>, rusqlite::raw_statement::RawStatement>>>>::clear
+<rusqlite::inner_connection::InnerConnection>::close
+<std::sync::poison::mutex::Mutex<*mut libsqlite3_sys::bindings::sqlite3>>::lock
+core::ptr::drop_glue::<std::sync::poison::mutex::MutexGuard<*mut libsqlite3_sys::bindings::sqlite3>>
+<alloc::sync::Arc<std::sync::poison::mutex::Mutex<*mut libsqlite3_sys::bindings::sqlite3>>>::drop_slow
+<alloc::sync::Weak<std::sync::poison::mutex::Mutex<*mut libsqlite3_sys::bindings::sqlite3>, &alloc::alloc::Global> as core::ops::drop::Drop>::drop
+<hashbrown::raw::RawTableInner>::drop_inner_table::<core::ptr::non_null::NonNull<hashlink::linked_hash_map::Node<alloc::sync::Arc<str>, rusqlite::raw_statement::RawStatement>>, hashbrown::raw::alloc::inner::Global>
+hashlink::linked_hash_map::drop_value_nodes::<alloc::sync::Arc<str>, rusqlite::raw_statement::RawStatement>
+core::ptr::drop_glue::<alloc::boxed::Box<hashlink::linked_hash_map::Node<alloc::sync::Arc<str>, rusqlite::raw_statement::RawStatement>>>
+<hashbrown::raw::RawTableInner>::free_buckets::<hashbrown::raw::alloc::inner::Global>
+core::ptr::drop_glue::<weread::domain::BookMetadata>
+core::ptr::drop_glue::<kindle_eink_ui::kindle_loop::FrontlightControl>
+<alloc::vec::Vec<weread::eink_ui::NoteEntry> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVec<weread::eink_ui::NoteEntry> as core::ops::drop::Drop>::drop
+<alloc::vec::Vec<weread::statistics::Bar> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVec<weread::statistics::Bar> as core::ops::drop::Drop>::drop
+<alloc::vec::Vec<weread::statistics::Rank> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVec<weread::statistics::Rank> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVec<i32> as core::ops::drop::Drop>::drop
+<alloc::vec::Vec<weread::statistics::Preference> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVec<weread::statistics::Preference> as core::ops::drop::Drop>::drop
+core::ptr::drop_glue::<kindle_eink_ui::runtime::linux_fb::KindleFbBackend>
+<kindle_eink_ui::runtime::linux_fb::KindleFbBackend as core::ops::drop::Drop>::drop
+core::ptr::drop_glue::<std::os::fd::owned::OwnedFd>
+core::ptr::drop_glue::<kindle_eink_ui::font::skrifa_impl::SkrifaFace>
+<kindle_eink_ui::font::skrifa_impl::MmapFont as core::ops::drop::Drop>::drop
+<hashbrown::raw::RawTable<(char, core::option::Option<font_types::glyph_id::GlyphId>)> as core::ops::drop::Drop>::drop
+<hashbrown::raw::RawTableInner>::drop_inner_table::<(char, core::option::Option<font_types::glyph_id::GlyphId>), alloc::alloc::Global>
+<hashbrown::raw::RawTable<((u16, u32), f32)> as core::ops::drop::Drop>::drop
+<hashbrown::raw::RawTableInner>::drop_inner_table::<((u16, u32), f32), alloc::alloc::Global>
+<hashbrown::raw::RawTable<(u16, kindle_eink_ui::font::FontMetrics)> as core::ops::drop::Drop>::drop
+<hashbrown::raw::RawTableInner>::drop_inner_table::<(u16, kindle_eink_ui::font::FontMetrics), alloc::alloc::Global>
+<alloc::raw_vec::RawVec<font_types::fixed::F2Dot14> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVec<skrifa::outline::cff::Subfont> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVec<kindle_eink_ui::raster::Segment> as core::ops::drop::Drop>::drop
+core::ptr::drop_glue::<alloc::sync::Arc<[u8]>>
+<alloc::sync::Arc<[u8]>>::drop_slow
+core::ptr::drop_glue::<kindle_eink_ui::arena::FrameArena<weread::eink_ui::Action>>
+core::ptr::drop_glue::<kindle_eink_ui::display_list::DisplayList>
+core::ptr::drop_glue::<kindle_eink_ui::diff::TileDiffer>
+core::ptr::drop_glue::<alloc::vec::Vec<u64>>
+<alloc::raw_vec::RawVec<u64> as core::ops::drop::Drop>::drop
+<alloc::raw_vec::RawVec<bool> as core::ops::drop::Drop>::drop
+core::ptr::drop_glue::<weread::CliArgs>

@@ -90,6 +90,7 @@ KINDLE_CARGO_OFFLINE="${KINDLE_CARGO_OFFLINE:-0}" \
 KINDLE_CARGO_EXTRA_ARGS="$CARGO_EXTRA_ARGS" \
 KINDLE_SYMBOL_ORDERING="$USE_SYMBOL_ORDERING" \
 KINDLE_ORDER_PROFILE="$REPO_ROOT/packaging/kindle/symbol-order-profile.json" \
+KINDLE_TRACE_SYMBOLS="$REPO_ROOT/packaging/kindle/startup-trace-symbols.txt" \
 KINDLE_RODATA_SCRIPT="$RODATA_BUCKETS_LD" \
     sh "$REPO_ROOT/third_party/kindle-dev-kit/linker/build-ordered.sh" "$REPO_ROOT"
 # The existing Kindle X11 runtime stays in an independent glibc process.

@@ -421,8 +421,6 @@ impl WereadEinkApp {
         };
 
         app.reload_library();
-        app.refresh_qr_payload();
-        app.reload_auxiliary_data();
         app.navigate_initial_screen(config.initial_screen, &theme);
 
         Ok((app, font_registry, theme))
@@ -472,6 +470,9 @@ impl WereadEinkApp {
                 }
             }
             Screen::Auth => {
+                if self.auth_qr_image.is_none() {
+                    self.refresh_qr_payload();
+                }
                 self.screen = Screen::Auth;
             }
             Screen::Auxiliary => {
@@ -948,6 +949,9 @@ impl EinkApp for WereadEinkApp {
             }
             Action::OpenAuth => {
                 self.show_sort_popover = false;
+                if self.auth_qr_image.is_none() {
+                    self.refresh_qr_payload();
+                }
                 self.screen = Screen::Auth;
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }
