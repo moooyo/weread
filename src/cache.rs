@@ -1019,12 +1019,13 @@ impl FileCache {
             );
         }
         let connection = Connection::open(&index).context("open cache index")?;
-        connection.busy_timeout(Duration::from_secs(5))?;
+        let policy = kindle_hw::sqlite_pragma::SqliteOpenPolicy::for_path(&index);
+        connection.busy_timeout(Duration::from_millis(u64::from(policy.busy_timeout_ms)))?;
         let current_journal: String =
             connection.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
-        if !current_journal.eq_ignore_ascii_case("wal") {
-            connection.pragma_update(None, "journal_mode", "WAL")?;
-        }
+        connection.execute_batch(
+            &policy.pragma_batch_sql_for_current_journal_mode(Some(&current_journal)),
+        )?;
         let present: i64 = connection.query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE
              (type = 'table' AND name IN ('cache_entries','cache_pending_cleanup'))

@@ -1630,14 +1630,13 @@ impl Store {
             }
         }
         let mut connection = Connection::open(path).context("open metadata database")?;
-        connection.busy_timeout(Duration::from_secs(5))?;
-        connection.pragma_update(None, "foreign_keys", true)?;
+        let policy = kindle_hw::sqlite_pragma::SqliteOpenPolicy::for_path(path);
+        connection.busy_timeout(Duration::from_millis(u64::from(policy.busy_timeout_ms)))?;
         let current_journal: String =
             connection.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
-        if !current_journal.eq_ignore_ascii_case("wal") {
-            connection.pragma_update(None, "journal_mode", "WAL")?;
-        }
-        connection.pragma_update(None, "synchronous", "NORMAL")?;
+        connection.execute_batch(
+            &policy.pragma_batch_sql_for_current_journal_mode(Some(&current_journal)),
+        )?;
         let text_encoding = TextEncoding::read(&connection)?;
         initialize_schema(&mut connection)?;
         #[cfg(unix)]

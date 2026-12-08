@@ -24,6 +24,9 @@ class KindleBuildTests(unittest.TestCase):
             kit_lib = fixture / "third_party/kindle-dev-kit/sh/kindle-cross-build-lib.sh"
             kit_lib.parent.mkdir(parents=True)
             shutil.copyfile(ROOT / "third_party/kindle-dev-kit/sh/kindle-cross-build-lib.sh", kit_lib)
+            kit_ordered = fixture / "third_party/kindle-dev-kit/linker/build-ordered.sh"
+            kit_ordered.parent.mkdir(parents=True)
+            shutil.copyfile(ROOT / "third_party/kindle-dev-kit/linker/build-ordered.sh", kit_ordered)
             headers = fixture / "X11"
             headers.mkdir()
             for header in ("Xlib.h", "Xutil.h"):
@@ -52,9 +55,12 @@ class KindleBuildTests(unittest.TestCase):
         self.assertEqual(subcommand, "zigbuild")
         for required in ("--locked", "--no-default-features"):
             self.assertIn(required, flags)
-        profile_flag = flags.index("--profile")
-        self.assertEqual(flags[profile_flag + 1], "release")
-        del flags[profile_flag : profile_flag + 2]
+        if "--release" in flags:
+            flags.remove("--release")
+        else:
+            profile_flag = flags.index("--profile")
+            self.assertEqual(flags[profile_flag + 1], "release")
+            del flags[profile_flag : profile_flag + 2]
         target_flag = flags.index("--target")
         self.assertEqual(flags[target_flag + 1], TARGET)
         flags[target_flag] = "--filter-platform"

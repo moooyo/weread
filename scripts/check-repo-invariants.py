@@ -32,7 +32,7 @@ LAYER_FORBIDDEN_IMPORTS: dict[str, tuple[str, ...]] = {
         r"\bcrate::source\b",
         r"\bcrate::app\b",
         r"\bslint_backend_kindle\b",
-        r"\bkindle_hw\b",
+        r"\bkindle_hw\b(?!::sqlite_pragma\b)",
     ),
     "src/reader.rs": (
         r"\breqwest\b",

@@ -73,39 +73,21 @@ HAS_RUST_LLD=0
 if command -v rust-lld >/dev/null 2>&1 || [ -n "$(find "$RUST_SYSROOT/lib/rustlib" -name rust-lld 2>/dev/null | head -n 1)" ]; then
     HAS_RUST_LLD=1
 fi
+USE_SYMBOL_ORDERING=0
 if [ "$WEREAD_SYMBOL_ORDERING" = "1" ] && [ "$HAS_RUST_LLD" = "1" ] && command -v python3 >/dev/null 2>&1; then
-    # Two-pass ARMv7l link using rust-lld --symbol-ordering-file so cold-startup
-    # functions pack contiguously at the front of `.text` alongside +neon.
-    STUB_DIR=$CARGO_TARGET_DIR/$TARGET/musl-stubs
-    MAP_FILE=$PROFILE_DIR/weread-lld.map
-    ORDER_FILE=$PROFILE_DIR/startup-symbol-order.txt
-    mkdir -p "$STUB_DIR" "$(dirname "$ORDER_FILE")"
-    if [ ! -f "$STUB_DIR/libdl.a" ]; then
-        "$ZIG_BIN" ar rcs "$STUB_DIR/libdl.a"
-    fi
-    : > "$ORDER_FILE"
-    ORDERED_RUSTFLAGS=$(kindle_rustflags_neon "-C linker=rust-lld -C linker-flavor=ld.lld -C link-arg=-L$STUB_DIR -C link-arg=-T$RODATA_BUCKETS_LD -C link-arg=--symbol-ordering-file=$ORDER_FILE -C link-arg=--no-warn-symbol-ordering -C link-arg=--Map=$MAP_FILE")
-    RUSTFLAGS="$ORDERED_RUSTFLAGS" \
-        cargo zigbuild --locked --profile "$CARGO_PROFILE" --no-default-features --features "$WEREAD_KINDLE_FEATURES" --target "$TARGET"
-    APP_RS=$(find "$PROFILE_DIR/build" -path '*/weread-ui-*/out/app.rs' | head -n 1)
-    if [ -z "$APP_RS" ]; then
-        APP_RS=$(find "$PROFILE_DIR/build" -path '*/out/app.rs' | head -n 1)
-    fi
-    if [ -z "$APP_RS" ]; then
-        printf '%s\n' 'error: could not locate generated app.rs for symbol ordering' >&2
-        exit 1
-    fi
-    python3 "$REPO_ROOT/packaging/kindle/generate-symbol-order.py" \
-        --app-rs "$APP_RS" \
-        --map "$MAP_FILE" \
-        --output "$ORDER_FILE"
-    touch "$REPO_ROOT/src/main.rs"
-    RUSTFLAGS="$ORDERED_RUSTFLAGS" \
-        cargo zigbuild --locked --profile "$CARGO_PROFILE" --no-default-features --features "$WEREAD_KINDLE_FEATURES" --target "$TARGET"
-else
-    RUSTFLAGS=$(kindle_rustflags_neon "-C link-arg=-Wl,-T,$RODATA_BUCKETS_LD") \
-        cargo zigbuild --locked --profile "$CARGO_PROFILE" --no-default-features --features "$WEREAD_KINDLE_FEATURES" --target "$TARGET"
+    USE_SYMBOL_ORDERING=1
 fi
+PATH="$(dirname "$ZIG_BIN"):$PATH" \
+KINDLE_WORK_DIR="$REPO_ROOT" \
+KINDLE_TARGET="$TARGET" \
+KINDLE_APP_FEATURES="$WEREAD_KINDLE_FEATURES" \
+KINDLE_CARGO_PROFILE="$CARGO_PROFILE" \
+CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
+KINDLE_CARGO_OFFLINE="${KINDLE_CARGO_OFFLINE:-0}" \
+KINDLE_SYMBOL_ORDERING="$USE_SYMBOL_ORDERING" \
+KINDLE_ORDER_SCRIPT="$REPO_ROOT/packaging/kindle/generate-symbol-order.py" \
+KINDLE_RODATA_SCRIPT="$RODATA_BUCKETS_LD" \
+    sh "$REPO_ROOT/third_party/kindle-dev-kit/linker/build-ordered.sh" "$REPO_ROOT"
 # The existing Kindle X11 runtime stays in an independent glibc process.
 # The main application remains a static musl executable.
 if [ -r "$X11_HEADER_ROOT/X11/Xlib.h" ] && [ -r "$X11_HEADER_ROOT/X11/Xutil.h" ]; then

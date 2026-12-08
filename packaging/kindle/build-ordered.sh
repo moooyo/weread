@@ -28,7 +28,8 @@ zig cc -target arm-linux-gnueabihf.2.4 -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-a
     "${WORK_DIR}/packaging/kindle/native_query.c" \
     "${WORK_DIR}/third_party/kindle-dev-kit/c/dbus_lipc/kindle_dbus.c" \
     "${WORK_DIR}/third_party/kindle-dev-kit/c/native_query/kindle_native_query.c" \
-    "${WORK_DIR}/third_party/kindle-dev-kit/c/native_query/kindle_evdev_probe.c" -ldl \
+    "${WORK_DIR}/third_party/kindle-dev-kit/c/native_query/kindle_evdev_probe.c" \
+    "${WORK_DIR}/third_party/kindle-dev-kit/c/native_query/kindle_startup_snapshot.c" -ldl \
     -o "${WORK_DIR}/target/${TARGET}/release/weread-native-query"
 zig cc -target arm-linux-musleabihf -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-abi=hard \
     -static -Os -std=c11 -Wall -Wextra -Werror -pthread -s \
@@ -40,6 +41,8 @@ zig cc -target arm-linux-musleabihf -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-abi=
     "${WORK_DIR}/packaging/kindle/weread_supervisor.c" \
     "${WORK_DIR}/third_party/kindle-dev-kit/c/hot_pages/kindle_hot_pages.c" \
     "${WORK_DIR}/third_party/kindle-dev-kit/c/launcher/kindle_launcher.c" \
+    "${WORK_DIR}/third_party/kindle-dev-kit/c/launcher/kindle_supervisor.c" \
+    "${WORK_DIR}/third_party/kindle-dev-kit/c/launcher/kindle_supervisor_runner.c" \
     "${WORK_DIR}/third_party/kindle-dev-kit/c/launcher/kindle_display_ctl.c" \
     "${WORK_DIR}/third_party/kindle-dev-kit/c/launcher/kindle_cover_sleep.c" \
     "${WORK_DIR}/third_party/kindle-dev-kit/c/dbus_lipc/kindle_dbus.c" \
