@@ -1,15 +1,20 @@
 //! Trusted-origin cookie rotation and bounded recovery for read-only requests.
 use super::client::{
-    cookie_header, merge_response_cookies, network_error, response_json,
-    response_text_limited_observed, success, validate_api,
+    cookie_header, merge_response_cookies, network_error, response_json, success, validate_api,
 };
+#[cfg(not(test))]
+use super::client::response_text_limited;
+#[cfg(test)]
+use super::client::response_text_limited_observed;
 use super::login::auth_budget::{AuthSessionView, CookieValue};
 use super::reader_admission::DownloadReaderContext;
 use super::{AuthSession, Result, SourceError, WeReadClient};
+#[cfg(test)]
 use crate::download_diagnostics::{DownloadDiagnostics, ResponsePhase};
 use reqwest::{Method, Request, RequestBuilder, Response, StatusCode, Url, header::HeaderMap};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+#[cfg(test)]
 use std::sync::Arc;
 
 /// One recovery opportunity shared by all requests making up a logical read.
@@ -18,6 +23,7 @@ pub(super) struct WebReadAuth {
     pub(super) restart_reader: bool,
     pub(super) recovery_failed: bool,
     pub(super) response_limit: Option<usize>,
+    #[cfg(test)]
     pub(super) download_diagnostics: Option<Arc<DownloadDiagnostics>>,
     pub(super) download_reader: Option<DownloadReaderContext>,
 }
@@ -29,6 +35,7 @@ impl Default for WebReadAuth {
             restart_reader: false,
             recovery_failed: false,
             response_limit: None,
+            #[cfg(test)]
             download_diagnostics: None,
             download_reader: None,
         }
@@ -153,12 +160,14 @@ impl WeReadClient {
                 &first,
                 &sent,
                 auth.response_limit,
+                #[cfg(test)]
                 auth.download_diagnostics.as_ref(),
             ),
             self.web_text_attempt(
                 &second,
                 &sent,
                 auth.response_limit,
+                #[cfg(test)]
                 auth.download_diagnostics.as_ref(),
             ),
         );
@@ -189,10 +198,13 @@ impl WeReadClient {
         request: &Request,
         sent: &AuthSession,
         response_limit: Option<usize>,
-        diagnostics: Option<&Arc<DownloadDiagnostics>>,
+        #[cfg(test)] diagnostics: Option<&Arc<DownloadDiagnostics>>,
     ) -> WebTextAttempt {
+        #[cfg(test)]
         let phase = chapter_response_phase(request.url().path());
+        #[cfg(test)]
         let diagnostics = phase.and(diagnostics);
+        #[cfg(test)]
         let http_read = diagnostics.map(|diagnostics| diagnostics.http_read());
         let response = match self.execute_web(request, sent).await {
             Ok(response) => response,
@@ -205,8 +217,12 @@ impl WeReadClient {
         };
         let status = response.status();
         let headers = response.headers().clone();
+        #[cfg(test)]
         let text =
             response_text_limited_observed(response, response_limit, diagnostics, phase).await;
+        #[cfg(not(test))]
+        let text = response_text_limited(response, response_limit).await;
+        #[cfg(test)]
         drop(http_read);
         let result = text.and_then(parse_web_text);
         if let Err(SourceError::Api(_)) = &result {
@@ -286,14 +302,21 @@ impl WeReadClient {
         }
         let (mut sent, mut renewal_generation) = self.web_session_snapshot().await;
         loop {
+            #[cfg(test)]
             let phase = chapter_response_phase(template.url().path());
+            #[cfg(test)]
             let diagnostics = phase.and(auth.download_diagnostics.as_ref());
+            #[cfg(test)]
             let http_read = diagnostics.map(|diagnostics| diagnostics.http_read());
             let response = self.execute_web(&template, &sent).await?;
             let status = response.status();
             let headers = response.headers().clone();
+            #[cfg(test)]
             let text =
                 response_text_limited_observed(response, response_limit, diagnostics, phase).await;
+            #[cfg(not(test))]
+            let text = response_text_limited(response, response_limit).await;
+            #[cfg(test)]
             drop(http_read);
             // Only transport admission selects adaptive Reader acquisition.
             // Parser, Cookie and renewal budget errors retain their own cause.
@@ -624,6 +647,7 @@ fn same_web_credentials(left: &AuthSession, right: &AuthSession) -> bool {
             .all(|name| left.cookies.get(*name) == right.cookies.get(*name))
 }
 
+#[cfg(test)]
 fn chapter_response_phase(path: &str) -> Option<ResponsePhase> {
     if path.starts_with("/web/reader/") {
         Some(ResponsePhase::Reader)

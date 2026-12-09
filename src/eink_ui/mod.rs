@@ -311,6 +311,9 @@ pub enum Action {
     BackendCoverMissing {
         book_id: String,
     },
+    BackendLocalImportDone {
+        imported_count: usize,
+    },
     BackendError {
         message: String,
     },
@@ -424,9 +427,11 @@ impl WereadEinkApp {
         preferences::sync_startup_dark_mode_hint(&config.data_dir, preferences.dark_mode);
 
         let theme = ThemeMetrics::for_profile(config.profile, preferences.dark_mode);
-        let caps = LightCapabilities::from_profile(config.profile.name());
+        let caps = LightCapabilities::from_profile(config.profile.id());
         let mut frontlight = FrontlightControl::new(caps);
-        frontlight.set_brightness(10);
+        if caps.brightness {
+            frontlight.set_brightness(10);
+        }
         if caps.warmth {
             frontlight.set_warmth(6);
         }
@@ -1590,25 +1595,12 @@ fn load_bounded_annotations(store: &Store, book_id: &str, max_rows: usize) -> Ve
 }
 
 fn load_bounded_bookmarks(store: &Store, book_id: &str, max_rows: usize) -> Vec<Bookmark> {
-    let Ok(page) = store.bookmark_geometry_page(book_id, 0, max_rows) else {
-        return Vec::new();
-    };
-    let mut headers = Vec::new();
-    for geom in &page.geometries {
-        if let Ok(Some(hdr)) = store.bookmark_header_for_geometry(book_id, geom) {
-            headers.push(hdr);
-        }
-    }
-    let mut out = Vec::new();
-    for chunk in headers.chunks(16) {
-        if let Ok(records) = store.bookmark_records(book_id, chunk) {
-            out.extend(records);
-        }
-    }
-    out
+    store
+        .list_book_bookmarks(book_id, max_rows)
+        .unwrap_or_default()
 }
 
-fn scan_import_candidates(imports_dir: &Path) -> Vec<PathBuf> {
+pub(super) fn scan_import_candidates(imports_dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(imports_dir) else {
         return Vec::new();
     };
@@ -2171,13 +2163,17 @@ impl EinkApp for WereadEinkApp {
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }
             Action::ImportLocalFiles => {
-                let count = self.import_local_files();
-                self.toast = Some(if count > 0 {
-                    i18n::format("imported_count", &[("count", count.to_string())])
+                if self.backend.has_proxy() {
+                    self.backend.import_local_files();
                 } else {
-                    i18n::text("import_none")
-                });
-                ctx.request_refresh(RefreshIntent::UiNormal);
+                    let count = self.import_local_files();
+                    self.toast = Some(if count > 0 {
+                        i18n::format("imported_count", &[("count", count.to_string())])
+                    } else {
+                        i18n::text("import_none")
+                    });
+                    ctx.request_refresh(RefreshIntent::UiNormal);
+                }
             }
             Action::ClearToast => {
                 self.toast = None;
@@ -2374,6 +2370,16 @@ impl EinkApp for WereadEinkApp {
             Action::BackendCoverMissing { book_id } => {
                 self.covers.mark_missing(book_id);
             }
+            Action::BackendLocalImportDone { imported_count } => {
+                self.reload_library();
+                self.reload_auxiliary_data();
+                self.toast = Some(if imported_count > 0 {
+                    i18n::format("imported_count", &[("count", imported_count.to_string())])
+                } else {
+                    i18n::text("import_none")
+                });
+                ctx.request_refresh(RefreshIntent::UiNormal);
+            }
             Action::BackendError { message } => {
                 self.toast = Some(message);
                 ctx.request_refresh(RefreshIntent::UiNormal);
@@ -2499,10 +2505,8 @@ mod tests {
             initial_screen: Screen::Library,
         };
         let (app, fonts, theme) = WereadEinkApp::open(cfg, load_real_fonts).unwrap();
-        let backend = match profile {
-            DeviceProfile::Scribe => HeadlessBackend::new_ksc(),
-            _ => HeadlessBackend::new_kpw6(),
-        };
+        let backend =
+            HeadlessBackend::new_for_profile(profile, kindle_eink_ui::Rotation::Deg0, false);
         let rt = EinkRuntime::new(app, backend, theme).with_fonts(fonts);
         (dir, rt)
     }
@@ -3657,5 +3661,82 @@ mod tests {
 
             rt.backend().assert_du_updates_strictly_binary();
         }
+    }
+
+    #[test]
+    fn scribe3_no_frontlight_disables_brightness_and_uses_scribe3_headless_geometry() {
+        let (_dir, rt) = make_runtime(DeviceProfile::Scribe3NoFrontlight, false);
+        let caps = rt.app().frontlight.capabilities();
+        assert!(
+            !caps.brightness,
+            "Scribe3NoFrontlight must report caps.brightness == false"
+        );
+        assert!(
+            !caps.warmth,
+            "Scribe3NoFrontlight must report caps.warmth == false"
+        );
+        assert_eq!(
+            rt.backend().profile(),
+            DeviceProfile::Scribe3NoFrontlight
+        );
+        assert_eq!(rt.backend().geometry().canvas_size(), (1980, 2640));
+
+        let (_dir_scribe, rt_scribe) = make_runtime(DeviceProfile::Scribe, false);
+        let scribe_caps = rt_scribe.app().frontlight.capabilities();
+        assert!(scribe_caps.brightness);
+        assert!(scribe_caps.warmth);
+    }
+
+    #[test]
+    fn batched_bookmarks_query_orders_bounds_and_isolates_by_book() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("library.sqlite")).unwrap();
+        for book_id in ["book-1", "book-2"] {
+            store
+                .upsert_book(&crate::domain::Book {
+                    id: book_id.to_owned(),
+                    title: format!("Title {book_id}"),
+                    author: "Author".to_owned(),
+                    category: String::new(),
+                    intro: String::new(),
+                    cover_url: String::new(),
+                    source: "local".to_owned(),
+                    progress: 0.0,
+                    total_chapters: 3,
+                    cached_chapters: 0,
+                    updated: false,
+                    finished: false,
+                    on_shelf: true,
+                })
+                .unwrap();
+        }
+        for (id, book_id, chapter_index, char_offset, label) in [
+            ("bm-b1-ch2", "book-1", 2, 10, "Ch 2"),
+            ("bm-b1-ch0-late", "book-1", 0, 120, "Ch 0 late"),
+            ("bm-b1-ch0-early", "book-1", 0, 15, "Ch 0 early"),
+            ("bm-b2-ch0", "book-2", 0, 5, "Other book"),
+        ] {
+            store
+                .save_bookmark(&Bookmark {
+                    id: id.to_owned(),
+                    book_id: book_id.to_owned(),
+                    chapter_index,
+                    char_offset,
+                    label: label.to_owned(),
+                    created_at: 1_700_000_000,
+                })
+                .unwrap();
+        }
+
+        let ordered = load_bounded_bookmarks(&store, "book-1", 64);
+        let ids: Vec<&str> = ordered.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, vec!["bm-b1-ch0-early", "bm-b1-ch0-late", "bm-b1-ch2"]);
+
+        let capped = load_bounded_bookmarks(&store, "book-1", 2);
+        assert_eq!(capped.len(), 2);
+        assert_eq!(capped[0].id, "bm-b1-ch0-early");
+        assert_eq!(capped[1].id, "bm-b1-ch0-late");
+
+        assert!(load_bounded_bookmarks(&store, "book-1", 0).is_empty());
     }
 }

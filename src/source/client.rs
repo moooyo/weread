@@ -8,6 +8,7 @@ use super::protocol::{
 use super::reader_admission::{DownloadReaderContext, ReaderTier};
 use super::web_session::{WebReadAuth, web_session_changed};
 use super::*;
+#[cfg(test)]
 use crate::download_diagnostics::{DownloadDiagnostics, ResponsePhase};
 use reqwest::{Client, ClientBuilder, Method, RequestBuilder, Response};
 use serde_json::{Value, json};
@@ -832,6 +833,7 @@ pub struct ChapterReadHints {
     scope: Option<ChapterHintScope>,
     confirmed_text: bool,
     serial_epub: Arc<AtomicBool>,
+    #[cfg(test)]
     download_diagnostics: Option<Arc<DownloadDiagnostics>>,
     download_reader: Option<DownloadReaderContext>,
 }
@@ -844,6 +846,7 @@ struct ChapterHintScope {
 }
 
 impl ChapterReadHints {
+    #[cfg(test)]
     pub(crate) fn set_download_diagnostics(&mut self, diagnostics: Arc<DownloadDiagnostics>) {
         self.download_diagnostics = Some(diagnostics);
     }
@@ -883,10 +886,14 @@ impl ChapterReadHints {
                 && scope.book_id == book_id
         });
         if !same_scope {
+            #[cfg(test)]
             let download_diagnostics = self.download_diagnostics.take();
             let download_reader = self.download_reader.take();
             *self = Self::default();
-            self.download_diagnostics = download_diagnostics;
+            #[cfg(test)]
+            {
+                self.download_diagnostics = download_diagnostics;
+            }
             if let Some(context) = download_reader {
                 self.set_download_reader_gate(context.admission);
             }
@@ -1212,6 +1219,7 @@ impl WeReadClient {
                 }
                 result => result?,
             };
+            #[cfg(test)]
             if let Some(diagnostics) = &auth.download_diagnostics {
                 diagnostics.reader_response(html.len());
             }
@@ -1225,6 +1233,7 @@ impl WeReadClient {
             } else {
                 Some(current.user_vid.as_str())
             };
+            #[cfg(test)]
             let response_bytes = html.len();
             let session = if let Some(reservation) = reservation {
                 let book_id = book_id.to_owned();
@@ -1253,6 +1262,7 @@ impl WeReadClient {
                     now_seconds(),
                 )
             };
+            #[cfg(test)]
             if matches!(&session, Err(SourceError::ResponseTooLarge)) {
                 if let Some(diagnostics) = &auth.download_diagnostics {
                     diagnostics.source_budget_exceeded(ResponsePhase::Reader, response_bytes);
@@ -1379,7 +1389,10 @@ impl WeReadClient {
         let mut retries = 0u64;
         let mut auth = WebReadAuth::default();
         auth.response_limit = response_limit;
-        auth.download_diagnostics = hints.download_diagnostics.clone();
+        #[cfg(test)]
+        {
+            auth.download_diagnostics = hints.download_diagnostics.clone();
+        }
         auth.download_reader = hints.download_reader.clone();
         let mut access_refreshed = false;
         loop {
@@ -1424,6 +1437,7 @@ impl WeReadClient {
                     if response_limit.is_some()
                         && retained_bytes.is_none_or(|bytes| bytes > MAX_PREFETCH_CONTENT_BYTES)
                     {
+                        #[cfg(test)]
                         if let Some(diagnostics) = &auth.download_diagnostics {
                             diagnostics.budget_exceeded(
                                 ResponsePhase::Result,
@@ -1614,6 +1628,7 @@ impl WeReadClient {
             return Err(SourceError::InvalidResponse("empty_chapter"));
         }
         let html = super::content::paragraph_html_checked(&plain_text);
+        #[cfg(test)]
         if matches!(&html, Err(SourceError::ResponseTooLarge)) {
             if let Some(diagnostics) = &auth.download_diagnostics {
                 diagnostics.source_budget_exceeded(ResponsePhase::Result, plain_text.len());
@@ -2350,6 +2365,7 @@ pub(super) async fn response_text_limited(
         .map_err(|_| SourceError::InvalidResponse("utf8"))
 }
 
+#[cfg(test)]
 pub(super) async fn response_text_limited_observed(
     response: Response,
     limit: Option<usize>,

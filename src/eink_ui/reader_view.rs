@@ -939,7 +939,7 @@ impl ReaderState {
     /// rich spans, and inline illustration slots for the active page.
     pub fn build_page_scene(&self) -> Option<PageScene> {
         let page = self.current_page()?;
-        let inline_images = self.inline_images_for_current_page_vec();
+        let inline_images = self.inline_images_for_current_page();
         let comp = CompositePageScene::new(
             page,
             Arc::clone(&self.source),
@@ -982,6 +982,9 @@ impl ReaderState {
 
     /// Inline image slots anchored to the current page (as `Arc<[InlineImageSlot]>`).
     pub fn inline_images_for_current_page(&self) -> Arc<[InlineImageSlot]> {
+        if self.inline_images.is_empty() {
+            return Arc::from([]);
+        }
         Arc::from(self.inline_images_for_current_page_vec())
     }
 

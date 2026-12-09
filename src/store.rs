@@ -4504,6 +4504,35 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// Fetch up to `max_rows` bookmarks for a single book in one bounded SQL
+    /// query ordered by `(chapter_index, char_offset, rowid)` (eliminates N+1
+    /// geometry/header/record queries on the UI thread).
+    pub fn list_book_bookmarks(&self, book_id: &str, max_rows: usize) -> Result<Vec<Bookmark>> {
+        bookmark_input_id(book_id)?;
+        let limit = max_rows.min(1024) as i64;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut statement = self.connection.prepare(
+            "SELECT id, book_id, chapter_index, char_offset, label, created_at
+             FROM bookmarks
+             WHERE book_id = ?1
+             ORDER BY chapter_index, char_offset, rowid
+             LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![book_id, limit], |row| {
+            Ok(Bookmark {
+                id: row.get(0)?,
+                book_id: row.get(1)?,
+                chapter_index: row.get(2)?,
+                char_offset: row.get(3)?,
+                label: row.get(4)?,
+                created_at: row.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub fn bookmark_count(&self, book: &str) -> Result<u64> {
         bookmark_input_id(book)?;
         Ok(u64::try_from(self.connection.query_row(

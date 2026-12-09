@@ -12,7 +12,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use kindle_bench::{ContinuousTurnOutcome, TurnCacheStatus, measure_continuous_turns};
 use kindle_eink_ui::{
-    DisplayBackend, EinkRuntime, HeadlessBackend, PreviewConfig, RefreshIntent,
+    DisplayBackend, EinkRuntime, HeadlessBackend, PreviewConfig, RefreshIntent, Rotation,
     serve_preview_with_event_loop,
 };
 use kindle_hw::profile::DeviceProfile;
@@ -508,7 +508,7 @@ fn run_kindle_mode(t0: Instant, args: &CliArgs, config: EinkAppConfig) -> Result
             FrontlightControl::with_worker(caps, Arc::new(sysfs_backend))
                 .unwrap_or_else(|_| FrontlightControl::new(caps))
         }
-        None => FrontlightControl::new(LightCapabilities::from_profile(detected_profile.name())),
+        None => FrontlightControl::new(LightCapabilities::from_profile(detected_profile.id())),
     };
 
     let mut last_ink_key: Option<AnnotationPageKey> = None;
@@ -669,12 +669,7 @@ fn run_headless_mode(t0: Instant, args: &CliArgs, config: EinkAppConfig) -> Resu
     let (mut app, fonts, theme) = WereadEinkApp::open(config, true)?;
     apply_aux_subtab(&mut app, &args.screen);
 
-    let backend = match profile {
-        DeviceProfile::Scribe | DeviceProfile::Scribe2 | DeviceProfile::Scribe3 => {
-            HeadlessBackend::new_ksc()
-        }
-        _ => HeadlessBackend::new_kpw6(),
-    };
+    let backend = HeadlessBackend::new_for_profile(profile, Rotation::Deg0, false);
     let policy = app.refresh_policy_config();
     let mut rt = EinkRuntime::new(app, backend, theme)
         .with_fonts(fonts)

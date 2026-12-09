@@ -53,7 +53,7 @@ ldflags = ["-ldl"]
 
 [launcher]
 cpu = "cortex_a7"
-cflags = ["-Os", "-s", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"]
+cflags = ["-Os", "-s", "-fstack-protector-strong", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"]
 
 [launcher.defines]
 APP_DEFAULT_PROFILE = "scribe"

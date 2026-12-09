@@ -9,10 +9,11 @@
 //! via `tokio::task::AbortHandle`, and pushes completion [`Action`] events back
 //! into `EventLoopCore` via `kindle_eink_ui::AppProxy` (zero polling).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -25,16 +26,17 @@ use tokio::task::AbortHandle;
 use crate::domain::{
     Annotation, Book, BookMetadata, Chapter, ContentStatus, ReadingSession,
 };
+use crate::importer;
 use crate::jobs::LazyTokioRuntime;
 use crate::session::SessionFile;
 use crate::source::{
     AuthSession, ChapterReadHints, LoginFlow, QrLoginState,
-    ReadingPosition as SourceReadingPosition, RemoteBook, RemoteChapter, SourceError,
-    StatisticsPeriod, WeReadClient,
+    ReadingPosition as SourceReadingPosition, RemoteBook, RemoteChapter, RemoteReview,
+    RemoteUnderline, SourceError, StatisticsPeriod, WeReadClient,
 };
 use crate::store::Store;
 
-use super::Action;
+use super::{Action, scan_import_candidates};
 use super::covers::{
     decode_gray_image_off_thread, load_cached_cover_off_thread, prepare_and_cache_cover_off_thread,
 };
@@ -44,6 +46,8 @@ const MAX_COVER_DOWNLOAD_BYTES: usize = 2 * 1024 * 1024;
 const MAX_INLINE_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_INLINE_IMAGES_PER_CHAPTER: usize = 12;
 const MAX_CACHED_BOOK_HINTS: usize = 32;
+const MAX_SOCIAL_UNDERLINES: usize = 64;
+const MAX_THOUGHT_RANGES: usize = 30;
 const LOGIN_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_LOGIN_POLL_ATTEMPTS: usize = 150;
 
@@ -203,6 +207,151 @@ fn parse_underline_range(range: &str, fallback_idx: usize) -> (u32, u32) {
     (start, start.saturating_add(1))
 }
 
+fn select_thought_ranges(underlines: &[RemoteUnderline]) -> Vec<String> {
+    underlines
+        .iter()
+        .take(MAX_SOCIAL_UNDERLINES)
+        .filter(|u| !u.text.trim().is_empty() && u.thoughts > 0 && !u.range.is_empty())
+        .map(|u| u.range.clone())
+        .take(MAX_THOUGHT_RANGES)
+        .collect()
+}
+
+fn build_cloud_annotations(
+    book_id: &str,
+    chapter_index: u32,
+    underlines: &[RemoteUnderline],
+    thoughts: &[RemoteReview],
+    now: i64,
+) -> Vec<Annotation> {
+    let mut annotations: Vec<Annotation> = Vec::new();
+    let mut thought_cursor = 0usize;
+    for (idx, ul) in underlines.iter().take(MAX_SOCIAL_UNDERLINES).enumerate() {
+        if ul.text.trim().is_empty() {
+            continue;
+        }
+        let (start, end) = parse_underline_range(&ul.range, idx);
+        let safe_range: String = ul
+            .range
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(32)
+            .collect();
+        let id = format!("cloud-ul-{book_id}-{chapter_index}-{safe_range}-{idx}");
+        let note = if ul.thoughts > 0
+            && !ul.range.is_empty()
+            && thought_cursor < MAX_THOUGHT_RANGES
+        {
+            let text = thoughts
+                .get(thought_cursor)
+                .map(|t| t.text.clone())
+                .unwrap_or_default();
+            thought_cursor += 1;
+            text
+        } else {
+            String::new()
+        };
+        annotations.push(Annotation {
+            id,
+            book_id: book_id.to_owned(),
+            chapter_index,
+            start,
+            end,
+            quote: ul.text.clone(),
+            note,
+            created_at: now,
+        });
+    }
+    annotations
+}
+
+/// Token-tagged in-flight request deduplication tracker whose [`InflightGuard`]
+/// always releases its key on drop (normal completion, early return, panic, or
+/// Tokio task abort) without ever removing a newer request's entry for the same
+/// key after [`Self::clear`].
+struct InflightTracker<K: Eq + Hash + Clone> {
+    entries: Mutex<HashMap<K, u64>>,
+    next_token: AtomicU64,
+}
+
+impl<K: Eq + Hash + Clone> InflightTracker<K> {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            entries: Mutex::new(HashMap::new()),
+            next_token: AtomicU64::new(1),
+        })
+    }
+
+    fn try_acquire(self: &Arc<Self>, key: K) -> Option<InflightGuard<K>> {
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.contains_key(&key) {
+            return None;
+        }
+        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
+        guard.insert(key.clone(), token);
+        Some(InflightGuard {
+            tracker: Arc::clone(self),
+            key: Some(key),
+            token,
+        })
+    }
+
+    fn clear(&self) {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    #[cfg(test)]
+    fn contains(&self, key: &K) -> bool {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(key)
+    }
+}
+
+struct InflightGuard<K: Eq + Hash + Clone> {
+    tracker: Arc<InflightTracker<K>>,
+    key: Option<K>,
+    token: u64,
+}
+
+impl<K: Eq + Hash + Clone> Drop for InflightGuard<K> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            let mut entries = self
+                .tracker
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if entries.get(&key) == Some(&self.token) {
+                entries.remove(&key);
+            }
+        }
+    }
+}
+
+struct AtomicFlagGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for AtomicFlagGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
+}
+
 fn replace_abort_slot(slot: &Mutex<Option<AbortHandle>>, next: Option<AbortHandle>) {
     let mut guard = slot
         .lock()
@@ -227,9 +376,10 @@ struct SharedBackend {
     login_generation: AtomicU64,
     image_generation: AtomicU64,
     chapter_hints: Mutex<HashMap<String, ChapterReadHints>>,
-    inflight_covers: Mutex<HashSet<String>>,
-    inflight_chapters: Mutex<HashSet<(String, u32)>>,
-    inflight_inline_images: Mutex<HashSet<(String, u32, String)>>,
+    inflight_covers: Arc<InflightTracker<String>>,
+    inflight_chapters: Arc<InflightTracker<(String, u32)>>,
+    inflight_inline_images: Arc<InflightTracker<(String, u32, String)>>,
+    inflight_local_import: Arc<AtomicBool>,
     qr_abort: Mutex<Option<AbortHandle>>,
     search_abort: Mutex<Option<AbortHandle>>,
     detail_abort: Mutex<Option<AbortHandle>>,
@@ -420,9 +570,10 @@ impl BackendWorker {
                 login_generation: AtomicU64::new(0),
                 image_generation: AtomicU64::new(1),
                 chapter_hints: Mutex::new(HashMap::new()),
-                inflight_covers: Mutex::new(HashSet::new()),
-                inflight_chapters: Mutex::new(HashSet::new()),
-                inflight_inline_images: Mutex::new(HashSet::new()),
+                inflight_covers: InflightTracker::new(),
+                inflight_chapters: InflightTracker::new(),
+                inflight_inline_images: InflightTracker::new(),
+                inflight_local_import: Arc::new(AtomicBool::new(false)),
                 qr_abort: Mutex::new(None),
                 search_abort: Mutex::new(None),
                 detail_abort: Mutex::new(None),
@@ -485,6 +636,16 @@ impl BackendWorker {
             .is_some_and(AuthSession::has_api_key)
     }
 
+    /// Return `true` when an `AppProxy` has been attached so background jobs
+    /// can wake `EventLoopCore` asynchronously.
+    pub fn has_proxy(&self) -> bool {
+        self.inner
+            .proxy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
     /// Return `true` if the worker was started in offline mode.
     pub fn is_offline(&self) -> bool {
         self.inner.offline
@@ -496,11 +657,7 @@ impl BackendWorker {
         replace_abort_slot(&self.inner.detail_abort, None);
         replace_abort_slot(&self.inner.chapter_abort, None);
         replace_abort_slot(&self.inner.social_abort, None);
-        self.inner
-            .inflight_chapters
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        self.inner.inflight_chapters.clear();
     }
 
     /// Cancel any active QR login exchange.
@@ -534,11 +691,7 @@ impl BackendWorker {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
-        self.inner
-            .inflight_inline_images
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        self.inner.inflight_inline_images.clear();
         SessionFile::new(&self.inner.data_dir).clear()
     }
 
@@ -878,26 +1031,19 @@ impl BackendWorker {
         {
             return;
         }
-        {
-            let mut inflight = self
-                .inner
-                .inflight_chapters
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !inflight.insert((book_id.clone(), chapter_index)) {
-                return;
-            }
-        }
+        let Some(inflight_guard) = self
+            .inner
+            .inflight_chapters
+            .try_acquire((book_id.clone(), chapter_index))
+        else {
+            return;
+        };
         let Ok(handle) = self.inner.runtime.handle() else {
-            self.inner
-                .inflight_chapters
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&(book_id, chapter_index));
             return;
         };
         let shared = Arc::clone(&self.inner);
         let join = handle.spawn(async move {
+            let inflight_guard = inflight_guard;
             let mut hints = shared.get_book_hints(&book_id);
             let result = async {
                 let client = shared.authenticated_client()?;
@@ -910,11 +1056,6 @@ impl BackendWorker {
             .await;
 
             shared.save_book_hints(&book_id, hints);
-            shared
-                .inflight_chapters
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&(book_id.clone(), chapter_index));
 
             match result {
                 Ok(content) => {
@@ -939,12 +1080,14 @@ impl BackendWorker {
                         })
                         .await;
                     }
+                    drop(inflight_guard);
                     shared.emit(Action::BackendChapterReady {
                         book_id,
                         chapter_index,
                     });
                 }
                 Err(err) => {
+                    drop(inflight_guard);
                     shared.emit(Action::BackendError {
                         message: format_source_error(&err),
                     });
@@ -978,20 +1121,14 @@ impl BackendWorker {
                 continue;
             }
             let key = (book_id.clone(), chapter_index, anchor.image_id.clone());
-            {
-                let mut inflight = self
-                    .inner
-                    .inflight_inline_images
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if !inflight.insert(key.clone()) {
-                    continue;
-                }
-            }
+            let Some(inflight_guard) = self.inner.inflight_inline_images.try_acquire(key) else {
+                continue;
+            };
             let shared = Arc::clone(&self.inner);
             let bid = book_id.clone();
             let referer_clone = referer.clone();
             handle.spawn(async move {
+                let inflight_guard = inflight_guard;
                 let fetched = async {
                     let client = shared.authenticated_client()?;
                     client
@@ -999,12 +1136,6 @@ impl BackendWorker {
                         .await
                 }
                 .await;
-
-                shared
-                    .inflight_inline_images
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&key);
 
                 let Ok(bytes) = fetched else {
                     return;
@@ -1020,6 +1151,7 @@ impl BackendWorker {
                 })
                 .await
                 {
+                    drop(inflight_guard);
                     shared.emit(Action::BackendInlineImageReady {
                         book_id: bid,
                         chapter_index,
@@ -1106,12 +1238,7 @@ impl BackendWorker {
             let Ok(underlines) = client.underlines(&book_id, &chapter_uid).await else {
                 return;
             };
-            let ranges: Vec<String> = underlines
-                .iter()
-                .filter(|u| u.thoughts > 0 && !u.range.is_empty())
-                .map(|u| u.range.clone())
-                .take(30)
-                .collect();
+            let ranges = select_thought_ranges(&underlines);
             let thoughts = if ranges.is_empty() {
                 Vec::new()
             } else {
@@ -1123,34 +1250,8 @@ impl BackendWorker {
             shared.persist_updated_session(&client);
 
             let now = Utc::now().timestamp();
-            let mut annotations: Vec<Annotation> = Vec::new();
-            for (idx, ul) in underlines.iter().take(64).enumerate() {
-                if ul.text.trim().is_empty() {
-                    continue;
-                }
-                let (start, end) = parse_underline_range(&ul.range, idx);
-                let safe_range: String = ul
-                    .range
-                    .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
-                    .take(32)
-                    .collect();
-                let id = format!("cloud-ul-{book_id}-{chapter_index}-{safe_range}-{idx}");
-                let note = thoughts
-                    .get(idx)
-                    .map(|t| t.text.clone())
-                    .unwrap_or_default();
-                annotations.push(Annotation {
-                    id,
-                    book_id: book_id.clone(),
-                    chapter_index,
-                    start,
-                    end,
-                    quote: ul.text.clone(),
-                    note,
-                    created_at: now,
-                });
-            }
+            let annotations =
+                build_cloud_annotations(&book_id, chapter_index, &underlines, &thoughts, now);
             let count = annotations.len();
             if count > 0 {
                 let _ = shared
@@ -1279,26 +1380,15 @@ impl BackendWorker {
     /// Load a cached cover from disk (`FileCache` / local path) or download,
     /// decode, resize, and persist as `WRG8` completely off the UI thread.
     pub fn load_or_fetch_cover(&self, book_id: String, cover_url: String) {
-        {
-            let mut inflight = self
-                .inner
-                .inflight_covers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !inflight.insert(book_id.clone()) {
-                return;
-            }
-        }
+        let Some(inflight_guard) = self.inner.inflight_covers.try_acquire(book_id.clone()) else {
+            return;
+        };
         let Ok(handle) = self.inner.runtime.handle() else {
-            self.inner
-                .inflight_covers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&book_id);
             return;
         };
         let shared = Arc::clone(&self.inner);
         handle.spawn(async move {
+            let inflight_guard = inflight_guard;
             let covers_dir = shared.data_dir.join("covers");
             let bid_disk = book_id.clone();
             let url_disk = cover_url.clone();
@@ -1311,11 +1401,7 @@ impl BackendWorker {
             .flatten();
 
             if let Some(image) = from_disk {
-                shared
-                    .inflight_covers
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&book_id);
+                drop(inflight_guard);
                 shared.emit(Action::BackendCoverReady { book_id, image });
                 return;
             }
@@ -1348,11 +1434,7 @@ impl BackendWorker {
                 None
             };
 
-            shared
-                .inflight_covers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&book_id);
+            drop(inflight_guard);
 
             if let Some(image) = prepared {
                 shared.emit(Action::BackendCoverReady { book_id, image });
@@ -1365,5 +1447,255 @@ impl BackendWorker {
     /// Alias kept for direct remote cover fetches (runs decode + WRG8 off UI thread).
     pub fn fetch_cover(&self, book_id: String, cover_url: String) {
         self.load_or_fetch_cover(book_id, cover_url);
+    }
+
+    /// Scan and import local `.epub` / `.txt` files from `<data_dir>/imports`
+    /// completely off the UI thread, persisting into `BackendDb` and emitting
+    /// [`Action::BackendLocalImportDone`].
+    pub fn import_local_files(&self) {
+        if self
+            .inner
+            .inflight_local_import
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let guard = AtomicFlagGuard {
+            flag: Arc::clone(&self.inner.inflight_local_import),
+        };
+        let Ok(handle) = self.inner.runtime.handle() else {
+            return;
+        };
+        let shared = Arc::clone(&self.inner);
+        handle.spawn(async move {
+            let _flag_guard = guard;
+            let imports_dir = shared.data_dir.join("imports");
+            let parsed = tokio::task::spawn_blocking(move || {
+                let candidates = scan_import_candidates(&imports_dir);
+                let mut imported = Vec::new();
+                for path in candidates {
+                    if let Ok(book) = importer::import_file(&path) {
+                        imported.push(book);
+                    }
+                }
+                imported
+            })
+            .await
+            .unwrap_or_default();
+
+            let imported_count = if parsed.is_empty() {
+                0
+            } else {
+                shared
+                    .db
+                    .run(move |store| {
+                        let mut count = 0usize;
+                        for item in parsed {
+                            if store.upsert_book(&item.book).is_ok() {
+                                let _ = store.replace_catalog(&item.book.id, &item.chapters);
+                                count += 1;
+                            }
+                        }
+                        count
+                    })
+                    .await
+                    .unwrap_or(0)
+            };
+
+            drop(_flag_guard);
+            shared.emit(Action::BackendLocalImportDone { imported_count });
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn aborting_inflight_chapter_releases_tracker_for_refetch() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("library.sqlite");
+        let _ = Store::open(&db_path).unwrap();
+        let worker = BackendWorker::new(dir.path().to_path_buf(), db_path, false, None);
+        let handle = worker.inner.runtime.handle().unwrap();
+
+        let key = ("book-abort-test".to_owned(), 7u32);
+        let guard = worker
+            .inner
+            .inflight_chapters
+            .try_acquire(key.clone())
+            .expect("first acquire must succeed");
+        assert!(worker.inner.inflight_chapters.contains(&key));
+        assert!(
+            worker
+                .inner
+                .inflight_chapters
+                .try_acquire(key.clone())
+                .is_none(),
+            "duplicate acquire while in-flight must be deduplicated"
+        );
+
+        let join = handle.spawn(async move {
+            let _inflight_guard = guard;
+            std::future::pending::<()>().await;
+        });
+        replace_abort_slot(&worker.inner.chapter_abort, Some(join.abort_handle()));
+
+        // Replacing the chapter abort slot (as a subsequent `fetch_chapter` does)
+        // must abort the first task and drop its RAII guard so the chapter key
+        // is immediately unlocked for a future fetch.
+        replace_abort_slot(&worker.inner.chapter_abort, None);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while worker.inner.inflight_chapters.contains(&key) {
+            assert!(
+                Instant::now() < deadline,
+                "aborted chapter task leaked inflight_chapters entry"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let reacquired = worker.inner.inflight_chapters.try_acquire(key.clone());
+        assert!(
+            reacquired.is_some(),
+            "same (book_id, chapter_index) must be fetchable again after abort"
+        );
+        drop(reacquired);
+        assert!(!worker.inner.inflight_chapters.contains(&key));
+    }
+
+    #[test]
+    fn inflight_guard_drop_after_clear_does_not_evict_newer_request() {
+        let tracker: Arc<InflightTracker<(String, u32)>> = InflightTracker::new();
+        let key = ("book-race".to_owned(), 3u32);
+        let stale_guard = tracker.try_acquire(key.clone()).unwrap();
+        tracker.clear();
+        let fresh_guard = tracker
+            .try_acquire(key.clone())
+            .expect("re-acquire after clear must succeed");
+        drop(stale_guard);
+        assert!(
+            tracker.contains(&key),
+            "dropping a stale guard after clear must not remove the fresh entry"
+        );
+        drop(fresh_guard);
+        assert!(!tracker.contains(&key));
+    }
+
+    #[test]
+    fn cloud_thought_attaches_to_underline_with_thoughts_not_preceding_zero_thought_underline() {
+        let underlines = vec![
+            RemoteUnderline {
+                range: "10-20".to_owned(),
+                text: "First highlight without thoughts".to_owned(),
+                count: 5,
+                thoughts: 0,
+            },
+            RemoteUnderline {
+                range: "30-45".to_owned(),
+                text: "Second highlight with reader thought".to_owned(),
+                count: 12,
+                thoughts: 2,
+            },
+        ];
+        let ranges = select_thought_ranges(&underlines);
+        assert_eq!(ranges, vec!["30-45".to_owned()]);
+
+        let thoughts = vec![RemoteReview {
+            id: "rev-1".to_owned(),
+            author: "Reader".to_owned(),
+            text: "Attached to second highlight".to_owned(),
+            likes: 3,
+            published_at: 1_700_000_000,
+            recommended: true,
+        }];
+
+        let annotations = build_cloud_annotations("book-1", 4, &underlines, &thoughts, 1_700_000_100);
+        assert_eq!(annotations.len(), 2);
+        assert_eq!(annotations[0].quote, "First highlight without thoughts");
+        assert!(
+            annotations[0].note.is_empty(),
+            "underline with thoughts == 0 must not receive a thought"
+        );
+        assert_eq!(annotations[1].quote, "Second highlight with reader thought");
+        assert_eq!(annotations[1].note, "Attached to second highlight");
+    }
+
+    #[test]
+    fn empty_text_underline_does_not_shift_thought_alignment() {
+        let underlines = vec![
+            RemoteUnderline {
+                range: "1-5".to_owned(),
+                text: "   ".to_owned(),
+                count: 1,
+                thoughts: 1,
+            },
+            RemoteUnderline {
+                range: "20-40".to_owned(),
+                text: "Actual quote".to_owned(),
+                count: 4,
+                thoughts: 1,
+            },
+        ];
+        let ranges = select_thought_ranges(&underlines);
+        assert_eq!(ranges, vec!["20-40".to_owned()]);
+
+        let thoughts = vec![RemoteReview {
+            id: "rev-2".to_owned(),
+            author: "Reader".to_owned(),
+            text: "Expected note".to_owned(),
+            likes: 1,
+            published_at: 1_700_000_000,
+            recommended: false,
+        }];
+        let annotations = build_cloud_annotations("book-2", 0, &underlines, &thoughts, 1_700_000_200);
+        assert_eq!(annotations.len(), 1);
+        assert_eq!(annotations[0].quote, "Actual quote");
+        assert_eq!(annotations[0].note, "Expected note");
+    }
+
+    #[test]
+    fn background_local_import_persists_book_and_emits_completion_action() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("library.sqlite");
+        let store = Store::open(&db_path).unwrap();
+        let imports_dir = dir.path().join("imports");
+        fs::create_dir_all(&imports_dir).unwrap();
+        fs::write(
+            imports_dir.join("async-sample.txt"),
+            "Chapter 1\n\nImported off the UI thread.\n",
+        )
+        .unwrap();
+
+        let worker = BackendWorker::new(dir.path().to_path_buf(), db_path, true, None);
+        worker.import_local_files();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut imported_count = None;
+        while Instant::now() < deadline {
+            for action in worker.drain_fallback_actions() {
+                if let Action::BackendLocalImportDone {
+                    imported_count: count,
+                } = action
+                {
+                    imported_count = Some(count);
+                }
+            }
+            if imported_count.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(imported_count, Some(1));
+        assert!(
+            store
+                .book_metadata()
+                .unwrap()
+                .iter()
+                .any(|b| b.source == "local")
+        );
     }
 }
