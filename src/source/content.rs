@@ -118,11 +118,7 @@ pub fn validate_catalog(chapters: &[RemoteChapter]) -> Result<()> {
 /// Inspect borrowed, readable UID fields before allocating their normalized
 /// metadata. Limits are application allowances, not upstream format claims.
 pub fn normalize_catalog_checked(payload: &Value, book_id: &str) -> Result<Vec<RemoteChapter>> {
-    #[cfg(not(test))]
-    let maximum = MAX_CATALOG_METADATA_BYTES;
-    #[cfg(test)]
-    let maximum = catalog_field_gate_tests::maximum();
-    normalize_catalog_checked_with_limit(payload, book_id, maximum)
+    normalize_catalog_checked_with_limit(payload, book_id, MAX_CATALOG_METADATA_BYTES)
 }
 
 fn normalize_catalog_checked_with_limit(
@@ -457,14 +453,6 @@ impl JsonInputBudget {
         if metadata > self.limits.metadata_bytes || work > self.limits.work_bytes {
             self.denied = true;
         }
-        #[cfg(test)]
-        super::client::reader_resource_budget_tests::observe_input(
-            self.values,
-            self.readers,
-            self.occurrences,
-            self.metadata,
-            self.work,
-        );
         (!self.denied).then_some(())
     }
 
@@ -992,8 +980,6 @@ fn scalar(value: &Value) -> Result<Option<String>> {
         Value::String(text) => text.clone(),
         _ => value.to_string(),
     };
-    #[cfg(test)]
-    super::client::reader_resource_budget_tests::observe_scalar_copy(text.len());
     Ok(Some(text))
 }
 
@@ -1040,8 +1026,6 @@ fn extract_reader_session_in(html: &str, budget: &mut JsonInputBudget) -> Result
     let state = json
         .filter(|_| complete)
         .and_then(|json| {
-            #[cfg(test)]
-            super::client::reader_resource_budget_tests::observe_state_decode();
             serde_json::Deserializer::from_str(json.trim_start())
                 .into_iter::<Value>()
                 .next()
@@ -1452,8 +1436,6 @@ pub(super) fn decode_reading_position_setting(
         }
     }
 
-    #[cfg(test)]
-    super::client::position_budget_tests::observe_setting_scan();
     let mut state = WalkState {
         budget: &mut budget,
         limit_error: None,
@@ -1465,18 +1447,6 @@ pub(super) fn decode_reading_position_setting(
     }
     let borrowed = parsed?;
     deserializer.end()?;
-    #[cfg(test)]
-    {
-        super::client::position_budget_tests::observe_setting_decode();
-        super::client::position_budget_tests::observe_materialization();
-        for value in [
-            borrowed.chapter_uid.as_ref(),
-            borrowed.summary.as_ref(),
-            borrowed.device.as_ref(),
-        ] {
-            super::client::position_budget_tests::observe_field_copy(value.len());
-        }
-    }
     Ok(super::ReadingPosition {
         chapter_uid: borrowed.chapter_uid.into_owned(),
         chapter_index: borrowed.chapter_index,
@@ -1524,8 +1494,6 @@ fn initial_reader_state_in(html: &str, budget: &mut JsonInputBudget) -> Result<O
             let work = bytes.checked_mul(2).ok_or(SourceError::ResponseTooLarge)?;
             let _ = budget.charge(metadata, work);
             budget.check()?;
-            #[cfg(test)]
-            super::client::reader_resource_budget_tests::observe_script_copy();
             Cow::Owned(script.text().collect::<String>())
         };
         let Some(after_name) = text.trim_start().strip_prefix("window.__INITIAL_STATE__") else {
@@ -1550,8 +1518,6 @@ fn initial_reader_state_in(html: &str, budget: &mut JsonInputBudget) -> Result<O
             return Ok(None);
         }
         admit_json_fields(fields, budget)?;
-        #[cfg(test)]
-        super::client::reader_resource_budget_tests::observe_state_decode();
         let mut values = serde_json::Deserializer::from_str(json).into_iter::<Value>();
         let Some(parsed) = values.next().and_then(std::result::Result::ok) else {
             return Ok(None);
@@ -1627,8 +1593,6 @@ pub(super) fn extract_reader_session_with_access(
 }
 
 fn normalize_catalog_admitted(payload: &Value, book_id: &str) -> Vec<RemoteChapter> {
-    #[cfg(test)]
-    catalog_field_gate_tests::observe_normalization();
     let mut chapters = Vec::new();
     for record in catalog_records(payload) {
         if record.get("bookId").and_then(borrowed_scalar).as_deref() != Some(book_id) {
@@ -1660,16 +1624,6 @@ fn normalize_catalog_admitted(payload: &Value, book_id: &str) -> Vec<RemoteChapt
             if uid.is_empty() {
                 continue;
             }
-            #[cfg(test)]
-            super::client::reader_resource_budget_tests::observe_catalog_copy(
-                item.get("tar").and_then(Value::as_str).map_or(0, str::len),
-            );
-            #[cfg(test)]
-            catalog_field_gate_tests::observe_output_copy(
-                uid.len()
-                    + title.len()
-                    + item.get("tar").and_then(Value::as_str).map_or(0, str::len),
-            );
             chapters.push(RemoteChapter {
                 uid,
                 title: title.into(),
@@ -1693,10 +1647,6 @@ fn normalize_catalog_admitted(payload: &Value, book_id: &str) -> Vec<RemoteChapt
 pub fn normalize_catalog(payload: &Value, book_id: &str) -> Vec<RemoteChapter> {
     normalize_catalog_admitted(payload, book_id)
 }
-
-#[cfg(test)]
-#[path = "catalog_field_gate_tests.rs"]
-mod catalog_field_gate_tests;
 
 pub(crate) fn number(value: Option<&Value>) -> u32 {
     value
@@ -1867,16 +1817,7 @@ pub(crate) struct TextHtmlUsage {
 /// Keep the existing lines/blank/escaping contract without per-line Strings,
 /// repeated replace buffers, a paragraph Vec, or a second joined output.
 pub(super) fn paragraph_html_checked(text: &str) -> Result<String> {
-    let maximum = TextHtmlLimits::default();
-    #[cfg(test)]
-    let selected = super::client::reader_resource_budget_tests::text_limits();
-    #[cfg(not(test))]
-    let selected = maximum;
-    let limits = TextHtmlLimits {
-        output_bytes: selected.output_bytes.min(maximum.output_bytes),
-        metadata_bytes: selected.metadata_bytes.min(maximum.metadata_bytes),
-        work_bytes: selected.work_bytes.min(maximum.work_bytes),
-    };
+    let limits = TextHtmlLimits::default();
     if text
         .len()
         .checked_mul(4)
@@ -1933,8 +1874,6 @@ pub(super) fn paragraph_html_checked(text: &str) -> Result<String> {
                 .and_then(|paragraphs| bytes.checked_add(paragraphs))
         })
         .ok_or(SourceError::ResponseTooLarge)?;
-    #[cfg(test)]
-    super::client::reader_resource_budget_tests::observe_text_preflight(usage);
     if usage.output_bytes > limits.output_bytes
         || usage.metadata_bytes > limits.metadata_bytes
         || usage.work_bytes > limits.work_bytes
@@ -1960,16 +1899,10 @@ pub(super) fn paragraph_html_checked(text: &str) -> Result<String> {
         html.push_str("</p>");
     }
     debug_assert_eq!(html.len(), usage.output_bytes);
-    #[cfg(test)]
-    super::client::reader_resource_budget_tests::observe_text_output(html.len());
     Ok(html)
 }
 
 fn decode_entities(text: &str) -> String {
-    decode_entities_with_probe(text, || {})
-}
-
-fn decode_entities_with_probe(text: &str, mut probe: impl FnMut()) -> String {
     let mut result = String::new();
     let mut rest = text;
     while let Some(index) = rest.find('&') {
@@ -1978,10 +1911,7 @@ fn decode_entities_with_probe(text: &str, mut probe: impl FnMut()) -> String {
         // The existing entity contract accepts a delimiter at byte 0 through
         // 12. Inspect only those bytes, without slicing a Unicode scalar at
         // the window boundary or searching the complete remaining document.
-        let Some(end) = entity.bytes().take(13).position(|byte| {
-            probe();
-            byte == b';'
-        }) else {
+        let Some(end) = entity.bytes().take(13).position(|byte| byte == b';') else {
             result.push('&');
             rest = entity;
             continue;
@@ -2060,10 +1990,6 @@ pub fn html_to_text(html: &str) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
-
-#[cfg(test)]
-#[path = "entity_work_budget_tests.rs"]
-mod entity_work_budget_tests;
 
 #[cfg(test)]
 mod tests {

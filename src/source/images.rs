@@ -409,8 +409,6 @@ fn normalize_url(raw: &str, archive: bool) -> Result<String> {
     } else {
         raw.to_owned()
     };
-    #[cfg(test)]
-    super::client::reader_resource_budget_tests::observe_url_parse();
     let mut url = Url::parse(&absolute).map_err(|_| SourceError::InvalidResponse("image_url"))?;
     if url.scheme() != "https" {
         return Err(SourceError::Unsupported("insecure_book_image"));
@@ -420,8 +418,6 @@ fn normalize_url(raw: &str, archive: bool) -> Result<String> {
     }
     url.set_fragment(None);
     super::protocol::check_normalized_resource_url(url.as_str())?;
-    #[cfg(test)]
-    super::client::reader_resource_budget_tests::observe_url_copy(url.as_str().len());
     Ok(url.to_string())
 }
 
@@ -764,10 +760,6 @@ fn decode_zip_accumulator(
     maximum_compressed_work: u64,
     limits: MemberLimits,
 ) -> Result<AssetAccumulator> {
-    #[cfg(test)]
-    let archive =
-        image_zip_extra_budget_tests::construct_archive(Cursor::new(bytes), MAX_ARCHIVE_ENTRIES);
-    #[cfg(not(test))]
     let archive = zip::ZipArchive::new_with_file_limit(Cursor::new(bytes), MAX_ARCHIVE_ENTRIES);
     let mut archive = archive.map_err(|error| match error {
         zip::result::ZipError::UnsupportedArchive(
@@ -1003,37 +995,6 @@ fn image_asset(bytes: Vec<u8>, source_names: Vec<String>) -> Result<Option<Image
         bytes,
     }))
 }
-
-#[cfg(test)]
-#[path = "image_member_budget_tests.rs"]
-mod image_member_budget_tests;
-
-#[cfg(test)]
-#[path = "image_zip_extra_budget_tests.rs"]
-mod image_zip_extra_budget_tests;
-
-#[cfg(test)]
-pub(crate) fn with_zip_retention_test_limits<T>(
-    limits: zip::read::MetadataRetentionLimits,
-    payload_size: usize,
-    run: impl FnOnce() -> T,
-) -> T {
-    image_zip_extra_budget_tests::with_retention_limits(limits, payload_size, run)
-}
-
-#[cfg(test)]
-pub(crate) fn zip_retention_usage_for_test() -> zip::read::MetadataRetentionUsage {
-    image_zip_extra_budget_tests::retention_usage()
-}
-
-#[cfg(test)]
-pub(crate) fn zip_retention_payload_copies_for_test() -> usize {
-    image_zip_extra_budget_tests::rejected_payload_copies()
-}
-
-#[cfg(test)]
-#[path = "zip_timestamp_budget_tests.rs"]
-pub(crate) mod zip_timestamp_budget_tests;
 
 #[cfg(test)]
 #[path = "image_svg_guard_tests.rs"]

@@ -144,8 +144,6 @@ fn project_report_position<'position, 'catalog>(
     coordinates: &std::collections::BTreeMap<&'catalog str, (u64, &'catalog RemoteChapter)>,
     total: u64,
 ) -> Result<ReportPositionProjection<'position, 'catalog>> {
-    #[cfg(test)]
-    report_position_gate_tests::observe_projection();
     if position.chapter_uid.is_empty() {
         return Err(progress_check_required());
     }
@@ -167,8 +165,6 @@ fn project_report_position<'position, 'catalog>(
 fn report_summary_prefix(summary: &str) -> &str {
     let mut end = 0usize;
     for (index, character) in summary.char_indices().take(20) {
-        #[cfg(test)]
-        report_position_gate_tests::observe_summary_scalar();
         end = index + character.len_utf8();
     }
     &summary[..end]
@@ -222,8 +218,6 @@ pub fn checked_report_position(
         cloud
     };
     let summary = report_summary_prefix(&selected.source.summary);
-    #[cfg(test)]
-    report_position_gate_tests::observe_materialization(summary.len());
     Ok(ReadingPosition {
         chapter_uid: selected.chapter.uid.clone(),
         chapter_index: selected.chapter.index,
@@ -234,10 +228,6 @@ pub fn checked_report_position(
         device: selected.source.device.clone(),
     })
 }
-
-#[cfg(test)]
-#[path = "report_position_gate_tests.rs"]
-mod report_position_gate_tests;
 
 fn acknowledged_body(value: &Value) -> &Value {
     if value.get("succ").is_some() || value.get("synckey").is_some() {

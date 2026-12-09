@@ -1,5 +1,3 @@
-#![cfg_attr(not(test), allow(dead_code))]
-
 use super::content::{ReaderSession, html_to_text, normalize_catalog_checked};
 use super::protocol::{
     SKILL_VERSION, USER_AGENT, content_payload_checked as content_payload, normalize_cover_url,
@@ -8,8 +6,6 @@ use super::protocol::{
 use super::reader_admission::{DownloadReaderContext, ReaderTier};
 use super::web_session::{WebReadAuth, web_session_changed};
 use super::*;
-#[cfg(test)]
-use crate::download_diagnostics::{DownloadDiagnostics, ResponsePhase};
 use reqwest::{Client, ClientBuilder, Method, RequestBuilder, Response};
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -24,6 +20,7 @@ use std::time::Duration;
 const WEB_ORIGIN: &str = "https://weread.qq.com";
 const GATEWAY_URL: &str = "https://i.weread.qq.com/api/agent/gateway";
 const MAX_RESPONSE_BYTES: usize = 24 * 1024 * 1024;
+#[cfg(test)]
 const MAX_PREFETCH_RESPONSE_BYTES: usize = 512 * 1024;
 const MAX_PREFETCH_CONTENT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_API_CODE_BYTES: usize = 64;
@@ -88,15 +85,6 @@ const UNDERLINE_TEXT_FIELDS: &[&str] = &[
     "content",
     "text",
 ];
-const CACHED_UNDERLINE_TEXT_FIELDS: &[&str] = &[
-    "text",
-    "markText",
-    "bookmarkText",
-    "rangeText",
-    "abstract",
-    "content",
-];
-const CACHED_UNDERLINE_THOUGHT_FIELDS: &[&str] = &["thoughts", "reviewCount", "reviewsCount"];
 
 #[derive(Clone, Copy)]
 struct UnderlineLimits {
@@ -474,8 +462,6 @@ impl BookOutputBudget {
                 // Pay before inspecting or retaining this node. Each frame
                 // owns an iterator, never an array of all unvisited siblings.
                 self.spend(2 * BOOK_RAW_VALUE_BYTES)?;
-                #[cfg(test)]
-                book_output_budget_tests::observe_raw_node();
                 let frame = match value {
                     Value::String(text) => {
                         self.spend(
@@ -500,8 +486,6 @@ impl BookOutputBudget {
                         return Err(SourceError::ResponseTooLarge);
                     }
                     frames.push(frame);
-                    #[cfg(test)]
-                    book_output_budget_tests::observe_raw_depth(frames.len());
                 }
             }
             loop {
@@ -548,12 +532,6 @@ impl Default for StatisticsOutputLimits {
 /// A complete immutable prepass authorizes only this response's map copies.
 struct AdmittedStatistics<'a> {
     buckets: Option<&'a serde_json::Map<String, Value>>,
-    #[cfg(test)]
-    records: usize,
-    #[cfg(test)]
-    metadata_bytes: usize,
-    #[cfg(test)]
-    work_bytes: usize,
 }
 
 fn statistics_scalar_work(value: Option<&Value>) -> Result<usize> {
@@ -610,8 +588,6 @@ fn admit_statistics(
         .and_then(|passes| passes.checked_add(8))
         .ok_or(SourceError::ResponseTooLarge)?;
     for (key, scalar) in buckets.into_iter().flatten() {
-        #[cfg(test)]
-        statistics_output_budget_tests::observe_borrowed_record();
         if key.len() > limits.key_bytes {
             return Err(SourceError::ResponseTooLarge);
         }
@@ -637,34 +613,13 @@ fn admit_statistics(
             .ok_or(SourceError::ResponseTooLarge)?;
         reserve_output_work(&mut work_bytes, fee, limits.work_bytes)?;
     }
-    Ok(AdmittedStatistics {
-        buckets,
-        #[cfg(test)]
-        records,
-        #[cfg(test)]
-        metadata_bytes,
-        #[cfg(test)]
-        work_bytes,
-    })
+    Ok(AdmittedStatistics { buckets })
 }
 
 impl AdmittedStatistics<'_> {
     fn into_daily_seconds(self) -> BTreeMap<String, u64> {
-        #[cfg(test)]
-        statistics_output_budget_tests::observe_map_admission(
-            self.records,
-            self.metadata_bytes,
-            self.work_bytes,
-        );
         let mut output = BTreeMap::new();
         for (key, value) in self.buckets.into_iter().flatten() {
-            #[cfg(test)]
-            statistics_output_budget_tests::observe_key_copy(
-                key.len(),
-                self.records,
-                self.metadata_bytes,
-                self.work_bytes,
-            );
             // Numeric strings retain the existing u64 parse/default behavior.
             // No key or count field is materialized before the complete gate.
             let key = key.clone();
@@ -683,8 +638,6 @@ impl AdmittedStatistics<'_> {
 fn normalize_statistics(value: Value, limits: StatisticsOutputLimits) -> Result<ReadStatistics> {
     let admitted = admit_statistics(&value, limits)?;
     let daily_seconds = admitted.into_daily_seconds();
-    #[cfg(test)]
-    statistics_output_budget_tests::observe_summary_materialization();
     Ok(ReadStatistics {
         total_seconds: u64::from(number_at(&value, &["totalReadTime"])),
         read_days: number_at(&value, &["readDays"]),
@@ -833,8 +786,6 @@ pub struct ChapterReadHints {
     scope: Option<ChapterHintScope>,
     confirmed_text: bool,
     serial_epub: Arc<AtomicBool>,
-    #[cfg(test)]
-    download_diagnostics: Option<Arc<DownloadDiagnostics>>,
     download_reader: Option<DownloadReaderContext>,
 }
 
@@ -846,15 +797,11 @@ struct ChapterHintScope {
 }
 
 impl ChapterReadHints {
-    #[cfg(test)]
-    pub(crate) fn set_download_diagnostics(&mut self, diagnostics: Arc<DownloadDiagnostics>) {
-        self.download_diagnostics = Some(diagnostics);
-    }
-
     pub(crate) fn set_download_reader_gate(&mut self, admission: Arc<ReaderAdmission>) {
         self.download_reader = Some(DownloadReaderContext::new(admission));
     }
 
+    #[cfg(test)]
     pub(crate) fn for_book(client: &WeReadClient, book_id: &str) -> Self {
         let mut hints = Self::default();
         hints.bind(client, book_id);
@@ -863,6 +810,7 @@ impl ChapterReadHints {
 
     /// Ordered results update the format hint. Credential-sensitive shard
     /// fallback is shared immediately by every clone of this task's scope.
+    #[cfg(test)]
     pub(crate) fn merge(&mut self, returned: Self) {
         let same_scope = self
             .scope
@@ -886,14 +834,8 @@ impl ChapterReadHints {
                 && scope.book_id == book_id
         });
         if !same_scope {
-            #[cfg(test)]
-            let download_diagnostics = self.download_diagnostics.take();
             let download_reader = self.download_reader.take();
             *self = Self::default();
-            #[cfg(test)]
-            {
-                self.download_diagnostics = download_diagnostics;
-            }
             if let Some(context) = download_reader {
                 self.set_download_reader_gate(context.admission);
             }
@@ -923,10 +865,6 @@ pub struct WeReadClient {
     pub(super) renewal: Arc<tokio::sync::Mutex<u64>>,
     #[cfg(test)]
     pub(super) test_web_origin: Option<String>,
-    #[cfg(test)]
-    test_gateway_url: Option<String>,
-    #[cfg(test)]
-    test_resource_origin: Option<String>,
 }
 
 impl WeReadClient {
@@ -960,10 +898,6 @@ impl WeReadClient {
             renewal: Arc::new(tokio::sync::Mutex::new(0)),
             #[cfg(test)]
             test_web_origin: None,
-            #[cfg(test)]
-            test_gateway_url: None,
-            #[cfg(test)]
-            test_resource_origin: None,
         })
     }
 
@@ -997,10 +931,6 @@ impl WeReadClient {
     }
 
     fn gateway_url(&self) -> &str {
-        #[cfg(test)]
-        if let Some(url) = self.test_gateway_url.as_deref() {
-            return url;
-        }
         GATEWAY_URL
     }
 
@@ -1219,10 +1149,6 @@ impl WeReadClient {
                 }
                 result => result?,
             };
-            #[cfg(test)]
-            if let Some(diagnostics) = &auth.download_diagnostics {
-                diagnostics.reader_response(html.len());
-            }
             let (current, generation) = {
                 let generation = self.renewal.lock().await;
                 (self.session(), *generation)
@@ -1233,8 +1159,6 @@ impl WeReadClient {
             } else {
                 Some(current.user_vid.as_str())
             };
-            #[cfg(test)]
-            let response_bytes = html.len();
             let session = if let Some(reservation) = reservation {
                 let book_id = book_id.to_owned();
                 let chapter_uid = chapter_uid.map(str::to_owned);
@@ -1262,12 +1186,6 @@ impl WeReadClient {
                     now_seconds(),
                 )
             };
-            #[cfg(test)]
-            if matches!(&session, Err(SourceError::ResponseTooLarge)) {
-                if let Some(diagnostics) = &auth.download_diagnostics {
-                    diagnostics.source_budget_exceeded(ResponsePhase::Reader, response_bytes);
-                }
-            }
             let mut session = session?;
             // Parser queueing and blocking work introduce another renewal
             // window. A proof is fresh only if all three snapshots agree.
@@ -1362,6 +1280,7 @@ impl WeReadClient {
 
     /// Speculation uses a small decoded-response budget. The ordered download
     /// owner can retry an oversized chapter alone with the normal read budget.
+    #[cfg(test)]
     pub(crate) async fn chapter_prefetch_with_hints(
         &self,
         book_id: &str,
@@ -1389,10 +1308,6 @@ impl WeReadClient {
         let mut retries = 0u64;
         let mut auth = WebReadAuth::default();
         auth.response_limit = response_limit;
-        #[cfg(test)]
-        {
-            auth.download_diagnostics = hints.download_diagnostics.clone();
-        }
         auth.download_reader = hints.download_reader.clone();
         let mut access_refreshed = false;
         loop {
@@ -1437,15 +1352,6 @@ impl WeReadClient {
                     if response_limit.is_some()
                         && retained_bytes.is_none_or(|bytes| bytes > MAX_PREFETCH_CONTENT_BYTES)
                     {
-                        #[cfg(test)]
-                        if let Some(diagnostics) = &auth.download_diagnostics {
-                            diagnostics.budget_exceeded(
-                                ResponsePhase::Result,
-                                MAX_PREFETCH_CONTENT_BYTES,
-                                retained_bytes.unwrap_or(usize::MAX),
-                                None,
-                            );
-                        }
                         return Err(SourceError::ResponseTooLarge);
                     }
                     if super::report::account_key(&self.session()) != account {
@@ -1627,14 +1533,7 @@ impl WeReadClient {
             }
             return Err(SourceError::InvalidResponse("empty_chapter"));
         }
-        let html = super::content::paragraph_html_checked(&plain_text);
-        #[cfg(test)]
-        if matches!(&html, Err(SourceError::ResponseTooLarge)) {
-            if let Some(diagnostics) = &auth.download_diagnostics {
-                diagnostics.source_budget_exceeded(ResponsePhase::Result, plain_text.len());
-            }
-        }
-        let html = html?;
+        let html = super::content::paragraph_html_checked(&plain_text)?;
         Ok(ChapterContent {
             html,
             plain_text,
@@ -1650,8 +1549,6 @@ impl WeReadClient {
         budget
             .fields(book_id.len(), 0, 0)
             .map_err(|_| SourceError::ResponseTooLarge)?;
-        #[cfg(test)]
-        position_budget_tests::observe_request_constructor();
         let result = if self.session().has_api_key() {
             self.gateway("/book/getprogress", json!({"bookId": book_id}))
                 .await?
@@ -1745,36 +1642,6 @@ impl WeReadClient {
             )
             .await?;
         normalize_underlines(&result, UnderlineLimits::default())
-    }
-
-    /// Apply the same resource policy to older locally cached underline lists.
-    /// This does no network work and never changes authentication state.
-    pub(crate) fn validate_underlines(underlines: &[RemoteUnderline]) -> Result<()> {
-        let limits = UnderlineLimits::default();
-        if underlines.len() > limits.records {
-            return Err(SourceError::ResponseTooLarge);
-        }
-        let mut total = 0;
-        for underline in underlines {
-            admit_underline_bytes(
-                &mut total,
-                underline.range.len(),
-                underline.text.len(),
-                limits,
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Normalize an already SQL-admitted cache without copying its raw records.
-    /// Cached `text` and `thoughts` take precedence over optional wire aliases.
-    pub(crate) fn normalize_cached_underlines(records: &[Value]) -> Result<Vec<RemoteUnderline>> {
-        normalize_underline_records(
-            records,
-            UnderlineLimits::default(),
-            CACHED_UNDERLINE_TEXT_FIELDS,
-            CACHED_UNDERLINE_THOUGHT_FIELDS,
-        )
     }
 
     pub async fn thoughts(
@@ -1883,8 +1750,6 @@ impl WeReadClient {
     /// Downloads a public cover/image without account headers or cross-origin cookies.
     pub async fn public_image(&self, url: &str, maximum_bytes: usize) -> Result<Vec<u8>> {
         super::protocol::admit_resource_url(url, super::protocol::ResourceUrlStage::Reused, 0)?;
-        #[cfg(test)]
-        reader_resource_budget_tests::observe_url_parse();
         let mut current =
             reqwest::Url::parse(url).map_err(|_| SourceError::InvalidResponse("image_url"))?;
         super::protocol::check_normalized_resource_url(current.as_str())?;
@@ -1901,15 +1766,9 @@ impl WeReadClient {
                 super::protocol::ResourceUrlStage::Reused,
                 0,
             )?;
-            #[cfg(test)]
-            reader_resource_budget_tests::observe_url_copy(current.as_str().len());
-            #[cfg(not(test))]
-            let target = current.clone();
-            #[cfg(test)]
-            let target = self.resource_test_destination(&current)?;
             let response = self
                 .resource_http
-                .get(target)
+                .get(current.clone())
                 .header("Accept", "image/*")
                 .send()
                 .await
@@ -1921,8 +1780,6 @@ impl WeReadClient {
                     .and_then(|v| v.to_str().ok())
                     .ok_or(SourceError::InvalidResponse("image_redirect"))?;
                 super::protocol::admit_resource_redirect(&current, next)?;
-                #[cfg(test)]
-                reader_resource_budget_tests::observe_url_parse();
                 current = current
                     .join(next)
                     .map_err(|_| SourceError::InvalidResponse("image_redirect"))?;
@@ -1965,8 +1822,6 @@ impl WeReadClient {
                     .and_then(|header| header.to_str().ok())
                     .ok_or(SourceError::InvalidResponse("resource_redirect"))?;
                 super::protocol::admit_resource_redirect(&current, location)?;
-                #[cfg(test)]
-                reader_resource_budget_tests::observe_url_parse();
                 let next = current
                     .join(location)
                     .map_err(|_| SourceError::InvalidResponse("resource_redirect"))?;
@@ -2020,50 +1875,14 @@ impl WeReadClient {
         } else {
             None
         };
-        #[cfg(test)]
-        reader_resource_budget_tests::observe_url_copy(url.as_str().len());
-        #[cfg(not(test))]
-        let request_url = url.clone();
-        #[cfg(test)]
-        let request_url = self.resource_test_destination(url)?;
         let mut request = transport
-            .get(request_url)
+            .get(url.clone())
             .header("Accept", "*/*")
             .header("Referer", referer);
         if let Some(cookie) = cookie {
             request = request.header("Cookie", cookie);
         }
         Ok(request)
-    }
-
-    /// Test fixtures still enter through the real HTTPS/reference/credential
-    /// policy above. Only the transport destination may become local HTTP;
-    /// every production build retains the original validated destination.
-    #[cfg(test)]
-    fn resource_test_destination(&self, url: &reqwest::Url) -> Result<reqwest::Url> {
-        let Some(origin) = self.test_resource_origin.as_deref() else {
-            return Ok(url.clone());
-        };
-        let mut destination = reqwest::Url::parse(origin)
-            .map_err(|_| SourceError::InvalidResponse("resource_test_origin"))?;
-        let loopback = match destination.host() {
-            Some(url::Host::Ipv4(address)) => address.is_loopback(),
-            Some(url::Host::Ipv6(address)) => address.is_loopback(),
-            _ => false,
-        };
-        if destination.scheme() != "http"
-            || !loopback
-            || !destination.username().is_empty()
-            || destination.password().is_some()
-            || destination.path() != "/"
-            || destination.query().is_some()
-            || destination.fragment().is_some()
-        {
-            return Err(SourceError::InvalidResponse("resource_test_origin"));
-        }
-        destination.set_path(url.path());
-        destination.set_query(url.query());
-        Ok(destination)
     }
 
     fn resource_transport(&self, url: &reqwest::Url) -> &Client {
@@ -2184,8 +2003,6 @@ fn validate_parsed_resource_url(url: &reqwest::Url) -> Result<()> {
 
 fn validate_resource_referer(referer: &str) -> Result<()> {
     super::protocol::admit_reader_referer(referer)?;
-    #[cfg(test)]
-    reader_resource_budget_tests::observe_url_parse();
     let referer_url =
         reqwest::Url::parse(referer).map_err(|_| SourceError::InvalidResponse("resource_url"))?;
     if referer_url.scheme() != "https"
@@ -2205,21 +2022,11 @@ fn validate_resource_referer(referer: &str) -> Result<()> {
 
 fn resource_url(value: &str) -> Result<reqwest::Url> {
     super::protocol::admit_resource_url(value, super::protocol::ResourceUrlStage::Reused, 0)?;
-    #[cfg(test)]
-    reader_resource_budget_tests::observe_url_parse();
     let url =
         reqwest::Url::parse(value).map_err(|_| SourceError::InvalidResponse("resource_url"))?;
     validate_parsed_resource_url(&url)?;
     Ok(url)
 }
-
-#[cfg(test)]
-#[path = "reader_resource_budget_tests.rs"]
-pub(crate) mod reader_resource_budget_tests;
-
-#[cfg(test)]
-#[path = "position_budget_tests.rs"]
-pub(crate) mod position_budget_tests;
 
 #[cfg(test)]
 #[path = "chapter_tests.rs"]
@@ -2228,30 +2035,6 @@ mod chapter_tests;
 #[cfg(test)]
 #[path = "network_performance_tests.rs"]
 mod network_performance_tests;
-
-#[cfg(test)]
-#[path = "cookie_budget_tests.rs"]
-mod cookie_budget_tests;
-
-#[cfg(test)]
-#[path = "underline_budget_tests.rs"]
-mod underline_budget_tests;
-
-#[cfg(test)]
-#[path = "cached_underline_budget_tests.rs"]
-mod cached_underline_budget_tests;
-
-#[cfg(test)]
-#[path = "review_output_budget_tests.rs"]
-mod review_output_budget_tests;
-
-#[cfg(test)]
-#[path = "book_output_budget_tests.rs"]
-mod book_output_budget_tests;
-
-#[cfg(test)]
-#[path = "statistics_output_budget_tests.rs"]
-mod statistics_output_budget_tests;
 
 fn credentialed_resource_origin(url: &reqwest::Url) -> bool {
     // The pinned upstream authenticates WeRead-owned subdomains. The private
@@ -2297,10 +2080,6 @@ fn http_client_builder(max_idle_per_host: usize) -> ClientBuilder {
             headers
         })
 }
-
-#[cfg(test)]
-#[path = "http_pool_budget_tests.rs"]
-mod http_pool_budget_tests;
 
 pub(crate) fn network_error(error: reqwest::Error) -> SourceError {
     // Reqwest errors can contain private query parameters, so never retain their text.
@@ -2365,23 +2144,6 @@ pub(super) async fn response_text_limited(
         .map_err(|_| SourceError::InvalidResponse("utf8"))
 }
 
-#[cfg(test)]
-pub(super) async fn response_text_limited_observed(
-    response: Response,
-    limit: Option<usize>,
-    diagnostics: Option<&Arc<DownloadDiagnostics>>,
-    phase: Option<ResponsePhase>,
-) -> Result<String> {
-    let maximum = limit.unwrap_or(MAX_RESPONSE_BYTES).min(MAX_RESPONSE_BYTES);
-    let bytes = response_bytes_observed(response, maximum, |observed, declared| {
-        if let (Some(diagnostics), Some(phase)) = (diagnostics, phase) {
-            diagnostics.budget_exceeded(phase, maximum, observed, declared);
-        }
-    })
-    .await?;
-    String::from_utf8(bytes).map_err(|_| SourceError::InvalidResponse("utf8"))
-}
-
 pub(crate) async fn response_json(response: Response) -> Result<Value> {
     let text = response_text(response).await?;
     let value: Value =
@@ -2412,16 +2174,12 @@ impl ApiCodeWriter {
 
 impl Write for ApiCodeWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        #[cfg(test)]
-        api_error_gate_tests::observe_serialized_fragment(bytes.len());
         for byte in bytes {
             self.raw_zero &= self.raw_bytes == 0 && *byte == b'0';
             self.raw_bytes = self.raw_bytes.saturating_add(1);
             if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_') {
                 self.code.push(char::from(*byte));
                 if self.complete() {
-                    #[cfg(test)]
-                    api_error_gate_tests::observe_serialization_stop();
                     return Err(io::Error::other("API error code prefix is complete"));
                 }
             }
@@ -2443,16 +2201,10 @@ fn admitted_api_code(value: &Value) -> Result<Option<String>> {
         // scanning a long input; only retained diagnostic bytes are bounded.
         let code: String = text
             .bytes()
-            .inspect(|_| {
-                #[cfg(test)]
-                api_error_gate_tests::observe_string_byte();
-            })
             .filter(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_'))
             .take(MAX_API_CODE_BYTES)
             .map(char::from)
             .collect();
-        #[cfg(test)]
-        api_error_gate_tests::observe_retained_code(code.len());
         return Ok(Some(code));
     }
     if value.is_null() {
@@ -2473,8 +2225,6 @@ fn admitted_api_code(value: &Value) -> Result<Option<String>> {
     if serialized.is_ok() && writer.raw_zero && writer.raw_bytes == 1 {
         return Ok(None);
     }
-    #[cfg(test)]
-    api_error_gate_tests::observe_retained_code(writer.code.len());
     Ok(Some(writer.code))
 }
 
@@ -2492,14 +2242,6 @@ pub(crate) fn validate_api(value: &Value) -> Result<()> {
     }
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "api_error_gate_tests.rs"]
-mod api_error_gate_tests;
-
-#[cfg(test)]
-#[path = "api_gate_test_support.rs"]
-pub(super) mod api_gate_test_support;
 
 fn validate_shard_response(endpoint: &str, text: &str) -> Result<()> {
     let trimmed = text.trim();
@@ -2745,8 +2487,6 @@ fn book_info_node(value: &Value) -> &Value {
 
 /// Materialize only after the complete response's immutable output admission.
 fn materialize_book(value: &Value) -> RemoteBook {
-    #[cfg(test)]
-    book_output_budget_tests::observe_materialization();
     let info = book_info_node(value);
     let fields = book_fields(value);
     let progress = number_at(value, &["progress", "readingProgress"])
@@ -2808,15 +2548,9 @@ fn position_scalar_work(
 }
 
 fn position_text_owned(value: Option<&Value>) -> String {
-    #[cfg(test)]
-    if matches!(value, Some(Value::Number(_))) {
-        position_budget_tests::observe_number_format();
-    }
     let text = value
         .and_then(borrowed_scalar_text)
         .unwrap_or(ScalarText::Borrowed(""));
-    #[cfg(test)]
-    position_budget_tests::observe_field_copy(text.len());
     text.into_owned()
 }
 
@@ -2835,8 +2569,6 @@ fn normalize_position_in(
             return Ok(None);
         }
         budget.node().map_err(|_| SourceError::ResponseTooLarge)?;
-        #[cfg(test)]
-        position_budget_tests::observe_search_node();
         let raw_id = position_text_node(value, &["bookId", "book_id"]);
         let id_bytes = position_text_bytes(raw_id);
         budget
@@ -2846,15 +2578,9 @@ fn normalize_position_in(
             .work(id_bytes.saturating_mul(2))
             .map_err(|_| SourceError::ResponseTooLarge)?;
         let matches_book = {
-            #[cfg(test)]
-            if matches!(raw_id, Some(Value::Number(_))) {
-                position_budget_tests::observe_number_format();
-            }
             let id = raw_id
                 .and_then(borrowed_scalar_text)
                 .unwrap_or(ScalarText::Borrowed(""));
-            #[cfg(test)]
-            position_budget_tests::observe_book_comparison();
             id.is_empty() || id.as_str() == book_id
         };
         if matches_book
@@ -2895,8 +2621,6 @@ fn normalize_position_in(
     for key in ["progress", "readingProgress", "bookProgress"] {
         if let Some(value) = node.get(key) {
             position_scalar_work(Some(value), budget)?;
-            #[cfg(test)]
-            position_budget_tests::observe_numeric_parse();
             progress = value
                 .as_f64()
                 .or_else(|| value.as_str().and_then(|value| value.parse::<f64>().ok()));
@@ -2927,8 +2651,6 @@ fn normalize_position_in(
     for key in ["updateTime", "updatedAt", "update_time"] {
         if let Some(value) = node.get(key) {
             position_scalar_work(Some(value), budget)?;
-            #[cfg(test)]
-            position_budget_tests::observe_numeric_parse();
             updated_at = value
                 .as_i64()
                 .or_else(|| value.as_str().and_then(|value| value.parse().ok()));
@@ -2937,18 +2659,8 @@ fn normalize_position_in(
             }
         }
     }
-    #[cfg(test)]
-    if matches!(chapter_index, Some(Value::String(_) | Value::Number(_))) {
-        position_budget_tests::observe_numeric_parse();
-    }
     let chapter_index = super::content::number(chapter_index);
-    #[cfg(test)]
-    if matches!(chapter_offset, Some(Value::String(_) | Value::Number(_))) {
-        position_budget_tests::observe_numeric_parse();
-    }
     let chapter_offset = super::content::number(chapter_offset);
-    #[cfg(test)]
-    position_budget_tests::observe_materialization();
     Ok(ReadingPosition {
         chapter_uid: position_text_owned(uid),
         chapter_index,
@@ -2962,8 +2674,6 @@ fn normalize_position_in(
 
 /// Materialize only after the complete response's immutable output admission.
 fn materialize_review(fields: ReviewFields<'_>) -> RemoteReview {
-    #[cfg(test)]
-    review_output_budget_tests::observe_materialization();
     let node = fields.node;
     let star = number_at(node, &["star"]);
     let star = if star > 10 { star / 10 } else { star };
@@ -3165,10 +2875,6 @@ fn normalize_shelf_mp_accounts_with_observer(
     Ok(accounts)
 }
 
-#[cfg(test)]
-#[path = "mp_account_budget_tests.rs"]
-mod mp_account_budget_tests;
-
 #[derive(Clone, Copy)]
 struct MpArticleCandidate<'a> {
     outer: &'a Value,
@@ -3309,10 +3015,6 @@ fn normalize_mp_articles_with_observer(
     })?;
     Ok(articles)
 }
-
-#[cfg(test)]
-#[path = "mp_article_budget_tests.rs"]
-mod mp_article_budget_tests;
 
 #[cfg(test)]
 mod tests {

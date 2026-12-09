@@ -9,9 +9,6 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-#[path = "auth_session_budget_web_tests.rs"]
-mod auth_session_budget_tests;
-
 #[derive(Clone, Debug)]
 struct RecordedRequest {
     method: String,

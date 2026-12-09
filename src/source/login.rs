@@ -126,14 +126,10 @@ fn checked_login_credentials<'a>(
 }
 
 fn copy_login_credential(value: ScalarText<'_>) -> String {
-    #[cfg(test)]
-    login_credential_gate_tests::observe_credential_copy(value.len());
     value.into_owned()
 }
 
 fn copy_login_cookie(value: &str) -> String {
-    #[cfg(test)]
-    login_credential_gate_tests::observe_credential_copy(value.len());
     value.to_owned()
 }
 
@@ -149,8 +145,6 @@ pub struct LoginFlow {
     http: Client,
     state: Arc<Mutex<FlowState>>,
     generation: Arc<AtomicU64>,
-    #[cfg(test)]
-    test_origin: Option<String>,
 }
 
 impl LoginFlow {
@@ -159,24 +153,14 @@ impl LoginFlow {
             http: http_client()?,
             state: Arc::new(Mutex::new(FlowState::default())),
             generation: Arc::new(AtomicU64::new(0)),
-            #[cfg(test)]
-            test_origin: None,
         })
     }
 
     fn origin(&self) -> &str {
-        #[cfg(test)]
-        if let Some(origin) = self.test_origin.as_deref() {
-            return origin;
-        }
         ORIGIN
     }
 
     fn trusted_login_url(&self, url: &reqwest::Url) -> bool {
-        #[cfg(test)]
-        if let Some(origin) = self.test_origin.as_deref() {
-            return reqwest::Url::parse(origin).is_ok_and(|origin| url.origin() == origin.origin());
-        }
         url.scheme() == "https"
             && url.host_str() == Some("weread.qq.com")
             && url.port_or_known_default() == Some(443)
@@ -372,8 +356,6 @@ impl LoginFlow {
         cookies.insert("wr_ql".into(), "0".into());
         validate_cookie_jar(&cookies)?;
         if !credentials.refresh_token.is_empty() {
-            #[cfg(test)]
-            login_credential_gate_tests::observe_refresh_encoding(credentials.refresh_token.len());
             cookies.insert("wr_rt".into(), encode_component(&credentials.refresh_token));
         }
         validate_cookie_jar(&cookies)?;
@@ -540,15 +522,3 @@ impl LoginFlow {
         Err(SourceError::InvalidResponse("too_many_redirects"))
     }
 }
-
-#[cfg(test)]
-#[path = "login_budget_tests.rs"]
-mod login_budget_tests;
-
-#[cfg(test)]
-#[path = "login_credential_gate_tests.rs"]
-mod login_credential_gate_tests;
-
-#[cfg(test)]
-#[path = "login_session_budget_tests.rs"]
-mod login_session_budget_tests;

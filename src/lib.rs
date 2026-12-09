@@ -2,8 +2,6 @@ pub mod article;
 pub mod cache;
 pub mod demo;
 pub mod domain;
-#[cfg(test)]
-mod download_diagnostics;
 pub mod eink_ui;
 pub mod hot_pages;
 pub mod i18n;

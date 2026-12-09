@@ -10,21 +10,7 @@ use super::{Result, SourceError};
 type PositionResult<T> = std::result::Result<T, super::ReadingPositionLimitError>;
 
 pub(crate) fn reading_position_limits() -> super::ReadingPositionLimits {
-    let maximum = super::ReadingPositionLimits::default();
-    #[cfg(test)]
-    {
-        let selected = super::client::position_budget_tests::limits();
-        return super::ReadingPositionLimits {
-            uid_bytes: selected.uid_bytes.min(maximum.uid_bytes),
-            summary_bytes: selected.summary_bytes.min(maximum.summary_bytes),
-            device_bytes: selected.device_bytes.min(maximum.device_bytes),
-            scalar_bytes: selected.scalar_bytes.min(maximum.scalar_bytes),
-            metadata_bytes: selected.metadata_bytes.min(maximum.metadata_bytes),
-            work_bytes: selected.work_bytes.min(maximum.work_bytes),
-        };
-    }
-    #[cfg(not(test))]
-    maximum
+    super::ReadingPositionLimits::default()
 }
 
 /// One position operation owns its ledger. Fees cover selected DTO/queue/JSON
@@ -47,11 +33,6 @@ impl ReadingPositionBudget {
 
     pub(crate) fn usage(&self) -> super::ReadingPositionUsage {
         self.usage
-    }
-
-    fn observe(&self) {
-        #[cfg(test)]
-        super::client::position_budget_tests::observe_usage(self.usage);
     }
 
     fn reserve(
@@ -97,7 +78,6 @@ impl ReadingPositionBudget {
             bytes,
             self.limits.metadata_bytes,
         )?;
-        self.observe();
         Ok(())
     }
 
@@ -108,7 +88,6 @@ impl ReadingPositionBudget {
             bytes,
             self.limits.work_bytes,
         )?;
-        self.observe();
         Ok(())
     }
 
@@ -156,7 +135,6 @@ impl ReadingPositionBudget {
             bytes,
             self.limits.metadata_bytes,
         )?;
-        self.observe();
         Ok(())
     }
 
@@ -177,7 +155,6 @@ impl ReadingPositionBudget {
             1,
             self.limits.work_bytes,
         )?;
-        self.observe();
         Ok(())
     }
 
@@ -215,20 +192,7 @@ impl Default for ReaderLimits {
 }
 
 pub(super) fn reader_limits() -> ReaderLimits {
-    let maximum = ReaderLimits::default();
-    #[cfg(test)]
-    {
-        let selected = super::client::reader_resource_budget_tests::reader_limits();
-        return ReaderLimits {
-            field_bytes: selected.field_bytes.min(maximum.field_bytes),
-            aggregate_bytes: selected.aggregate_bytes.min(maximum.aggregate_bytes),
-            request_bytes: selected.request_bytes.min(maximum.request_bytes),
-            metadata_bytes: selected.metadata_bytes.min(maximum.metadata_bytes),
-            work_bytes: selected.work_bytes.min(maximum.work_bytes),
-        };
-    }
-    #[cfg(not(test))]
-    maximum
+    ReaderLimits::default()
 }
 
 fn add(left: usize, right: usize) -> Result<usize> {
@@ -328,8 +292,6 @@ pub(super) fn admit_reader_fields(fields: [OpaquePrice; 3]) -> Result<()> {
     )?;
     admit(metadata, limits.metadata_bytes)?;
     admit(work, limits.work_bytes)?;
-    #[cfg(test)]
-    super::client::reader_resource_budget_tests::observe_fields(metadata, work);
     Ok(())
 }
 
@@ -421,8 +383,6 @@ pub fn reader_url_checked(book_id: &str, chapter_uid: Option<&str>) -> Result<St
     admit(bytes, limits.request_bytes)?;
     admit(add(multiply(bytes, 8)?, 512)?, limits.metadata_bytes)?;
     admit(add(multiply(bytes, 16)?, 512)?, limits.work_bytes)?;
-    #[cfg(test)]
-    super::client::reader_resource_budget_tests::observe_reader_url();
     Ok(reader_url_admitted(book_id, chapter_uid))
 }
 
@@ -459,19 +419,7 @@ pub(crate) struct ResourceUrlUsage {
 }
 
 fn resource_url_limits() -> ResourceUrlLimits {
-    let maximum = ResourceUrlLimits::default();
-    #[cfg(test)]
-    {
-        let selected = super::client::reader_resource_budget_tests::url_limits();
-        return ResourceUrlLimits {
-            raw_bytes: selected.raw_bytes.min(maximum.raw_bytes),
-            normalized_bytes: selected.normalized_bytes.min(maximum.normalized_bytes),
-            metadata_bytes: selected.metadata_bytes.min(maximum.metadata_bytes),
-            work_bytes: selected.work_bytes.min(maximum.work_bytes),
-        };
-    }
-    #[cfg(not(test))]
-    maximum
+    ResourceUrlLimits::default()
 }
 
 /// One URL's normalization/copy allowance, shared by catalog, planning and
@@ -538,8 +486,6 @@ pub(super) fn admit_resource_url(
     };
     admit(usage.metadata_bytes, limits.metadata_bytes)?;
     admit(usage.work_bytes, limits.work_bytes)?;
-    #[cfg(test)]
-    super::client::reader_resource_budget_tests::observe_url_preflight(usage);
     Ok(usage)
 }
 
@@ -589,8 +535,6 @@ pub fn encode_component(value: &str) -> String {
 }
 
 pub fn encoded_id(value: &str) -> String {
-    #[cfg(test)]
-    super::client::reader_resource_budget_tests::observe_id_hash();
     let hash = format!("{:x}", md5::compute(value.as_bytes()));
     let numeric = !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
     let chunks: Vec<String> = if numeric {
@@ -703,8 +647,6 @@ pub fn content_payload_checked(
         ],
         "",
     )?;
-    #[cfg(test)]
-    super::client::reader_resource_budget_tests::observe_payload();
     let timestamp = if encoded_id(&timestamp.to_string()) == psvts {
         timestamp + 1
     } else {
@@ -803,8 +745,6 @@ pub fn read_payload_with_clock_checked(
         ],
         summary,
     )?;
-    #[cfg(test)]
-    super::client::reader_resource_budget_tests::observe_payload();
     let params = json!({
         "appId": web_app_id(), "b": encoded_id(book_id),
         "c": encoded_id(&position.chapter_uid), "ci": position.chapter_index,
@@ -822,8 +762,6 @@ pub fn read_payload_with_clock_checked(
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or(READER_TOKEN);
-        #[cfg(test)]
-        super::client::reader_resource_budget_tests::observe_token_hash();
         let digest = Sha256::digest(format!("{timestamp}{nonce}{token}").as_bytes());
         params.insert("rt".into(), json!(seconds));
         params.insert("ts".into(), json!(timestamp));

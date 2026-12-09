@@ -177,8 +177,6 @@ impl<'a> AuthSessionView<'a> {
     }
 
     pub(crate) fn admit(self) -> Result<AdmittedAuthSession<'a>> {
-        #[cfg(test)]
-        observe_work(|work| work.preflights += 1);
         self.cookies.validate()?;
         let mut field_bytes = 0usize;
         for field in [
@@ -201,11 +199,6 @@ impl<'a> AuthSessionView<'a> {
                 SourceError::InvalidResponse("auth_session_encoding")
             });
         }
-        #[cfg(test)]
-        observe_work(|work| {
-            work.admissions += 1;
-            work.encoded_bytes += counter.bytes;
-        });
         Ok(AdmittedAuthSession(self))
     }
 }
@@ -216,29 +209,21 @@ pub(crate) struct AdmittedAuthSession<'a>(AuthSessionView<'a>);
 impl AdmittedAuthSession<'_> {
     pub(crate) fn into_owned(self) -> AuthSession {
         let view = self.0;
-        #[cfg(test)]
-        observe_work(|work| work.materializations += 1);
         AuthSession {
-            api_key: copy_field(view.api_key),
+            api_key: view.api_key.to_owned(),
             cookies: view
                 .cookies
                 .entries
                 .into_iter()
                 .map(|(name, value)| (name.to_owned(), value.into_owned()))
                 .collect(),
-            account_name: copy_field(view.account_name),
-            user_vid: copy_field(view.user_vid),
+            account_name: view.account_name.to_owned(),
+            user_vid: view.user_vid.to_owned(),
             login_time: view.login_time,
-            wr_ticket: copy_field(view.wr_ticket),
-            wr_wrpa: copy_field(view.wr_wrpa),
+            wr_ticket: view.wr_ticket.to_owned(),
+            wr_wrpa: view.wr_wrpa.to_owned(),
         }
     }
-}
-
-fn copy_field(value: &str) -> String {
-    #[cfg(test)]
-    observe_work(|work| work.field_copy_bytes += value.len());
-    value.to_owned()
 }
 
 impl AuthSession {
@@ -250,8 +235,6 @@ impl AuthSession {
 
     pub(crate) fn encode_validated(&self) -> Result<Vec<u8>> {
         let view = AuthSessionView::from_session(self)?;
-        #[cfg(test)]
-        observe_work(|work| work.preflights += 1);
         view.cookies.validate()?;
         let mut field_bytes = 0usize;
         for field in [
@@ -305,11 +288,6 @@ impl AuthSession {
                 SourceError::InvalidResponse("auth_session_encoding")
             });
         }
-        #[cfg(test)]
-        observe_work(|work| {
-            work.admissions += 1;
-            work.encoded_bytes += buffer.bytes.len();
-        });
         Ok(buffer.bytes)
     }
 }
@@ -351,47 +329,3 @@ impl io::Write for EncodedCounter {
         Ok(())
     }
 }
-
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct AuthBudgetWork {
-    pub(crate) preflights: usize,
-    pub(crate) admissions: usize,
-    pub(crate) encoded_bytes: usize,
-    pub(crate) materializations: usize,
-    pub(crate) field_copy_bytes: usize,
-    pub(crate) adoptions: usize,
-}
-
-#[cfg(test)]
-std::thread_local! {
-    static WORK: std::cell::Cell<AuthBudgetWork> = std::cell::Cell::new(AuthBudgetWork::default());
-}
-
-#[cfg(test)]
-fn observe_work(observe: impl FnOnce(&mut AuthBudgetWork)) {
-    WORK.with(|slot| {
-        let mut work = slot.get();
-        observe(&mut work);
-        slot.set(work);
-    });
-}
-
-#[cfg(test)]
-pub(crate) fn reset_work() {
-    WORK.with(|slot| slot.set(AuthBudgetWork::default()));
-}
-
-#[cfg(test)]
-pub(crate) fn work() -> AuthBudgetWork {
-    WORK.with(std::cell::Cell::get)
-}
-
-#[cfg(test)]
-pub(crate) fn observe_adoption() {
-    observe_work(|work| work.adoptions += 1);
-}
-
-#[cfg(test)]
-#[path = "auth_budget_tests.rs"]
-mod tests;

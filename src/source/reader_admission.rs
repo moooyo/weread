@@ -1,5 +1,4 @@
 //! Shared decoded Reader response admission, independent of chapter scheduling.
-#![cfg_attr(not(test), allow(dead_code))]
 
 use super::{Result, SourceError};
 use std::sync::{
@@ -9,8 +8,10 @@ use std::sync::{
 use std::time::Instant;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+#[cfg(test)]
 pub(crate) const READER_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 const READER_CREDIT_BYTES: usize = 64 * 1024;
+#[cfg(test)]
 const READER_PARSER_WORKERS: usize = 2;
 const RESPONSE_TIERS: [usize; 6] = [
     512 * 1024,
@@ -91,6 +92,7 @@ pub(crate) struct ReaderAdmission {
     peak_response_allowance_bytes: AtomicUsize,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ReaderAdmissionSnapshot {
     pub(crate) budget_bytes: usize,
@@ -108,10 +110,12 @@ pub(crate) struct ReaderAdmissionSnapshot {
 }
 
 impl ReaderAdmission {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
         Self::with_budget(READER_BUDGET_BYTES, READER_PARSER_WORKERS)
     }
 
+    #[cfg(test)]
     fn with_budget(budget_bytes: usize, parser_workers: usize) -> Self {
         assert!(budget_bytes > 0 && budget_bytes % READER_CREDIT_BYTES == 0);
         assert!(budget_bytes <= READER_BUDGET_BYTES);
@@ -139,17 +143,11 @@ impl ReaderAdmission {
         Self::with_budget(budget_bytes, parser_workers)
     }
 
-    #[cfg(test)]
-    pub(crate) fn close(&self) {
-        // App recovery fixtures may deny new Reader requests without adding
-        // a production shutdown policy or bypassing the actual admission path.
-        self.bytes.close();
-    }
-
     fn budget_bytes(&self) -> usize {
         self.credits * READER_CREDIT_BYTES
     }
 
+    #[cfg(test)]
     pub(crate) fn snapshot(&self) -> ReaderAdmissionSnapshot {
         ReaderAdmissionSnapshot {
             budget_bytes: self.budget_bytes(),
