@@ -167,6 +167,8 @@ struct PerfBenchReport {
     mode: &'static str,
     device: &'static str,
     screen: String,
+    after_open_ms: f64,
+    first_screen_submit_ms: f64,
     first_screen_ms: f64,
     prewarmed_before_bench: bool,
     total_turns: usize,
@@ -174,6 +176,7 @@ struct PerfBenchReport {
     full_refresh_turns: usize,
     warm_hit_count: usize,
     cold_miss_count: usize,
+    page_turn_render_p50_ms: f64,
     page_turn_p50_ms: f64,
     page_turn_p95_ms: f64,
     page_turn_mean_ms: f64,
@@ -182,6 +185,8 @@ struct PerfBenchReport {
     page_turn_min_ms: f64,
     page_turn_max_ms: f64,
     page_turns_ms: Vec<f64>,
+    fast_page_turn_p50_ms: f64,
+    fast_page_turn_waveform: String,
     fonts_source: String,
     shared_store_root: String,
 }
@@ -193,8 +198,10 @@ fn run_bench_with_backend<B: DisplayBackend>(
     mut rt: EinkRuntime<WereadEinkApp, B>,
     out_path: &PathBuf,
 ) -> Result<()> {
-    // Frame 0: measure real first screen (including wait_for_complete).
+    let after_open_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    // Frame 0: measure real first screen (both CPU submit and full EPDC complete).
     let _ = rt.render_frame(RefreshIntent::FastFirstScreen { fast_text: true })?;
+    let first_screen_submit_ms = t0.elapsed().as_secs_f64() * 1000.0;
     rt.backend_mut().wait_for_complete()?;
     let first_screen_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -221,7 +228,14 @@ fn run_bench_with_backend<B: DisplayBackend>(
             chapter_index: Some(0),
         })?;
         rt.backend_mut().wait_for_complete()?;
-        can_turn = rt.app().screen == Screen::Reader && rt.app().reader.page_count() > 1;
+        can_turn = rt.app().screen == Screen::Reader;
+    }
+    if can_turn {
+        let theme = *rt.theme();
+        rt.app_mut().ensure_multi_page_bench_chapter(&theme);
+        let _ = rt.render_frame(RefreshIntent::UiNormal)?;
+        rt.backend_mut().wait_for_complete()?;
+        can_turn = rt.app().reader.page_count() > 1;
     }
 
     // Configure non-flashing cadence for continuous turns so full-refresh
@@ -233,6 +247,7 @@ fn run_bench_with_backend<B: DisplayBackend>(
     });
 
     let turn_count = if can_turn { 10 } else { 0 };
+    let mut render_samples_ms: Vec<f64> = Vec::with_capacity(turn_count);
     let continuous = measure_continuous_turns(
         format!("weread-{mode}"),
         turn_count,
@@ -244,17 +259,18 @@ fn run_bench_with_backend<B: DisplayBackend>(
             runtime.app_mut().reader.clear_prelayout_cache();
             runtime.fonts_mut().atlas_mut().clear();
         },
-        |runtime, step| {
+        |runtime, _step| {
             let misses_before = runtime.fonts().atlas().misses();
-            let action = if step % 2 == 0
-                || runtime.app().reader.page_index() + 1 < runtime.app().reader.page_count()
-            {
-                Action::ReaderNextPage { swipe: None }
-            } else {
-                Action::ReaderPrevPage { swipe: None }
-            };
+            let action =
+                if runtime.app().reader.page_index() + 1 < runtime.app().reader.page_count() {
+                    Action::ReaderNextPage { swipe: None }
+                } else {
+                    Action::ReaderPrevPage { swipe: None }
+                };
+            let turn_t0 = Instant::now();
             let flashing = match runtime.dispatch(action) {
                 Ok(plan) => {
+                    render_samples_ms.push(turn_t0.elapsed().as_secs_f64() * 1000.0);
                     let _ = runtime.backend_mut().wait_for_complete();
                     plan.flashing
                 }
@@ -272,6 +288,44 @@ fn run_bench_with_backend<B: DisplayBackend>(
             }
         },
     );
+
+    // Measure 6 consecutive Fast-preset turns (`RefreshPreset::Fast`).
+    let mut fast_ms: Vec<f64> = Vec::new();
+    let mut fast_waveform = String::from("None");
+    if can_turn {
+        rt.set_refresh_policy(RefreshPolicyConfig {
+            preset: RefreshPreset::Fast,
+            reader_full_every: 20,
+            ..RefreshPolicyConfig::default()
+        });
+        for _ in 0..6 {
+            let action = if rt.app().reader.page_index() > 0 {
+                Action::ReaderPrevPage { swipe: None }
+            } else {
+                Action::ReaderNextPage { swipe: None }
+            };
+            let ft0 = Instant::now();
+            let plan = rt.dispatch(action)?;
+            rt.backend_mut().wait_for_complete()?;
+            if !plan.flashing {
+                fast_ms.push(ft0.elapsed().as_secs_f64() * 1000.0);
+                fast_waveform = format!("{:?}", plan.waveform);
+            }
+        }
+    }
+    fast_ms.sort_by(|a, b| a.total_cmp(b));
+    let fast_p50 = if fast_ms.is_empty() {
+        0.0
+    } else {
+        fast_ms[fast_ms.len() / 2]
+    };
+
+    render_samples_ms.sort_by(|a, b| a.total_cmp(b));
+    let render_p50 = if render_samples_ms.is_empty() {
+        0.0
+    } else {
+        render_samples_ms[render_samples_ms.len() / 2]
+    };
 
     rt.app_mut().flush_reader_progress_local();
 
@@ -295,6 +349,8 @@ fn run_bench_with_backend<B: DisplayBackend>(
         } else {
             screen_arg.to_owned()
         },
+        after_open_ms,
+        first_screen_submit_ms,
         first_screen_ms,
         prewarmed_before_bench: continuous.prewarmed_before_bench,
         total_turns: continuous.total_turns,
@@ -302,6 +358,7 @@ fn run_bench_with_backend<B: DisplayBackend>(
         full_refresh_turns: continuous.full_refresh_turns,
         warm_hit_count: continuous.warm_hit_count,
         cold_miss_count: continuous.cold_miss_count,
+        page_turn_render_p50_ms: render_p50,
         page_turn_p50_ms: p50,
         page_turn_p95_ms: p95,
         page_turn_mean_ms: mean,
@@ -310,6 +367,8 @@ fn run_bench_with_backend<B: DisplayBackend>(
         page_turn_min_ms: min_ms,
         page_turn_max_ms: max_ms,
         page_turns_ms,
+        fast_page_turn_p50_ms: fast_p50,
+        fast_page_turn_waveform: fast_waveform,
         fonts_source: rt.app().font_source_label.clone(),
         shared_store_root: rt.app().shared_store_root.display().to_string(),
     };
@@ -322,12 +381,16 @@ fn run_bench_with_backend<B: DisplayBackend>(
     let json = serde_json::to_string_pretty(&report)?;
     fs::write(out_path, json)?;
     println!(
-        "weread bench ({mode}, {}): first_screen={:.2}ms, p50={:.2}ms, p95={:.2}ms, max={:.2}ms (warm={}, cold={})",
+        "weread bench ({mode}, {}): first_screen={:.2}ms (open={:.2}ms, submit={:.2}ms), p50={:.2}ms (render={:.2}ms), p95={:.2}ms, fast_{}={:.2}ms (warm={}, cold={})",
         report.device,
         first_screen_ms,
+        after_open_ms,
+        first_screen_submit_ms,
         p50,
+        render_p50,
         p95,
-        max_ms,
+        report.fast_page_turn_waveform,
+        fast_p50,
         report.warm_hit_count,
         report.cold_miss_count
     );

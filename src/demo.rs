@@ -14,8 +14,10 @@ pub fn seed(store: &Store) -> Result<()> {
     }
     let rows: Vec<DemoBook> =
         serde_json::from_slice(kindle_fonts::cold_deferred_bytes!("../assets/demo/catalog.json"))?;
-    for (index, row) in rows.into_iter().enumerate() {
-        store.upsert_book(&Book {
+    let demo_books: Vec<Book> = rows
+        .into_iter()
+        .enumerate()
+        .map(|(index, row)| Book {
             id: format!("demo-{index}"),
             title: row.title,
             author: row.author,
@@ -27,12 +29,15 @@ pub fn seed(store: &Store) -> Result<()> {
             updated: index == 1 || index == 4,
             on_shelf: true,
             ..Default::default()
-        })?;
-    }
+        })
+        .collect();
+    store.upsert_books(&demo_books)?;
     let chapters: Vec<DemoChapter> =
         serde_json::from_slice(kindle_fonts::cold_deferred_bytes!("../assets/demo/chapters.json"))?;
-    for (index, chapter) in chapters.into_iter().enumerate() {
-        store.upsert_chapter(&Chapter {
+    let demo_chapters: Vec<Chapter> = chapters
+        .into_iter()
+        .enumerate()
+        .map(|(index, chapter)| Chapter {
             id: format!("demo-chapter-{index}"),
             book_id: "demo-0".into(),
             index: index as u32,
@@ -41,8 +46,9 @@ pub fn seed(store: &Store) -> Result<()> {
             body: Some(chapter.body),
             content_status: crate::domain::ContentStatus::Full,
             ..Chapter::default()
-        })?;
-    }
+        })
+        .collect();
+    store.upsert_chapters(&demo_chapters)?;
     store.save_position(&ReadingPosition {
         book_id: "demo-0".into(),
         device: "demo".into(),
@@ -74,6 +80,8 @@ fn seed_feeds(store: &Store) -> Result<()> {
         ..Default::default()
     };
     let mut articles = Vec::new();
+    let mut feed_books = Vec::new();
+    let mut feed_chapters = Vec::new();
     for (index, chapter) in store.chapters("demo-0")?.into_iter().enumerate() {
         let id = format!("demo-article-{index}");
         let body = chapter.body.unwrap_or_default();
@@ -89,14 +97,14 @@ fn seed_feeds(store: &Store) -> Result<()> {
             published_at: (Utc::now() - Duration::days(index as i64)).timestamp(),
             ..Default::default()
         });
-        store.upsert_book(&Book {
+        feed_books.push(Book {
             id: format!("article:{id}"),
             title: chapter.title.clone(),
             source: "demo-article".into(),
             total_chapters: 1,
             ..Default::default()
-        })?;
-        store.upsert_chapter(&Chapter {
+        });
+        feed_chapters.push(Chapter {
             id: format!("article:{id}:0"),
             book_id: format!("article:{id}"),
             index: 0,
@@ -105,13 +113,15 @@ fn seed_feeds(store: &Store) -> Result<()> {
             body: Some(body.clone()),
             content_status: crate::domain::ContentStatus::Full,
             ..Chapter::default()
-        })?;
+        });
         let html = body
             .split('\n')
             .map(|paragraph| format!("<p>{paragraph}</p>"))
             .collect::<String>();
         store.set_setting(&format!("article.html:{id}"), &html)?;
     }
+    store.upsert_books(&feed_books)?;
+    store.upsert_chapters(&feed_chapters)?;
     let mut publications = std::collections::BTreeMap::new();
     publications.insert(account.id.clone(), articles);
     store.set_setting("mp.accounts", &vec![account])?;

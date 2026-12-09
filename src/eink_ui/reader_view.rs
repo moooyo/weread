@@ -321,6 +321,7 @@ pub struct ReaderState {
     pub preparsed_neighbors: HashMap<u32, ParsedChapterContent>,
     pub ink_store: InkAnnotationStore,
     pub ink_path: PathBuf,
+    ink_loaded: bool,
     pub layout_config: LayoutConfig,
 
     pub chrome_visible: bool,
@@ -386,8 +387,10 @@ impl ReaderState {
         );
         unified.panel.extensions = default_weread_extension_slots();
 
+        // Defer loading `ink-annotations.kink` until the reader is actually opened
+        // so cold startup on Library skips ink file I/O before Frame #1.
         let ink_path = data_dir.join("ink-annotations.kink");
-        let ink_store = InkAnnotationStore::load_or_empty(&ink_path).unwrap_or_default();
+        let ink_store = InkAnnotationStore::default();
 
         Self {
             book_id: String::new(),
@@ -412,6 +415,7 @@ impl ReaderState {
             preparsed_neighbors: HashMap::new(),
             ink_store,
             ink_path,
+            ink_loaded: false,
             layout_config: LayoutConfig::default(),
             chrome_visible: false,
             sub_panel: ReaderSubPanel::None,
@@ -500,6 +504,44 @@ impl ReaderState {
             .to_layout_config(theme.logical_width as f32, theme.logical_height as f32, None)
     }
 
+    /// Lazily load persisted Scribe EMR ink strokes on first reader entry.
+    pub fn ensure_ink_loaded(&mut self) {
+        if self.ink_loaded {
+            return;
+        }
+        self.ink_loaded = true;
+        if let Ok(loaded) = InkAnnotationStore::load_or_empty(&self.ink_path) {
+            self.ink_store = loaded;
+        }
+    }
+
+    /// Compute the 64-bit page text anchor hash in place without cloning `book_id`.
+    #[inline]
+    fn current_page_anchor_hash(&self) -> u64 {
+        let Some(page) = self.current_page() else {
+            return 0;
+        };
+        let start = page.byte_start.min(self.source.len());
+        let end = page.byte_end.min(self.source.len()).max(start);
+        if start < end
+            && self.source.is_char_boundary(start)
+            && self.source.is_char_boundary(end)
+        {
+            page_anchor_hash(&self.source[start..end])
+        } else {
+            start as u64
+        }
+    }
+
+    /// Lightweight per-page-turn sync into `ReaderController` avoiding chapter-title
+    /// and book-id allocations on every clean turn (`sync_unified_controller` runs
+    /// whenever chapter changes or reader chrome opens).
+    fn sync_unified_page_turn(&mut self) {
+        self.unified
+            .set_position_anchors(self.current_byte_offset(), self.current_page_anchor_hash());
+        self.unified.set_chrome_visible(self.chrome_visible);
+    }
+
     /// Sync chapter/page/chrome metadata into the unified `ReaderController`.
     pub fn sync_unified_controller(&mut self) {
         self.unified.set_chapter_info(
@@ -511,8 +553,7 @@ impl ReaderState {
         );
         self.unified.set_position_anchors(
             self.current_byte_offset(),
-            self.current_annotation_key()
-                .map_or(0, |k| k.page_anchor),
+            self.current_page_anchor_hash(),
         );
         self.unified.set_chrome_visible(self.chrome_visible);
         if self.chrome_visible {
@@ -850,14 +891,14 @@ impl ReaderState {
     /// Turn one page forward via [`BookReaderController::turn_next`].
     pub fn turn_next(&mut self, swipe: Option<SwipeDirection>) -> PageTurnOutcome {
         let out = self.controller.turn_next(swipe, Instant::now());
-        self.sync_unified_controller();
+        self.sync_unified_page_turn();
         out
     }
 
     /// Turn one page backward via [`BookReaderController::turn_prev`].
     pub fn turn_prev(&mut self, swipe: Option<SwipeDirection>) -> PageTurnOutcome {
         let out = self.controller.turn_prev(swipe, Instant::now());
-        self.sync_unified_controller();
+        self.sync_unified_page_turn();
         out
     }
 
@@ -1060,15 +1101,31 @@ pub fn render_reader_screen(
         );
         return;
     };
-    let toc = reader.toc_items();
+    // Avoid O(chapters) Vec<TocItem> allocations on every clean page turn; only
+    // materialize TOC entries when the TOC tab is actually open.
+    let toc_storage;
+    let toc: &[TocItem] = if reader.chrome_visible
+        && reader.unified.panel.active_tab == ReaderPanelTab::Toc
+    {
+        toc_storage = reader.toc_items();
+        &toc_storage
+    } else {
+        &[]
+    };
+
+    let show_notes = reader.chrome_visible
+        && reader.sub_panel == ReaderSubPanel::Notes
+        && reader.unified.lightbox().is_none();
+
+    if !show_notes && toast_msg.is_none() {
+        render_reader_view_mapped(ui, &reader.unified, &scene, toc, Action::Reader);
+        return;
+    }
 
     ui.zstack(LayoutStyle::fill(), |ui| {
-        render_reader_view_mapped(ui, &reader.unified, &scene, &toc, Action::Reader);
+        render_reader_view_mapped(ui, &reader.unified, &scene, toc, Action::Reader);
 
-        if reader.chrome_visible
-            && reader.sub_panel == ReaderSubPanel::Notes
-            && reader.unified.lightbox().is_none()
-        {
+        if show_notes {
             render_weread_notes_overlay(ui, reader);
         }
 

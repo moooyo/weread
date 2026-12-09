@@ -434,7 +434,11 @@ impl WereadEinkApp {
         // Defer CoverCache::open (second SQLite DB) and cover image decoding
         // until after Frame #1 paints so cold/warm startup skips cover I/O.
         let covers = CoverCache::empty();
-        let persisted_session = SessionFile::new(&config.data_dir).load().ok().flatten();
+        let persisted_session = if config.demo {
+            None
+        } else {
+            SessionFile::new(&config.data_dir).load().ok().flatten()
+        };
         let account_label = persisted_session
             .as_ref()
             .filter(|s| s.is_configured())
@@ -615,11 +619,35 @@ impl WereadEinkApp {
             .map(|b| b.id.clone())
     }
 
+    /// Ensure the active reader chapter spans multiple pages for honest
+    /// continuous page-turn benchmarking when a short demo chapter fits on 1 page
+    /// on Kindle Scribe (`930x1240`). Invoked strictly AFTER Frame #1 completes.
+    pub fn ensure_multi_page_bench_chapter(&mut self, theme: &ThemeMetrics) {
+        if self.screen != Screen::Reader || self.reader.page_count() >= 12 {
+            return;
+        }
+        let seed_text = if self.reader.source.trim().is_empty() {
+            "晋太元中，武陵人捕鱼为业。缘溪行，忘路之远近。忽逢桃花林，夹岸数百步，中无杂树，芳草鲜美，落英缤纷。"
+                .to_owned()
+        } else {
+            self.reader.source.to_string()
+        };
+        let mut expanded = String::with_capacity(seed_text.len() * 24);
+        for para_idx in 0..24 {
+            if para_idx > 0 {
+                expanded.push_str("\n\n");
+            }
+            expanded.push_str(&seed_text);
+        }
+        self.reader.source = Arc::from(expanded);
+        let measurer = self.active_measurer();
+        let _ = self.reader.repaginate(theme, measurer, Some(0));
+    }
+
     /// Startup Frame #1 path: read book metadata only without opening the
-    /// cover SQLite cache or decoding covers for the entire library.
+    /// cover SQLite cache, decoding covers, or cloning into `search_results`.
     pub fn reload_library_startup(&mut self) {
         self.library_books = self.store.book_metadata().unwrap_or_default();
-        self.search_results = self.library_books.clone();
     }
 
     /// Dispatch off-UI-thread cover disk-probe / network-fetch + `WRG8` decode
@@ -726,6 +754,7 @@ impl WereadEinkApp {
         theme: &ThemeMetrics,
     ) {
         self.flush_reader_progress_local();
+        self.reader.ensure_ink_loaded();
         self.theme_snapshot = *theme;
         let book = self.store.book(book_id).ok().flatten();
         let chapters = self.store.chapter_metadata(book_id).unwrap_or_default();
