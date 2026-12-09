@@ -8,8 +8,167 @@ author = "Kindle Dev Kit"
 
 [build]
 features = ["kindle"]
+features_env = "WEREAD_KINDLE_FEATURES"
 default_args = ["--kindle"]
+symbol_order_file = "packaging/kindle/startup-trace-symbols.txt"
+symbol_order_profile = "packaging/kindle/symbol-order-profile.json"
+symbol_ordering_env = "WEREAD_SYMBOL_ORDERING"
+offline = false
+
+[[build.helpers]]
+name = "weread-frame-guard"
+target = "arm-linux-gnueabihf.2.17"
+cflags = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-s"]
+x11_header_root = true
+sources = ["packaging/kindle/frame_guard.c"]
+ldflags = ["-ldl"]
+
+[[build.helpers]]
+name = "weread-native-query"
+target = "arm-linux-gnueabihf.2.4"
+cflags = [
+  "-mcpu=cortex_a8",
+  "-mfpu=vfpv3-d16",
+  "-mfloat-abi=hard",
+  "-std=c11",
+  "-O2",
+  "-Wall",
+  "-Wextra",
+  "-Werror",
+  "-fstack-protector-strong",
+  "-fPIE",
+  "-pie",
+  "-Wl,-z,relro,-z,now",
+  "-s",
+]
+include_dirs = ["{kdk}/c/dbus_lipc", "{kdk}/c/native_query"]
+sources = [
+  "packaging/kindle/native_query.c",
+  "{kdk}/c/dbus_lipc/kindle_dbus.c",
+  "{kdk}/c/native_query/kindle_native_query.c",
+  "{kdk}/c/native_query/kindle_evdev_probe.c",
+  "{kdk}/c/native_query/kindle_startup_snapshot.c",
+]
+ldflags = ["-ldl"]
+
+[launcher]
+sources = ["packaging/kindle/weread_launcher.c", "packaging/kindle/weread_supervisor.c"]
+cpu = "cortex_a7"
+cflags = ["-Os", "-pthread", "-s"]
 
 [kual]
 enabled = true
 name = "WeRead"
+
+[staging]
+dir = "dist/kindle"
+fast_dir = "dist/kindle-fast"
+clean_all = false
+clean_dirs = [
+  "weread/app/weread-wifi-helper",
+  "weread/app/weread-eink",
+  "weread/app/licenses/backend",
+  "weread/app/licenses/core",
+  "weread/app/licenses/renderer",
+  "weread/app/licenses/swash",
+  "weread/app/licenses/zeno",
+]
+notices_dir = "weread/app/licenses/kindle-dev-kit"
+use_declarative_kual = false
+
+[[staging.files]]
+src = "{profile_dir}/weread-frame-guard"
+dst = "weread/app/weread-frame-guard"
+mode = "0755"
+
+[[staging.files]]
+src = "{profile_dir}/weread-native-query"
+dst = "weread/app/weread-native-query"
+mode = "0755"
+
+[[staging.files]]
+src = "packaging/kindle/launch.sh"
+dst = "weread/launch.sh"
+mode = "0755"
+
+[[staging.files]]
+src = "{kdk}/sh/kindle-launcher-lib.sh"
+dst = "weread/app/lib/kindle-launcher-lib.sh"
+
+[[staging.files]]
+src = "packaging/kindle/document-launcher.sh"
+dst = "documents/weread.sh"
+mode = "0755"
+
+[[staging.files]]
+src = "packaging/kindle/device-profile.example"
+dst = "weread/app/config/device-profile.example"
+
+[[staging.files]]
+src = "packaging/kindle/device-allowlist.example"
+dst = "weread/app/config/device-allowlist.example"
+
+[[staging.files]]
+src = "packaging/kindle/manifest.draft.json"
+dst = "weread/app/manifest.draft.json"
+
+[[staging.files]]
+src = "THIRD_PARTY_NOTICES.md"
+dst = "weread/app/THIRD_PARTY_NOTICES.md"
+
+[[staging.files]]
+src = "packaging/kindle/README.md"
+dst = "weread/app/README.md"
+
+[[staging.files]]
+src = "assets/fonts/OFL.txt"
+dst = "weread/app/licenses/fonts/OFL.txt"
+
+[[staging.files]]
+src = "assets/fonts/NOTICES.txt"
+dst = "weread/app/licenses/fonts/NOTICES.txt"
+
+[[staging.files]]
+src = "assets/fonts/manifest.json"
+dst = "weread/app/licenses/fonts/manifest.json"
+
+[[staging.files]]
+src = "{kdk}/assets/fonts/NotoSansCJK-LICENSE.txt"
+dst = "weread/app/licenses/fonts/NotoSansCJK-LICENSE.txt"
+
+[[staging.files]]
+src = "{kdk}/assets/fonts/NotoSerifCJK-LICENSE.txt"
+dst = "weread/app/licenses/fonts/NotoSerifCJK-LICENSE.txt"
+
+[[staging.files]]
+src = "{kdk}/assets/pinyin/LICENSE-AOSP.txt"
+dst = "weread/app/licenses/pinyin/LICENSE-AOSP.txt"
+
+[[staging.files]]
+src = "assets/pinyin/*.txt"
+dst = "weread/app/licenses/pinyin"
+glob = true
+optional = true
+
+[[staging.files]]
+src = "assets/pinyin/*.md"
+dst = "weread/app/licenses/pinyin"
+glob = true
+optional = true
+
+[[staging.files]]
+src = "{kdk}/vendor/zip/LICENSE"
+dst = "weread/app/licenses/zip/LICENSE"
+
+[[staging.files]]
+src = "{kdk}/vendor/zip/UPSTREAM_REVISION"
+dst = "weread/app/licenses/zip/UPSTREAM_REVISION"
+
+[[staging.files]]
+src = "{kdk}/vendor/zip/PATCHES.md"
+dst = "weread/app/licenses/zip/PATCHES.md"
+
+[package]
+mode = "check_staging"
+static_arm = ["weread/app/weread", "weread/app/weread-launcher"]
+dynamic_arm = ["weread/app/weread-frame-guard", "weread/app/weread-native-query"]
