@@ -1600,17 +1600,9 @@ impl WereadEinkApp {
 }
 
 fn load_bounded_annotations(store: &Store, book_id: &str, max_rows: usize) -> Vec<Annotation> {
-    let Ok(page) = store.annotation_headers_page(book_id, 0, max_rows) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for chunk in page.headers.chunks(16) {
-        let keys: Vec<_> = chunk.iter().map(|h| h.key.clone()).collect();
-        if let Ok(records) = store.annotation_records(book_id, &keys) {
-            out.extend(records);
-        }
-    }
-    out
+    store
+        .list_book_annotations(book_id, max_rows)
+        .unwrap_or_default()
 }
 
 fn load_bounded_bookmarks(store: &Store, book_id: &str, max_rows: usize) -> Vec<Bookmark> {
