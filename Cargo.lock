@@ -979,7 +979,6 @@ dependencies = [
  "kindle-ipc",
  "kindle-storage",
  "libc",
- "log",
 ]
 
 [[package]]
