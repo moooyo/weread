@@ -1013,6 +1013,71 @@ impl WereadEinkApp {
         self.flush_reader_progress_at(Instant::now());
     }
 
+    /// True only when direct Scribe EMR stylus ink annotation should be active:
+    /// on the Reader screen, with chrome/menus hidden, and the EMR ink toggle on.
+    pub fn is_ink_drawing_active(&self) -> bool {
+        self.screen == Screen::Reader
+            && !self.reader.chrome_visible
+            && matches!(
+                self.reader.unified.panel.profile,
+                ControlProfile::Text(ref txt) if txt.emr_ink_enabled
+            )
+    }
+
+    /// Record a Scribe Wacom EMR stylus event directly into `InkAnnotationStore`
+    /// on pen-up so strokes are never lost if the user sleeps or exits without
+    /// triggering another UI repaint.
+    pub fn record_stylus_event(&mut self, ev: kindle_eink_ui::StylusEvent) {
+        use kindle_eink_ui::stylus::{StylusEvent, StylusPoint, StylusStroke, StylusTool};
+        use kindle_hw::refresh::PhysicalRect;
+
+        if !self.is_ink_drawing_active() {
+            self.reader.active_stylus_stroke = None;
+            return;
+        }
+        let Some(page_key) = self.reader.current_annotation_key() else {
+            self.reader.active_stylus_stroke = None;
+            return;
+        };
+        match ev {
+            StylusEvent::Down(sample) => {
+                let mut stroke =
+                    StylusStroke::new(sample.tool, sample.max_pressure, 1.5, 4.5, 16.0, 0);
+                stroke.push(StylusPoint::from_sample(sample));
+                self.reader.active_stylus_stroke = Some(stroke);
+            }
+            StylusEvent::Move(sample) => {
+                if let Some(stroke) = self.reader.active_stylus_stroke.as_mut() {
+                    stroke.push(StylusPoint::from_sample(sample));
+                }
+            }
+            StylusEvent::Up(sample) => {
+                if let Some(mut stroke) = self.reader.active_stylus_stroke.take() {
+                    stroke.push(StylusPoint::from_sample(sample));
+                    match stroke.tool {
+                        StylusTool::Pen => {
+                            self.reader.ink_store.add_stroke(page_key, stroke);
+                        }
+                        StylusTool::Rubber => {
+                            if let Some(bounds) = stroke.bounds() {
+                                let expanded = PhysicalRect {
+                                    x: bounds.x.saturating_sub(16),
+                                    y: bounds.y.saturating_sub(16),
+                                    width: bounds.width.saturating_add(32),
+                                    height: bounds.height.saturating_add(32),
+                                };
+                                self.reader
+                                    .ink_store
+                                    .erase_strokes_in_rect(&page_key, expanded);
+                            }
+                        }
+                    }
+                }
+            }
+            StylusEvent::Hover(_) | StylusEvent::HoverEnd { .. } => {}
+        }
+    }
+
     /// Deterministic variant of [`Self::flush_reader_progress_local`] taking
     /// an explicit [`Instant`] (for unit-testing real `elapsed_seconds` tracking).
     pub fn flush_reader_progress_at(&mut self, now: Instant) -> u32 {

@@ -476,7 +476,7 @@ fn run_kindle_mode(t0: Instant, args: &CliArgs, config: EinkAppConfig) -> Result
     use kindle_book_kit::AnnotationPageKey;
     use kindle_eink_ui::{
         DamageRegion, EventLoopCore, FrontlightControl, InkFastPathConfig, KindleRunConfig,
-        StylusTool, SurfaceClass, SysfsFrontlightBackend, open_hardware_with_supervisor,
+        SurfaceClass, SysfsFrontlightBackend, open_hardware_with_supervisor,
         run_kindle_event_loop_with_stylus,
     };
     use kindle_hw::frontlight::LightCapabilities;
@@ -512,12 +512,13 @@ fn run_kindle_mode(t0: Instant, args: &CliArgs, config: EinkAppConfig) -> Result
     };
 
     let mut last_ink_key: Option<AnnotationPageKey> = None;
-    let mut committed_stroke_count: usize = 0;
 
     let mut core = EventLoopCore::new(rt)?
         .with_frontlight(frontlight_ctrl)
         .with_initial_refresh_intent(RefreshIntent::FastFirstScreen { fast_text: true })
+        .with_ink_enabled_gate(WereadEinkApp::is_ink_drawing_active)
         .with_sleep_cover_hook(|runtime, allow_cover| {
+            runtime.app_mut().flush_reader_progress_local();
             if allow_cover && runtime.app().preferences.sleep_cover {
                 runtime.app_mut().enter_sleep_cover();
                 let _ = runtime.render_frame(RefreshIntent::CleanFlash)?;
@@ -525,40 +526,11 @@ fn run_kindle_mode(t0: Instant, args: &CliArgs, config: EinkAppConfig) -> Result
                 runtime.app_mut().exit_sleep_cover();
                 Ok(true)
             } else {
-                runtime.app_mut().flush_reader_progress_local();
                 Ok(false)
             }
         })
         .with_ink_overlay_hook(move |runtime, ink, plan| {
-            // 1. Commit any newly completed strokes from `InkFastPath` into `InkAnnotationStore`.
-            if let Some(ref prev_key) = last_ink_key {
-                let strokes = ink.strokes();
-                if strokes.len() > committed_stroke_count {
-                    for stroke in &strokes[committed_stroke_count..] {
-                        match stroke.tool {
-                            StylusTool::Pen => {
-                                runtime
-                                    .app_mut()
-                                    .reader
-                                    .ink_store
-                                    .add_stroke(prev_key.clone(), stroke.clone());
-                            }
-                            StylusTool::Rubber => {
-                                if let Some(bounds) = stroke.bounds() {
-                                    runtime
-                                        .app_mut()
-                                        .reader
-                                        .ink_store
-                                        .erase_strokes_in_rect(prev_key, bounds);
-                                }
-                            }
-                        }
-                    }
-                    committed_stroke_count = strokes.len();
-                }
-            }
-
-            // 2. Track active reader page key (only overlay ink when reader chrome is hidden).
+            // Track active reader page key (only overlay ink when reader chrome is hidden).
             let current_key = if runtime.app().screen == Screen::Reader
                 && !runtime.app().reader.chrome_visible
             {
@@ -569,11 +541,10 @@ fn run_kindle_mode(t0: Instant, args: &CliArgs, config: EinkAppConfig) -> Result
 
             if current_key != last_ink_key {
                 ink.clear();
-                committed_stroke_count = 0;
                 last_ink_key = current_key.clone();
             }
 
-            // 3. Always replay persisted strokes from `InkAnnotationStore` AND live
+            // Always replay persisted strokes from `InkAnnotationStore` AND live
             // strokes from `InkFastPath` over re-rendered UI tiles.
             if let Some(ref key) = current_key {
                 let damage_rects = plan.active_rects();
@@ -609,6 +580,10 @@ fn run_kindle_mode(t0: Instant, args: &CliArgs, config: EinkAppConfig) -> Result
 
     if hw.stylus.is_some() {
         core.enable_ink_fast_path(InkFastPathConfig::default());
+        core = core.with_stylus_hook(|rt, ev| {
+            rt.app_mut().record_stylus_event(ev);
+            Ok(())
+        });
     }
 
     if let Some(ref hello) = hw.initial_hello {

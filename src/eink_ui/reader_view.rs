@@ -21,8 +21,8 @@ use kindle_book_kit::{
 };
 use kindle_eink_ui::{
     Align, BoxStyle, Edges, FontFamily, Gray, GrayImageRef, IconId, ImageFit, InlineImageSlot,
-    Justify, LayoutStyle, PressStyle, RectI32, RichTextSpan, Size, TextAlign, TextSpanStyle,
-    TextStyle, ThemeMetrics, Ui, action_button, icon_button, page_bar,
+    Justify, LayoutStyle, PressStyle, RectI32, RichTextSpan, Size, StylusStroke, TextAlign,
+    TextSpanStyle, TextStyle, ThemeMetrics, Ui, action_button, icon_button, page_bar,
 };
 use kindle_hw::profile::DeviceProfile;
 use kindle_hw::refresh::SwipeDirection;
@@ -322,6 +322,7 @@ pub struct ReaderState {
     pub ink_store: InkAnnotationStore,
     pub ink_path: PathBuf,
     ink_loaded: bool,
+    pub active_stylus_stroke: Option<StylusStroke>,
     pub layout_config: LayoutConfig,
 
     pub chrome_visible: bool,
@@ -416,6 +417,7 @@ impl ReaderState {
             ink_store,
             ink_path,
             ink_loaded: false,
+            active_stylus_stroke: None,
             layout_config: LayoutConfig::default(),
             chrome_visible: false,
             sub_panel: ReaderSubPanel::None,
