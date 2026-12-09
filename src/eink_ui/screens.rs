@@ -4,14 +4,32 @@
 
 use kindle_eink_ui::{
     Align, BoxStyle, Edges, GrayImageRef, IconId, ImageFit, Justify, LayoutStyle, PopoverItem,
-    PressStyle, Size, TextAlign, TextStyle, Ui, action_button, bottom_nav, cover_card, empty_state,
-    filter_chip, page_bar, page_header, popover_menu, sleep_screen, tab_strip, text_input, toast,
-    toggle_row, touch_keyboard,
+    PressStyle, Size, TextAlign, TextStyle, ThemeMetrics, Ui, action_button, bottom_nav,
+    cover_card, empty_state, filter_chip, page_bar, page_header, popover_menu, sleep_screen,
+    tab_strip, text_input, toast, toggle_row, touch_keyboard,
 };
 
 use crate::i18n;
 
 use super::{Action, AuxTab, LibraryFilter, LibrarySort, NavTab, WereadEinkApp};
+
+/// Responsive `(columns, rows_per_page)` for the Library cover grid across
+/// portrait and landscape orientations on KSC and KPW6.
+pub const fn library_grid_dims(t: &ThemeMetrics) -> (u16, usize) {
+    if t.landscape {
+        (4, 1)
+    } else if t.scribe {
+        (4, 2)
+    } else {
+        (3, 2)
+    }
+}
+
+/// Number of books shown per Library page for `t`.
+pub const fn library_page_size(t: &ThemeMetrics) -> usize {
+    let (cols, rows) = library_grid_dims(t);
+    (cols as usize) * rows
+}
 
 /// Render the shared 4-tab bottom navigation bar.
 fn render_bottom_nav(ui: &mut Ui<'_, Action>, active: NavTab) {
@@ -52,8 +70,7 @@ fn render_bottom_nav(ui: &mut Ui<'_, Action>, active: NavTab) {
 /// 1. Library / Bookshelf screen (KSC 4-col / KPW6 3-col cover grid).
 pub fn render_library_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
     let t = *ui.theme();
-    let cols: u16 = if t.scribe { 4 } else { 3 };
-    let rows_per_page: usize = 2;
+    let (cols, rows_per_page) = library_grid_dims(&t);
     let per_page = (cols as usize) * rows_per_page;
 
     let filtered = app.filtered_library_books();
@@ -223,7 +240,15 @@ pub fn render_bookstore_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
     let results = &app.search_results;
     let keyboard_open = app.ime.is_open();
     let per_page: usize = if keyboard_open {
-        if t.scribe { 5 } else { 3 }
+        if t.landscape {
+            if t.scribe { 3 } else { 1 }
+        } else if t.scribe {
+            5
+        } else {
+            3
+        }
+    } else if t.landscape {
+        if t.scribe { 6 } else { 4 }
     } else if t.scribe {
         10
     } else {
@@ -269,8 +294,21 @@ pub fn render_bookstore_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                         Some(Action::ClearSearchInput),
                     );
 
-                    // Recent query chips when input is empty.
-                    if app.search_input.is_empty() && !app.recent_queries.is_empty() {
+                    // Recent query chips when input is empty (bounded count + label
+                    // width on KPW6 so chips never overflow 636px, and hidden when
+                    // the touch keyboard is open in landscape).
+                    let show_recent = app.search_input.is_empty()
+                        && !app.recent_queries.is_empty()
+                        && !(keyboard_open && t.landscape);
+                    if show_recent {
+                        let max_chips = if t.scribe {
+                            4
+                        } else if t.landscape {
+                            3
+                        } else {
+                            2
+                        };
+                        let max_chars = if t.scribe { 10 } else { 8 };
                         ui.hstack(
                             LayoutStyle::fill_width()
                                 .with_gap(t.gap_sm)
@@ -280,13 +318,11 @@ pub fn render_bookstore_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                                     &recent_lbl,
                                     TextStyle::new(t.meta_size, t.palette.muted),
                                 );
-                                for q in
-                                    app.recent_queries.iter().take(if t.scribe { 4 } else { 3 })
-                                {
-                                    filter_chip(
+                                for q in app.recent_queries.iter().take(max_chips) {
+                                    let clamped = clamp_chip_label(q, max_chars);
+                                    recent_query_chip(
                                         ui,
-                                        q,
-                                        false,
+                                        &clamped,
                                         Action::ApplyRecentQuery(q.clone()),
                                     );
                                 }
@@ -421,8 +457,41 @@ pub fn render_detail_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
     };
 
     let cover = app.covers.get_loaded(&book.id);
-    let cover_w = if t.scribe { 180 } else { 132 };
-    let cover_h = if t.scribe { 248 } else { 184 };
+    let compact_landscape = !t.scribe && t.landscape;
+    let cover_w = if t.scribe {
+        if t.landscape { 150 } else { 180 }
+    } else if t.landscape {
+        100
+    } else {
+        132
+    };
+    let cover_h = if t.scribe {
+        if t.landscape { 200 } else { 248 }
+    } else if t.landscape {
+        128
+    } else {
+        184
+    };
+    let outer_pad = if compact_landscape {
+        Edges::vh(t.gap_sm, t.margin)
+    } else {
+        Edges::all(t.margin)
+    };
+    let outer_gap = if compact_landscape { t.gap_sm } else { t.gap_md };
+    let intro_lines = if t.scribe {
+        if t.landscape { 3 } else { 6 }
+    } else if t.landscape {
+        2
+    } else {
+        4
+    };
+    let preview_count = if t.scribe {
+        if t.landscape { 3 } else { 6 }
+    } else if t.landscape {
+        2
+    } else {
+        4
+    };
     let chapters_summary = i18n::format(
         "chapter_count_summary",
         &[
@@ -464,8 +533,8 @@ pub fn render_detail_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
 
             ui.vstack(
                 LayoutStyle::fill()
-                    .with_padding(Edges::all(t.margin))
-                    .with_gap(t.gap_md),
+                    .with_padding(outer_pad)
+                    .with_gap(outer_gap),
                 |ui| {
                     // Cover + title/author/stats block.
                     ui.hstack(
@@ -511,7 +580,7 @@ pub fn render_detail_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                                     &book.title,
                                     TextStyle::new(t.title_size, t.palette.ink)
                                         .with_bold(true)
-                                        .with_max_lines(2),
+                                        .with_max_lines(if compact_landscape { 1 } else { 2 }),
                                     LayoutStyle::fill_width(),
                                 );
                                 if !book.author.is_empty() {
@@ -520,7 +589,7 @@ pub fn render_detail_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                                         TextStyle::new(t.body_size, t.palette.secondary),
                                     );
                                 }
-                                if !book.category.is_empty() {
+                                if !book.category.is_empty() && !compact_landscape {
                                     ui.text(
                                         &book.category,
                                         TextStyle::new(t.caption_size, t.palette.muted),
@@ -528,7 +597,8 @@ pub fn render_detail_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                                 }
                                 ui.text_with_layout(
                                     &chapters_summary,
-                                    TextStyle::new(t.meta_size, t.palette.muted).with_max_lines(2),
+                                    TextStyle::new(t.meta_size, t.palette.muted)
+                                        .with_max_lines(if compact_landscape { 1 } else { 2 }),
                                     LayoutStyle::fill_width(),
                                 );
                                 ui.progress_bar(
@@ -573,8 +643,12 @@ pub fn render_detail_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                     };
                     ui.panel(
                         LayoutStyle::fill_width()
-                            .with_padding(Edges::all(t.gap_md))
-                            .with_gap(t.gap_sm),
+                            .with_padding(Edges::all(if compact_landscape {
+                                t.gap_sm
+                            } else {
+                                t.gap_md
+                            }))
+                            .with_gap(if compact_landscape { 4 } else { t.gap_sm }),
                         BoxStyle::bordered(
                             Some(t.palette.pale),
                             t.palette.weak_line,
@@ -588,7 +662,7 @@ pub fn render_detail_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                             ui.text_with_layout(
                                 intro,
                                 TextStyle::new(t.caption_size, t.palette.secondary)
-                                    .with_max_lines(if t.scribe { 6 } else { 4 }),
+                                    .with_max_lines(intro_lines),
                                 LayoutStyle::fill_width(),
                             );
                         },
@@ -602,7 +676,6 @@ pub fn render_detail_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                     if app.detail_chapters.is_empty() {
                         ui.text(&no_ch, TextStyle::new(t.caption_size, t.palette.muted));
                     } else {
-                        let preview_count = if t.scribe { 6 } else { 4 };
                         for ch in app.detail_chapters.iter().take(preview_count) {
                             let badge = if ch.cached {
                                 cached_lbl.as_str()
@@ -661,7 +734,14 @@ pub fn render_detail_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
 /// `render_qr_image_gray8`.
 pub fn render_auth_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
     let t = *ui.theme();
-    let qr_box_side = if t.scribe { 340 } else { 250 };
+    let compact_landscape = !t.scribe && t.landscape;
+    let qr_box_side = if t.scribe {
+        if t.landscape { 260 } else { 340 }
+    } else if t.landscape {
+        180
+    } else {
+        250
+    };
     let title = i18n::text("login_title");
     let scan_lbl = if app.auth_need_otp {
         i18n::text("login_code_hint")
@@ -684,10 +764,14 @@ pub fn render_auth_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
 
             ui.vstack(
                 LayoutStyle::fill()
-                    .with_padding(Edges::all(t.margin))
+                    .with_padding(if compact_landscape {
+                        Edges::vh(t.gap_sm, t.margin)
+                    } else {
+                        Edges::all(t.margin)
+                    })
                     .with_align(Align::Center)
                     .with_justify(Justify::Center)
-                    .with_gap(t.gap_md),
+                    .with_gap(if compact_landscape { t.gap_sm } else { t.gap_md }),
                 |ui| {
                     ui.text(
                         &scan_lbl,
@@ -942,7 +1026,13 @@ pub fn render_auxiliary_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
 
 fn render_notes_tab(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
     let t = *ui.theme();
-    let per_page = if t.scribe { 8 } else { 6 };
+    let per_page = if t.scribe {
+        if t.landscape { 5 } else { 8 }
+    } else if t.landscape {
+        3
+    } else {
+        6
+    };
     let total_pages = app.all_notes.len().div_ceil(per_page).max(1);
     let page = app.notes_page.min(total_pages - 1);
     let start = page * per_page;
@@ -950,7 +1040,10 @@ fn render_notes_tab(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
 
     ui.vstack(
         LayoutStyle::fill()
-            .with_padding(Edges::vh(t.gap_md, t.margin))
+            .with_padding(Edges::vh(
+                if t.landscape { t.gap_sm } else { t.gap_md },
+                t.margin,
+            ))
             .with_gap(t.gap_sm),
         |ui| {
             if app.all_notes.is_empty() {
@@ -1024,6 +1117,26 @@ fn render_notes_tab(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
 
 fn render_statistics_tab(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
     let t = *ui.theme();
+    let compact = !t.scribe || t.landscape;
+    let kpi_cols = if t.scribe || t.landscape { 4 } else { 2 };
+    let bar_count = if !t.scribe && t.landscape { 5 } else { 7 };
+    let bar_row_h = if t.scribe {
+        24
+    } else if t.landscape {
+        18
+    } else {
+        20
+    };
+    let bar_gap = if t.scribe && !t.landscape { t.gap_sm } else { 4 };
+    let rank_count = if t.scribe {
+        if t.landscape { 3 } else { 4 }
+    } else if t.landscape {
+        2
+    } else {
+        3
+    };
+    let panel_pad = if compact { t.gap_sm } else { t.gap_md };
+
     let report = &app.stats_report;
     let total_time = format_duration_minutes(report.seconds);
     let avg_time = format_duration_minutes(report.average_seconds);
@@ -1043,12 +1156,15 @@ fn render_statistics_tab(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
 
     ui.vstack(
         LayoutStyle::fill()
-            .with_padding(Edges::all(t.margin))
-            .with_gap(t.gap_md),
+            .with_padding(Edges::vh(
+                if t.landscape { t.gap_sm } else { t.gap_md },
+                t.margin,
+            ))
+            .with_gap(if compact { t.gap_sm } else { t.gap_md }),
         |ui| {
             // KPI summary strip.
             ui.grid(
-                if t.scribe { 4 } else { 2 },
+                kpi_cols,
                 LayoutStyle::fill_width().with_gap(t.gap_sm),
                 |ui| {
                     stat_tile(ui, &lbl_time, &total_time);
@@ -1061,8 +1177,8 @@ fn render_statistics_tab(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
             // Daily bars from `statistics::Report::bars`.
             ui.panel(
                 LayoutStyle::fill_width()
-                    .with_padding(Edges::all(t.gap_md))
-                    .with_gap(t.gap_sm),
+                    .with_padding(Edges::all(panel_pad))
+                    .with_gap(bar_gap),
                 BoxStyle::bordered(Some(t.palette.paper), t.palette.line, t.rule_width),
                 |ui| {
                     ui.text(
@@ -1076,19 +1192,23 @@ fn render_statistics_tab(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                         .max()
                         .unwrap_or(1)
                         .max(1);
-                    for bar in report.bars.iter().take(7) {
+                    let bar_start = report.bars.len().saturating_sub(bar_count);
+                    for bar in &report.bars[bar_start..] {
                         let ratio = (bar.seconds as f32) / (max_sec as f32);
                         let mins = format!("{}m", bar.seconds / 60);
                         ui.hstack(
                             LayoutStyle::fill_width()
-                                .with_height(Size::Fixed(24))
+                                .with_height(Size::Fixed(bar_row_h))
                                 .with_align(Align::Center)
                                 .with_gap(t.gap_sm),
                             |ui| {
                                 ui.text_with_layout(
                                     &bar.label,
                                     TextStyle::new(t.meta_size, t.palette.secondary),
-                                    LayoutStyle::fixed(if t.scribe { 84 } else { 64 }, 22),
+                                    LayoutStyle::fixed(
+                                        if t.scribe { 84 } else { 64 },
+                                        bar_row_h,
+                                    ),
                                 );
                                 ui.progress_bar(
                                     ratio,
@@ -1101,7 +1221,7 @@ fn render_statistics_tab(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                                     &mins,
                                     TextStyle::new(t.meta_size, t.palette.muted)
                                         .with_align(TextAlign::Right),
-                                    LayoutStyle::fixed(56, 22),
+                                    LayoutStyle::fixed(56, bar_row_h),
                                 );
                             },
                         );
@@ -1112,8 +1232,8 @@ fn render_statistics_tab(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
             // Top read books ranking.
             ui.panel(
                 LayoutStyle::fill_width()
-                    .with_padding(Edges::all(t.gap_md))
-                    .with_gap(t.gap_sm),
+                    .with_padding(Edges::all(panel_pad))
+                    .with_gap(bar_gap),
                 BoxStyle::bordered(Some(t.palette.paper), t.palette.line, t.rule_width),
                 |ui| {
                     ui.text(
@@ -1126,7 +1246,7 @@ fn render_statistics_tab(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                             TextStyle::new(t.caption_size, t.palette.muted),
                         );
                     } else {
-                        for (idx, rank) in report.ranking.iter().take(4).enumerate() {
+                        for (idx, rank) in report.ranking.iter().take(rank_count).enumerate() {
                             let dur = format_duration_minutes(rank.seconds);
                             let line = format!("{}. {}", idx + 1, rank.title);
                             ui.hstack(
@@ -1156,9 +1276,14 @@ fn render_statistics_tab(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
 
 fn stat_tile(ui: &mut Ui<'_, Action>, label: &str, value: &str) {
     let t = *ui.theme();
+    let pad = if t.scribe && !t.landscape {
+        t.gap_md
+    } else {
+        t.gap_sm
+    };
     ui.panel(
         LayoutStyle::fill_width()
-            .with_padding(Edges::all(t.gap_md))
+            .with_padding(Edges::all(pad))
             .with_gap(4),
         BoxStyle::bordered(Some(t.palette.pale), t.palette.line, t.rule_width),
         |ui| {
@@ -1173,6 +1298,8 @@ fn stat_tile(ui: &mut Ui<'_, Action>, label: &str, value: &str) {
 
 fn render_settings_tab(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
     let t = *ui.theme();
+    let compact_landscape = !t.scribe && t.landscape;
+    let stack_gap = if compact_landscape { 4 } else { t.gap_sm };
     let storage = &app.storage_summary;
     let device_info = format!(
         "{} ({}x{})  |  {}",
@@ -1224,53 +1351,60 @@ fn render_settings_tab(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
 
     ui.vstack(
         LayoutStyle::fill()
-            .with_padding(Edges::vh(t.gap_sm, 0))
-            .with_gap(t.gap_sm),
+            .with_padding(Edges::vh(stack_gap, 0))
+            .with_gap(stack_gap),
         |ui| {
             // Device & storage info card.
             ui.panel(
                 LayoutStyle::fill_width()
-                    .with_padding(Edges::vh(t.gap_sm, t.margin))
+                    .with_padding(Edges::vh(stack_gap, t.margin))
                     .with_gap(4),
                 BoxStyle::bordered(Some(t.palette.pale), t.palette.weak_line, t.rule_width),
                 |ui| {
                     ui.text(
                         &device_info,
-                        TextStyle::new(t.caption_size, t.palette.ink).with_bold(true),
+                        TextStyle::new(t.caption_size, t.palette.ink)
+                            .with_bold(true)
+                            .with_max_lines(1),
                     );
-                    ui.text(&storage_info, TextStyle::new(t.meta_size, t.palette.muted));
                     ui.text(
-                        &font_store_line,
-                        TextStyle::new(t.meta_size, t.palette.muted),
+                        &storage_info,
+                        TextStyle::new(t.meta_size, t.palette.muted).with_max_lines(1),
                     );
+                    if !compact_landscape {
+                        ui.text(
+                            &font_store_line,
+                            TextStyle::new(t.meta_size, t.palette.muted).with_max_lines(1),
+                        );
+                    }
                 },
             );
 
             toggle_row(
                 ui,
                 &dark_lbl,
-                Some(&dark_hint),
+                (!compact_landscape).then_some(dark_hint.as_str()),
                 app.preferences.dark_mode,
                 Action::ToggleDarkMode,
             );
             toggle_row(
                 ui,
                 &sleep_lbl,
-                Some(&sleep_hint),
+                (!compact_landscape).then_some(sleep_hint.as_str()),
                 app.preferences.sleep_cover,
                 Action::TogglePreference("sleep_cover"),
             );
             toggle_row(
                 ui,
                 &flash_lbl,
-                Some(&flash_hint),
+                (!compact_landscape).then_some(flash_hint.as_str()),
                 app.preferences.flash_on_navigation,
                 Action::TogglePreference("flash_on_navigation"),
             );
             toggle_row(
                 ui,
                 &awake_lbl,
-                Some(&awake_hint),
+                (!compact_landscape).then_some(awake_hint.as_str()),
                 app.preferences.keep_awake,
                 Action::TogglePreference("keep_awake"),
             );
@@ -1278,8 +1412,8 @@ fn render_settings_tab(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
             // Local EPUB / TXT import controls.
             ui.panel(
                 LayoutStyle::fill_width()
-                    .with_padding(Edges::vh(t.gap_sm, t.margin))
-                    .with_gap(t.gap_sm),
+                    .with_padding(Edges::vh(stack_gap, t.margin))
+                    .with_gap(stack_gap),
                 BoxStyle::bordered(Some(t.palette.paper), t.palette.weak_line, t.rule_width),
                 |ui| {
                     ui.hstack(
@@ -1397,6 +1531,39 @@ fn render_toast_overlay(ui: &mut Ui<'_, Action>, msg: Option<&str>) {
             toast(ui, message);
         },
     );
+}
+
+fn clamp_chip_label(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let kept: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{kept}…")
+    } else {
+        kept
+    }
+}
+
+fn recent_query_chip(ui: &mut Ui<'_, Action>, label: &str, on_tap: Action) {
+    let t = *ui.theme();
+    let chip = ui.panel(
+        LayoutStyle::default()
+            .with_width(Size::Min(t.touch))
+            .with_height(Size::Fixed(t.touch))
+            .with_padding(Edges::vh(0, t.gap_sm))
+            .with_align(Align::Center)
+            .with_justify(Justify::Center),
+        BoxStyle::bordered(Some(t.palette.paper), t.palette.line, t.control_border)
+            .with_radius(t.control_radius),
+        |ui| {
+            ui.text(
+                label,
+                TextStyle::new(t.caption_size, t.palette.ink)
+                    .with_align(TextAlign::Center)
+                    .with_max_lines(1),
+            );
+        },
+    );
+    ui.on_touch(chip, on_tap, PressStyle::InvertBinary);
 }
 
 fn format_book_progress(progress: f32, finished: bool) -> String {

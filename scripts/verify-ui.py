@@ -32,7 +32,7 @@ from PIL import Image, ImageChops
 
 PROFILES = {
     "pw5": (618, 824),
-    "pw6": (632, 840),
+    "pw6": (636, 848),
     "scribe": (930, 1240),
     "scribe2025": (990, 1320),
 }
@@ -295,10 +295,10 @@ class Verifier:
         second = self.run_case(f"{key}/page-two", data_key=key, actions=[action(300, "library", "page", "1")])
         self.assertion(f"{key}/page-rendered", lambda: changed(listing, second, 0.01), listing, second)
         next_button = self.run_case(f"{key}/header-next", data_key=key, actions=[action(300, "pointer", "tap", "600,104")])
-        self.assertion(f"{key}/header-next-turns-one-page", lambda: same_region(second, next_button, (0, 80, 632, 840)), second, next_button)
+        self.assertion(f"{key}/header-next-turns-one-page", lambda: same_region(second, next_button, (0, 80, 636, 848)), second, next_button)
         downloaded = self.run_case(f"{key}/downloaded", data_key=key, actions=[action(300, "library", "view"), action(500, "library", "sort", "downloaded")])
         no_jump = self.run_case(f"{key}/single-page-label", data_key=key, actions=[action(300, "library", "sort", "downloaded"), action(500, "pointer", "tap", "548,104")])
-        self.assertion(f"{key}/single-page-label-is-inert", lambda: same_region(downloaded, no_jump, (0, 28, 632, 840)), downloaded, no_jump)
+        self.assertion(f"{key}/single-page-label-is-inert", lambda: same_region(downloaded, no_jump, (0, 28, 636, 848)), downloaded, no_jump)
         self.assertion(f"{key}/filter-rendered", lambda: changed(cover, downloaded, 0.02), cover, downloaded)
         selected = self.run_case(f"{key}/selected", data_key=key, actions=[action(300, "library", "select"), action(500, "library", "book", "demo-1")])
         self.assertion(f"{key}/selection-rendered", lambda: changed(cover, selected, 0.0015), cover, selected)
@@ -355,14 +355,14 @@ class Verifier:
             actions=[action(300, "search", "scope", "shelf"), action(500, "search", "edit-query", query), action(700, "search", "key", "submit"), action(900, "search", "back"), action(1_100, "library", "search", "shelf")],
         )
         def keyboard_restored() -> dict[str, Any]:
-            difference = pixel_difference(keyboard.path, reopened.path, crop=(0, 540, 632, 840), threshold=8)
+            difference = pixel_difference(keyboard.path, reopened.path, crop=(0, 540, 636, 848), threshold=8)
             require(difference <= 0.001, "Reopening book search did not restore its touch keyboard")
             return {"keyboard_difference_ratio": difference}
         self.assertion(f"{key}/entry-restores-touch-keyboard", keyboard_restored, keyboard, reopened)
 
     def pointer_flow(self) -> None:
         for route, fraction in (("mp", 3 / 8), ("stats", 5 / 8), ("settings", 7 / 8)):
-            self.run_case(f"flows/pointer/tab-{route}", actions=[action(300, "pointer", "tap", f"{632 * fraction},808")], expected_route=route)
+            self.run_case(f"flows/pointer/tab-{route}", actions=[action(300, "pointer", "tap", f"{636 * fraction},816")], expected_route=route)
         self.run_case("flows/pointer/book-detail", actions=[action(300, "pointer", "tap", "110,310")], expected_route="detail")
         opened = self.run_case(
             "flows/pointer/book-detail-reader",

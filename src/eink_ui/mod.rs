@@ -27,7 +27,7 @@ use kindle_hw::profile::DeviceProfile;
 use kindle_hw::refresh::SwipeDirection;
 use kindle_hw::refresh_policy::{RefreshPolicyConfig, RefreshPreset};
 use kindle_ime::{Dictionary, ImeController};
-use kindle_reader_kit::{NavigationRequest, PageScene, ReaderAction};
+use kindle_reader_kit::{ControlProfile, NavigationRequest, PageScene, ReaderAction, ReaderPanelTab};
 use kindle_text_layout::GlyphMeasurer;
 
 use crate::demo;
@@ -454,7 +454,7 @@ impl WereadEinkApp {
             persisted_session,
         );
 
-        let mut reader = ReaderState::empty(config.profile.is_scribe(), &config.data_dir);
+        let mut reader = ReaderState::empty(config.profile, &config.data_dir);
         reader.font_family = if preferences.reader.font == "hei" {
             FontFamily::Sans
         } else {
@@ -526,10 +526,21 @@ impl WereadEinkApp {
             theme_snapshot: theme,
         };
 
+        app.sync_reader_display_settings();
         app.reload_library_startup();
         app.navigate_initial_screen(config.initial_screen, &theme);
 
         Ok((app, font_registry, theme))
+    }
+
+    fn sync_reader_display_settings(&mut self) {
+        let d = &mut self.reader.unified.panel.display;
+        d.dark_mode = self.preferences.dark_mode;
+        d.set_brightness(self.frontlight.brightness());
+        d.set_warmth(self.frontlight.warmth());
+        d.supports_warmth = self.frontlight.capabilities().warmth;
+        d.refresh_preset = self.refresh_preset;
+        d.full_refresh_every = self.full_refresh_every;
     }
 
     /// Attach the live `EventLoopCore` [`AppProxy`] so background network jobs
@@ -614,11 +625,7 @@ impl WereadEinkApp {
     /// Dispatch off-UI-thread cover disk-probe / network-fetch + `WRG8` decode
     /// for books visible on the current shelf page (zero JPEG/PNG/WRG8 I/O on UI thread).
     pub fn warm_visible_covers(&mut self) -> usize {
-        let page_size = if self.theme_snapshot.profile.is_scribe() {
-            8
-        } else {
-            6
-        };
+        let page_size = screens::library_page_size(&self.theme_snapshot);
         let start = self.library_page * page_size;
         let targets: Vec<(String, String)> = self
             .filtered_library_books()
@@ -748,6 +755,7 @@ impl WereadEinkApp {
         self.reader.toc_page = 0;
         self.reader.notes_page = 0;
         self.reader.reset_for_book(book_id, &book_title, chapter_count);
+        self.sync_reader_display_settings();
 
         self.load_reader_chapter(target_chapter, target_char, false, theme);
         self.screen = Screen::Reader;
@@ -1100,6 +1108,13 @@ impl WereadEinkApp {
             self.toast = Some(i18n::text("bookmark_added"));
         }
         self.reader.bookmarks = load_bounded_bookmarks(&self.store, &self.reader.book_id, 64);
+        if self.reader.unified.is_current_bookmarked() != self.reader.is_current_page_bookmarked() {
+            let _ = self.reader.unified.apply_action(
+                ReaderAction::ToggleBookmark,
+                None,
+                Instant::now(),
+            );
+        }
     }
 
     /// Initiate a real WeRead QR login flow (`LoginFlow::begin` + background
@@ -1265,6 +1280,24 @@ impl WereadEinkApp {
         }
 
         match reader_action {
+            ReaderAction::SelectTab(ReaderPanelTab::Bookmarks) => {
+                if self.reader.sub_panel == ReaderSubPanel::Notes {
+                    self.reader.sub_panel = ReaderSubPanel::None;
+                    self.reader.unified.panel.active_tab = ReaderPanelTab::None;
+                } else {
+                    self.reader.chrome_visible = true;
+                    self.reader.sub_panel = ReaderSubPanel::Notes;
+                    self.reader.unified.set_chrome_visible(true);
+                    self.reader.unified.panel.active_tab = ReaderPanelTab::None;
+                }
+                ctx.request_refresh(RefreshIntent::UiNormal);
+                return;
+            }
+            ReaderAction::TocPageStep(_) => {
+                self.reader.toc_page = self.reader.unified.panel.toc_page;
+                ctx.request_refresh(res.refresh_intent);
+                return;
+            }
             ReaderAction::NextPage => {
                 ctx.dispatch(Action::ReaderNextPage { swipe: None });
                 return;
@@ -1310,8 +1343,11 @@ impl WereadEinkApp {
                 return;
             }
             ReaderAction::SetFontChoice(choice) => {
+                if let ControlProfile::Text(txt) = &mut self.reader.unified.panel.profile {
+                    txt.font_choice = choice.clone();
+                }
                 let family = match choice {
-                    FontChoice::Heiti => FontFamily::Sans,
+                    FontChoice::Heiti | FontChoice::SystemSans => FontFamily::Sans,
                     _ => FontFamily::Serif,
                 };
                 ctx.dispatch(Action::ReaderSetFontFamily(family));
@@ -1338,6 +1374,27 @@ impl WereadEinkApp {
             }
             ReaderAction::ToggleCjkSqueeze => {
                 ctx.dispatch(Action::ReaderTogglePrintTypography);
+                return;
+            }
+            ReaderAction::ToggleEmrInk => {
+                if !theme.profile.is_scribe()
+                    && let ControlProfile::Text(txt) = &mut self.reader.unified.panel.profile
+                {
+                    txt.emr_ink_enabled = false;
+                }
+                ctx.request_refresh(res.refresh_intent);
+                return;
+            }
+            ReaderAction::SetTextAlignment(_)
+            | ReaderAction::SetTextOrientation(_)
+            | ReaderAction::SetChineseScript(_) => {
+                if res.layout_invalidated {
+                    self.reader.clear_prelayout_cache();
+                    let measurer = self.active_measurer();
+                    let _ = self.reader.repaginate(theme, measurer, None);
+                    self.enqueue_neighbor_chapters(theme);
+                }
+                ctx.request_refresh(res.refresh_intent);
                 return;
             }
             _ => {}
@@ -1767,6 +1824,7 @@ impl EinkApp for WereadEinkApp {
             }
             Action::ReaderTocPage(page) => {
                 self.reader.toc_page = page;
+                self.reader.sync_unified_controller();
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }
             Action::ReaderNotesPage(page) => {
@@ -1848,22 +1906,26 @@ impl EinkApp for WereadEinkApp {
             }
             Action::SetBrightness(level) => {
                 let applied = self.frontlight.set_brightness(level);
+                self.sync_reader_display_settings();
                 ctx.set_frontlight(Some(applied), None);
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }
             Action::SetWarmth(level) => {
                 let applied = self.frontlight.set_warmth(level);
+                self.sync_reader_display_settings();
                 ctx.set_frontlight(None, Some(applied));
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }
             Action::ApplyFrontlightPreset(b, w) => {
                 let applied_b = self.frontlight.set_brightness(b);
                 let applied_w = self.frontlight.set_warmth(w);
+                self.sync_reader_display_settings();
                 ctx.set_frontlight(Some(applied_b), Some(applied_w));
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }
             Action::SetRefreshPreset(preset) => {
                 self.refresh_preset = preset;
+                self.sync_reader_display_settings();
                 ctx.set_refresh_policy(self.refresh_policy_config());
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }
@@ -1871,6 +1933,7 @@ impl EinkApp for WereadEinkApp {
                 self.full_refresh_every = cadence.min(20);
                 self.preferences.reader.refresh_interval = self.full_refresh_every;
                 self.save_preferences();
+                self.sync_reader_display_settings();
                 ctx.set_refresh_policy(self.refresh_policy_config());
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }
@@ -1983,6 +2046,7 @@ impl EinkApp for WereadEinkApp {
             Action::ToggleDarkMode => {
                 self.preferences.dark_mode = !self.preferences.dark_mode;
                 self.save_preferences();
+                self.sync_reader_display_settings();
                 ctx.set_dark_mode(self.preferences.dark_mode);
                 self.toast = Some(if self.preferences.dark_mode {
                     i18n::text("dark_mode_on")
@@ -2222,17 +2286,7 @@ impl EinkApp for WereadEinkApp {
             Screen::Library => screens::render_library_screen(ui, self),
             Screen::Bookstore => screens::render_bookstore_screen(ui, self),
             Screen::Detail => screens::render_detail_screen(ui, self),
-            Screen::Reader => render_reader_screen(
-                ui,
-                &self.reader,
-                self.preferences.dark_mode,
-                self.frontlight.brightness(),
-                self.frontlight.warmth(),
-                self.frontlight.capabilities().warmth,
-                self.refresh_preset,
-                self.full_refresh_every,
-                self.toast.as_deref(),
-            ),
+            Screen::Reader => render_reader_screen(ui, &self.reader, self.toast.as_deref()),
             Screen::Auth => screens::render_auth_screen(ui, self),
             Screen::Auxiliary => screens::render_auxiliary_screen(ui, self),
             Screen::SleepCover => screens::render_sleep_cover_screen(ui, self),
@@ -2277,8 +2331,8 @@ impl EinkApp for WereadEinkApp {
                     && let Gesture::Tap { x, y } = gesture
                     && let Some(PageScene::Composite(comp)) = self.reader.build_page_scene()
                 {
-                    let v_margin = i32::from(ReaderState::vertical_margin_px(&theme));
-                    let h_margin = i32::from(self.reader.horiz_margin_px.clamp(12, 96));
+                    let v_margin = i32::from(self.reader.typography.margins.top);
+                    let h_margin = i32::from(self.reader.typography.margins.left);
                     if let Some(idx) = comp.hit_inline_image(x - h_margin, y - v_margin) {
                         ctx.dispatch(Action::Reader(ReaderAction::OpenInlineImage(idx)));
                         return;
@@ -2564,7 +2618,7 @@ mod tests {
     fn rich_html_chapter_produces_headings_quotes_and_spans() {
         let theme = ThemeMetrics::for_profile(DeviceProfile::Scribe, false);
         let dir = tempfile::tempdir().unwrap();
-        let mut reader = ReaderState::empty(true, dir.path());
+        let mut reader = ReaderState::empty(DeviceProfile::Scribe, dir.path());
         let html = "<html><body><h1>Title Heading</h1><blockquote>A classic quote</blockquote><p>Body paragraph text.</p></body></html>";
         reader.set_chapter_content(Some(html), "fallback", &theme);
         assert!(!reader.rich_blocks.is_empty());
@@ -2631,7 +2685,12 @@ mod tests {
                 "expected 2 disjoint damage bands (top header & bottom toolbar) on {profile:?}"
             );
             let open_frame_idx = rt.backend().history().len() - 1;
-            rt.backend().assert_dirty_ratio_below(open_frame_idx, 0.25);
+            // KPW6 636x848 compact chrome is 352/1696 = 20.75% (< 25%). On KSC 930x1240,
+            // `kindle-reader-kit@8dfc240` paints 21.1% chrome (72+190 logical px), which
+            // quantizes on 64px physical tiles to 624/2480 = 25.16% (12px over tile row 33).
+            let max_dirty_ratio = if profile.is_scribe() { 0.26 } else { 0.25 };
+            rt.backend()
+                .assert_dirty_ratio_below(open_frame_idx, max_dirty_ratio);
             rt.backend().assert_min_touch_targets(rt.arena());
 
             let center_y = (phys_h / 2) as usize;
@@ -2653,7 +2712,8 @@ mod tests {
                 close_plan.rect_count
             );
             let close_frame_idx = rt.backend().history().len() - 1;
-            rt.backend().assert_dirty_ratio_below(close_frame_idx, 0.25);
+            rt.backend()
+                .assert_dirty_ratio_below(close_frame_idx, max_dirty_ratio);
             assert_eq!(
                 rt.backend().pixels(),
                 baseline_pixels.as_slice(),
@@ -2800,30 +2860,51 @@ mod tests {
                     hb.action
                 );
             }
-            let print_row = rt
+            let toolbar_top = viewport_h - i32::from(reader_view::unified_bottom_bar_height(&theme));
+            let print_chip = rt
                 .arena()
                 .hit_boxes
                 .iter()
-                .find(|hb| matches!(hb.action, Action::ReaderTogglePrintTypography))
-                .expect("Print Typography toggle row must exist in Typography panel");
+                .find(|hb| matches!(hb.action, Action::Reader(ReaderAction::ToggleCjkSqueeze)))
+                .expect("CJK Squeeze toggle chip must exist in unified Typography tab");
+            let print_rect = print_chip.touch_rect;
+            assert!(
+                print_rect.y >= theme.header_height as i32
+                    && print_rect.y + print_rect.h <= toolbar_top,
+                "Typography panel CJK Squeeze toggle overlaps chrome on {profile:?}: print={print_rect:?}, header={}, toolbar_top={toolbar_top}",
+                theme.header_height
+            );
+
+            // Verify Dark Mode toggle sits cleanly inside the unified Display tab.
+            let _ = rt
+                .dispatch(Action::ReaderSetSubPanel(ReaderSubPanel::Frontlight))
+                .unwrap();
+            rt.backend().assert_min_touch_targets(rt.arena());
+            for hb in &rt.arena().hit_boxes {
+                let r = hb.touch_rect;
+                assert!(
+                    r.x >= 0 && r.y >= 0 && r.x + r.w <= viewport_w && r.y + r.h <= viewport_h,
+                    "Display tab hit box {:?} overflows {profile:?} viewport ({viewport_w}x{viewport_h}): {r:?}",
+                    hb.action
+                );
+            }
             let dark_row = rt
                 .arena()
                 .hit_boxes
                 .iter()
-                .find(|hb| matches!(hb.action, Action::ToggleDarkMode))
-                .expect("Dark Mode toggle row must exist in Typography panel");
-            let print_rect = print_row.touch_rect;
+                .find(|hb| matches!(hb.action, Action::Reader(ReaderAction::ToggleDarkMode)))
+                .expect("Dark Mode toggle row must exist in unified Display tab");
             let dark_rect = dark_row.touch_rect;
-            let toolbar_top = viewport_h - (theme.toolbar_height as i32 + 34);
             assert!(
-                print_rect.y >= theme.header_height as i32
-                    && print_rect.y + print_rect.h <= dark_rect.y
+                dark_rect.y >= theme.header_height as i32
                     && dark_rect.y + dark_rect.h <= toolbar_top,
-                "Typography panel toggles overlap chrome on {profile:?}: print={print_rect:?}, dark={dark_rect:?}, header={}, toolbar_top={toolbar_top}",
+                "Display panel Dark Mode toggle overlaps chrome on {profile:?}: dark={dark_rect:?}, header={}, toolbar_top={toolbar_top}",
                 theme.header_height
             );
 
-            let _ = rt.dispatch(Action::ReaderTogglePrintTypography).unwrap();
+            let _ = rt
+                .dispatch(Action::Reader(ReaderAction::ToggleCjkSqueeze))
+                .unwrap();
             assert!(!rt.app().preferences.reader.print_typography);
             assert!(!rt.app().reader.print_typography);
             let cfg_off = rt.app().reader.layout_config;
@@ -3283,5 +3364,198 @@ mod tests {
                 .expect("reload cached WRG8 cover off-thread");
         assert_eq!(reloaded.width, prepared.width);
         assert_eq!(reloaded.height, prepared.height);
+    }
+
+    #[test]
+    fn kpw6_636x848_portrait_and_landscape_chrome_dirty_ratio_and_zero_hitbox_overflow() {
+        fn assert_hitboxes_in_bounds(
+            rt: &EinkRuntime<WereadEinkApp, HeadlessBackend>,
+            label: &str,
+        ) {
+            let vw = rt.theme().logical_width as i32;
+            let vh = rt.theme().logical_height as i32;
+            rt.backend().assert_min_touch_targets(rt.arena());
+            for hb in &rt.arena().hit_boxes {
+                let r = hb.touch_rect;
+                assert!(
+                    r.x >= 0 && r.y >= 0 && r.x + r.w <= vw && r.y + r.h <= vh,
+                    "{label}: hit box {:?} overflows {vw}x{vh}: {r:?}",
+                    hb.action
+                );
+            }
+        }
+
+        // Canonical KPW6 geometry + profile-invariant ReaderMargins / EMR ink defaults.
+        let portrait_theme = ThemeMetrics::for_profile(DeviceProfile::Paperwhite6, false);
+        let landscape_theme =
+            ThemeMetrics::for_profile_oriented(DeviceProfile::Paperwhite6, true, false);
+        assert_eq!(
+            (portrait_theme.logical_width, portrait_theme.logical_height),
+            (636, 848)
+        );
+        assert_eq!(
+            (portrait_theme.physical_width, portrait_theme.physical_height),
+            (1272, 1696)
+        );
+        assert_eq!(
+            (landscape_theme.logical_width, landscape_theme.logical_height),
+            (848, 636)
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut reader = ReaderState::empty(DeviceProfile::Paperwhite6, dir.path());
+        let _ = reader.build_layout_config(&landscape_theme);
+        assert_eq!(
+            reader.typography.margins,
+            kindle_book_kit::ReaderMargins::STANDARD,
+            "KPW6 landscape must not adopt Scribe wide margins"
+        );
+        if let ControlProfile::Text(ref txt) = reader.unified.panel.profile {
+            assert!(
+                !txt.emr_ink_enabled,
+                "KPW6 landscape must never enable Scribe EMR ink"
+            );
+            assert_eq!(txt.margins, kindle_book_kit::ReaderMargins::STANDARD);
+        } else {
+            panic!("expected ControlProfile::Text");
+        }
+
+        for landscape in [false, true] {
+            let (_dir, mut rt) = make_runtime(DeviceProfile::Paperwhite6, false);
+            if landscape {
+                let rot = kindle_eink_ui::Rotation::Deg90;
+                rt.backend_mut().set_rotation(rot);
+                rt.set_theme(landscape_theme);
+            }
+            let mode = if landscape { "KPW6-landscape" } else { "KPW6-portrait" };
+
+            // 1. Library
+            let _ = rt.render_frame(RefreshIntent::Auto).unwrap();
+            assert_hitboxes_in_bounds(&rt, &format!("{mode}/library"));
+
+            // 2. Bookstore with long recent-search query chips + open touch keyboard
+            rt.app_mut().recent_queries = vec![
+                "这是一段非常非常长的微信读书搜索词测试".to_owned(),
+                "另一条超长的历史搜索记录芯片".to_owned(),
+                "第三条历史搜索记录".to_owned(),
+                "a".to_owned(),
+            ];
+            let _ = rt
+                .dispatch(Action::SelectNavTab(NavTab::Bookstore))
+                .unwrap();
+            assert_hitboxes_in_bounds(&rt, &format!("{mode}/bookstore-recent-chips"));
+
+            let _ = rt.dispatch(Action::FocusSearchInput).unwrap();
+            assert!(rt.app().ime.is_open());
+            assert_hitboxes_in_bounds(&rt, &format!("{mode}/bookstore-keyboard-open"));
+            let _ = rt.dispatch(Action::ExecuteSearch).unwrap();
+
+            // 3. Book Detail
+            let _ = rt
+                .dispatch(Action::OpenBookDetail("demo-0".to_owned()))
+                .unwrap();
+            assert_hitboxes_in_bounds(&rt, &format!("{mode}/detail"));
+
+            // 4. Live Reader via generic `render_reader_view_mapped`
+            let _ = rt
+                .dispatch(Action::OpenReaderForBook {
+                    book_id: "demo-0".to_owned(),
+                    chapter_index: Some(0),
+                })
+                .unwrap();
+            let baseline = rt.backend().pixels().to_vec();
+
+            let _ = rt
+                .dispatch(Action::Reader(ReaderAction::ToggleChrome))
+                .unwrap();
+            let toggle_dirty = rt.backend().last_frame().unwrap().dirty_ratio;
+            if !landscape {
+                assert!(
+                    toggle_dirty < 0.25,
+                    "KPW6 636x848 chrome toggle dirty ratio must be < 0.25, got {toggle_dirty:.4}"
+                );
+            }
+            assert!(
+                rt.arena().hit_boxes.iter().any(|hb| {
+                    matches!(
+                        &hb.action,
+                        Action::Reader(ReaderAction::Extension(id)) if id == "thoughts"
+                    )
+                }),
+                "{mode}: top bar must expose WeRead '想法' extension slot"
+            );
+            assert_hitboxes_in_bounds(&rt, &format!("{mode}/reader-chrome"));
+
+            // Exercise every shared unified tab + WeRead Notes overlay.
+            for tab in [
+                ReaderPanelTab::Toc,
+                ReaderPanelTab::Bookmarks,
+                ReaderPanelTab::Display,
+                ReaderPanelTab::ModeSettings,
+                ReaderPanelTab::Extensions,
+            ] {
+                let _ = rt
+                    .dispatch(Action::Reader(ReaderAction::SelectTab(tab)))
+                    .unwrap();
+                assert_hitboxes_in_bounds(&rt, &format!("{mode}/reader-tab-{tab:?}"));
+            }
+
+            // Close chrome and verify exact pixel restore in portrait.
+            let _ = rt
+                .dispatch(Action::Reader(ReaderAction::CloseChrome))
+                .unwrap();
+            if !landscape {
+                assert_eq!(rt.backend().pixels(), baseline.as_slice());
+            }
+
+            // Exercise inline-image Lightbox at 2x physical resolution + touch floor on `-`/`+`.
+            let html = "<html><body><p>Text</p><img src=\"https://res.weread.qq.com/demo/fig.jpg\" alt=\"Fig\"/></body></html>";
+            let cur_theme = *rt.theme();
+            rt.app_mut()
+                .reader
+                .set_chapter_content(Some(html), "Text", &cur_theme);
+            let measurer = rt.app().active_measurer();
+            let _ = rt.app_mut().reader.repaginate(&cur_theme, measurer, Some(0));
+            let img_id = rt.app().reader.image_anchors[0].image_id.clone();
+            let img = GrayImageRef::from_vec(vec![160u8; 200 * 140], 200, 140, 88, SurfaceClass::PhotoRaw);
+            let _ = rt
+                .dispatch(Action::BackendInlineImageReady {
+                    book_id: "demo-0".to_owned(),
+                    chapter_index: 0,
+                    image_id: img_id,
+                    image: img,
+                })
+                .unwrap();
+            let _ = rt
+                .dispatch(Action::Reader(ReaderAction::OpenInlineImage(0)))
+                .unwrap();
+            let _ = rt
+                .dispatch(Action::Reader(ReaderAction::LightboxZoomStep(1)))
+                .unwrap();
+            assert_hitboxes_in_bounds(&rt, &format!("{mode}/reader-lightbox"));
+            let _ = rt
+                .dispatch(Action::Reader(ReaderAction::CloseLightbox))
+                .unwrap();
+
+            // 5. Auth QR & OTP keypad
+            let _ = rt.dispatch(Action::OpenAuth).unwrap();
+            assert_hitboxes_in_bounds(&rt, &format!("{mode}/auth-qr"));
+            let qr_gen = rt.app().auth_qr_generation;
+            let _ = rt
+                .dispatch(Action::BackendQrNeedCode {
+                    generation: qr_gen,
+                    uid: "kpw6-uid".to_owned(),
+                })
+                .unwrap();
+            assert_hitboxes_in_bounds(&rt, &format!("{mode}/auth-otp"));
+
+            // 6. Auxiliary: Notes, Statistics, Settings
+            for tab in [AuxTab::Notes, AuxTab::Statistics, AuxTab::Settings] {
+                let _ = rt.dispatch(Action::SelectAuxTab(tab)).unwrap();
+                assert_hitboxes_in_bounds(&rt, &format!("{mode}/aux-{tab:?}"));
+            }
+
+            rt.backend().assert_du_updates_strictly_binary();
+        }
     }
 }

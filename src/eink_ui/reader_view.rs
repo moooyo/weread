@@ -20,18 +20,16 @@ use kindle_book_kit::{
     ReaderTypographyPrefs, page_anchor_hash,
 };
 use kindle_eink_ui::{
-    Align, BoxStyle, CatalogEntry, Edges, FontFamily, Gray, GrayImageRef, IconId, ImageFit,
-    InlineImageSlot, Justify, LayoutStyle, PressStyle, RectI32, RichTextSpan, Size, TextAlign,
-    TextSpanStyle, TextStyle, ThemeMetrics, Ui, action_button, catalog_shell, frontlight_panel,
-    icon_button, page_bar, reader_header, reader_toolbar, refresh_policy_panel, segmented_control,
-    slider, toggle_row,
+    Align, BoxStyle, Edges, FontFamily, Gray, GrayImageRef, IconId, ImageFit, InlineImageSlot,
+    Justify, LayoutStyle, PressStyle, RectI32, RichTextSpan, Size, TextAlign, TextSpanStyle,
+    TextStyle, ThemeMetrics, Ui, action_button, icon_button, page_bar,
 };
+use kindle_hw::profile::DeviceProfile;
 use kindle_hw::refresh::SwipeDirection;
-use kindle_hw::refresh_policy::RefreshPreset;
 use kindle_reader_kit::{
-    CompositePageScene, ControlProfile, ImageLightboxState, PageScene, ReaderAction,
-    ReaderController, ReaderExtensionSlot, ReaderPanelTab, SlotPlacement, TextControlState,
-    TocItem, render_reader_view,
+    CompositePageScene, ControlProfile, PageScene, ReaderAction, ReaderController,
+    ReaderExtensionSlot, ReaderPanelTab, SlotPlacement, TextControlState, TocItem,
+    render_reader_view, render_reader_view_mapped,
 };
 use kindle_text_layout::{GlyphMeasurer, LaidOutPage, LayoutConfig, RichBlock, SpanStyle, paginate};
 
@@ -349,27 +347,35 @@ pub struct ReaderState {
     pub last_viewport: (u32, u32),
 }
 
+/// Height of the bottom chrome bar rendered by `kindle_reader_kit::render_reader_view_mapped`.
+pub const fn unified_bottom_bar_height(t: &ThemeMetrics) -> u16 {
+    let compact_bar = !t.scribe;
+    let pad_v = if compact_bar { 4 } else { t.gap_sm };
+    let row_gap = if compact_bar { 4 } else { t.gap_sm };
+    let scrub_row_h = if compact_bar {
+        t.touch
+    } else {
+        t.touch + t.body_size + t.gap_sm + 14
+    };
+    scrub_row_h + t.touch + pad_v * 2 + row_gap + t.control_border * 2
+}
+
 impl ReaderState {
-    pub fn empty(scribe: bool, data_dir: &Path) -> Self {
-        let logical_w = if scribe { 930 } else { 632 };
-        let mut typography = ReaderTypographyPrefs::for_viewport(logical_w);
+    pub fn empty(profile: DeviceProfile, data_dir: &Path) -> Self {
+        let scribe = profile.is_scribe();
+        let margins = ReaderMargins::for_profile(profile);
+        let mut typography = ReaderTypographyPrefs::for_profile(profile);
         let font_size_px = if scribe { 24 } else { 20 };
-        let horiz_margin_px = if scribe { 44 } else { 24 };
-        let v_margin = if scribe { 36 } else { 24 };
+        let horiz_margin_px = margins.left;
         typography.set_font_size(f32::from(font_size_px));
         typography.set_line_height(1.6);
-        typography.margins = ReaderMargins {
-            top: v_margin,
-            right: horiz_margin_px,
-            bottom: v_margin,
-            left: horiz_margin_px,
-        };
+        typography.margins = margins;
         typography.set_print_grade(true);
 
-        let mut text_ctrl = TextControlState::for_viewport(logical_w);
+        let mut text_ctrl = TextControlState::for_profile(profile);
         text_ctrl.set_font_size(f32::from(font_size_px));
         text_ctrl.set_line_height(1.6);
-        text_ctrl.margins = typography.margins;
+        text_ctrl.margins = margins;
         text_ctrl.cjk_squeeze = true;
 
         let mut unified = ReaderController::new(
@@ -426,7 +432,7 @@ impl ReaderState {
     }
 
     pub fn vertical_margin_px(theme: &ThemeMetrics) -> u16 {
-        if theme.scribe { 36 } else { 24 }
+        ReaderMargins::for_profile(theme.profile).top
     }
 
     /// Synchronize flat typography fields into both [`ReaderTypographyPrefs`]
@@ -435,18 +441,37 @@ impl ReaderState {
     pub fn build_layout_config(&mut self, theme: &ThemeMetrics) -> LayoutConfig {
         let v_margin = Self::vertical_margin_px(theme);
         let h_margin = self.horiz_margin_px.clamp(12, 96);
+        let margins = if h_margin == ReaderMargins::COMPACT.left {
+            ReaderMargins::COMPACT
+        } else if h_margin == ReaderMargins::STANDARD.left {
+            ReaderMargins::STANDARD
+        } else if h_margin == ReaderMargins::WIDE.left {
+            ReaderMargins::WIDE
+        } else {
+            ReaderMargins {
+                top: v_margin,
+                right: h_margin,
+                bottom: v_margin,
+                left: h_margin,
+            }
+        };
+
+        let existing_choice = match &self.unified.panel.profile {
+            ControlProfile::Text(txt) => txt.font_choice.clone(),
+            ControlProfile::Comic(_) => FontChoice::Songti,
+        };
         let font_choice = match self.font_family {
-            FontFamily::Serif => FontChoice::Songti,
-            FontFamily::Sans => FontChoice::Heiti,
+            FontFamily::Serif => match existing_choice {
+                FontChoice::Kaiti => FontChoice::Kaiti,
+                _ => FontChoice::Songti,
+            },
+            FontFamily::Sans => match existing_choice {
+                FontChoice::SystemSans => FontChoice::SystemSans,
+                _ => FontChoice::Heiti,
+            },
         };
         let font_size = f32::from(self.font_size_px.clamp(14, 40));
         let line_height = f32::from(self.line_height_tenths.clamp(12, 24)) / 10.0;
-        let margins = ReaderMargins {
-            top: v_margin,
-            right: h_margin,
-            bottom: v_margin,
-            left: h_margin,
-        };
 
         self.typography.font_choice = font_choice.clone();
         self.typography.set_font_size(font_size);
@@ -463,6 +488,11 @@ impl ReaderState {
             txt.set_line_height(line_height);
             txt.margins = margins;
             txt.cjk_squeeze = self.print_typography;
+            if !theme.profile.is_scribe() {
+                txt.emr_ink_enabled = false;
+            }
+            self.typography.justify =
+                txt.alignment == kindle_reader_kit::TextAlignment::Justify;
         }
         self.unified.panel.display.dark_mode = theme.dark_surface;
 
@@ -486,7 +516,11 @@ impl ReaderState {
         );
         self.unified.set_chrome_visible(self.chrome_visible);
         if self.chrome_visible {
-            self.unified.panel.active_tab = self.sub_panel.to_reader_panel_tab();
+            self.unified.panel.active_tab = if self.sub_panel == ReaderSubPanel::Notes {
+                ReaderPanelTab::None
+            } else {
+                self.sub_panel.to_reader_panel_tab()
+            };
         }
         self.unified.panel.toc_page = self.toc_page;
     }
@@ -999,193 +1033,52 @@ pub fn render_unified_reader_view(ui: &mut Ui<'_, ReaderAction>, reader: &Reader
     }
 }
 
-/// Render the complete reader screen as a unified `ZStack` backed by
-/// `PageScene::Composite` (true zero-copy `Arc<LaidOutPage>`), shared
-/// `ImageLightboxState`, `ReaderControlPanel`, and `ReaderExtensionSlot`s.
-#[allow(clippy::too_many_arguments)]
+/// Render the complete reader screen by calling `kindle_reader_kit::render_reader_view_mapped`
+/// directly for the live reader viewport, 2x physical-resolution lightbox, partial-dirty
+/// (`< 25%`) chrome bars with WeRead extension slots (`"想法"`, `"划线"`, `"统计"`), and shared
+/// control tabs, plus WeRead's Notes & Highlights overlay and optional toast.
 pub fn render_reader_screen(
     ui: &mut Ui<'_, Action>,
     reader: &ReaderState,
-    dark_mode: bool,
-    brightness: u8,
-    warmth: u8,
-    supports_warmth: bool,
-    refresh_preset: RefreshPreset,
-    full_refresh_every: u32,
     toast_msg: Option<&str>,
 ) {
     let t = *ui.theme();
-
-    if reader.sub_panel == ReaderSubPanel::Toc && reader.unified.lightbox().is_none() {
-        render_toc_overlay(ui, reader);
-        return;
-    }
-
-    let v_margin = ReaderState::vertical_margin_px(&t);
-    let h_margin = reader.horiz_margin_px.clamp(12, 96);
-    let scene = reader.build_page_scene();
-
-    ui.zstack(LayoutStyle::fill(), |ui| {
-        // 1. Base PageScene::Composite viewport with TRUE zero-copy `Arc<LaidOutPage>`.
+    let Some(scene) = reader.build_page_scene() else {
         ui.panel(
-            LayoutStyle::fill().with_padding(Edges::vh(v_margin, h_margin)),
+            LayoutStyle::fill()
+                .with_align(Align::Center)
+                .with_justify(Justify::Center),
             BoxStyle::solid(t.palette.paper),
             |ui| {
-                if let Some(PageScene::Composite(comp)) = scene {
-                    ui.rich_text_page(
-                        Arc::clone(&comp.source),
-                        Arc::clone(&comp.page),
-                        comp.layout_config,
-                        comp.font,
-                        t.palette.ink,
-                        Some(t.palette.paper),
-                        Arc::clone(&comp.spans),
-                        Arc::from(comp.inline_images.as_slice()),
-                        LayoutStyle::fill(),
-                    );
-                } else {
-                    let empty_msg = i18n::text("no_content");
-                    ui.text(
-                        &empty_msg,
-                        TextStyle::new(t.body_size, t.palette.secondary)
-                            .with_align(TextAlign::Center),
-                    );
-                }
+                let empty_msg = i18n::text("no_content");
+                ui.text(
+                    &empty_msg,
+                    TextStyle::new(t.body_size, t.palette.secondary)
+                        .with_align(TextAlign::Center),
+                );
             },
         );
+        return;
+    };
+    let toc = reader.toc_items();
 
-        // 2. Unified ImageLightbox overlay (shared zoom/pan/rerasterize pipeline).
-        if let Some(lb) = reader.unified.lightbox() {
-            render_lightbox_overlay(ui, lb);
-            return;
-        }
+    ui.zstack(LayoutStyle::fill(), |ui| {
+        render_reader_view_mapped(ui, &reader.unified, &scene, &toc, Action::Reader);
 
-        // 3. Partial-dirty chrome overlay (header + optional control panel + toolbar).
-        if reader.chrome_visible {
-            let subtitle = format!(
-                "{}  ({}/{})",
-                reader.chapter_title,
-                reader.page_index() + 1,
-                reader.page_count()
-            );
-            let pct = (reader.progress_ratio() * 100.0).round() as u32;
-            let page_label = format!(
-                "{}% ({}/{})",
-                pct,
-                reader.page_index() + 1,
-                reader.page_count()
-            );
-            let bookmarked = reader.is_current_page_bookmarked();
-            let fallback_title = i18n::text("reading_current");
-            let header_title = if reader.book_title.is_empty() {
-                fallback_title.as_str()
-            } else {
-                reader.book_title.as_str()
-            };
-
-            let lbl_toc = i18n::text("catalog");
-            let lbl_typo = i18n::text("typography");
-            let lbl_light = i18n::text("brightness");
-            let lbl_refresh = i18n::text("refresh_label");
-            let lbl_notes = i18n::text("notes");
-
-            ui.vstack(
-                LayoutStyle::fill().with_justify(Justify::SpaceBetween),
-                |ui| {
-                    reader_header(
-                        ui,
-                        header_title,
-                        Some(&subtitle),
-                        Action::BackToLibrary,
-                        Some((bookmarked, Action::ReaderToggleBookmark)),
-                        Some(Action::ReaderSetSubPanel(ReaderSubPanel::Extensions)),
-                    );
-
-                    ui.vstack(LayoutStyle::fill_width(), |ui| {
-                        match reader.sub_panel {
-                            ReaderSubPanel::None | ReaderSubPanel::Toc => {}
-                            ReaderSubPanel::Typography => {
-                                render_typography_panel(ui, reader, dark_mode);
-                            }
-                            ReaderSubPanel::Frontlight => {
-                                frontlight_panel(
-                                    ui,
-                                    brightness,
-                                    warmth,
-                                    supports_warmth,
-                                    Action::SetBrightness,
-                                    Action::SetWarmth,
-                                    Action::ApplyFrontlightPreset,
-                                    Some(Action::ReaderSetSubPanel(ReaderSubPanel::None)),
-                                );
-                            }
-                            ReaderSubPanel::RefreshPolicy => {
-                                refresh_policy_panel(
-                                    ui,
-                                    refresh_preset,
-                                    full_refresh_every,
-                                    Action::SetRefreshPreset,
-                                    Action::SetFullRefreshCadence,
-                                    Some(Action::ManualCleanFlash),
-                                    Some(Action::ReaderSetSubPanel(ReaderSubPanel::None)),
-                                );
-                            }
-                            ReaderSubPanel::Notes => {
-                                render_reader_notes_panel(ui, reader);
-                            }
-                            ReaderSubPanel::Extensions => {
-                                render_extensions_panel(ui, reader);
-                            }
-                        }
-
-                        reader_toolbar(
-                            ui,
-                            &[
-                                (
-                                    IconId::Toc,
-                                    lbl_toc.as_str(),
-                                    reader.sub_panel == ReaderSubPanel::Toc,
-                                    Action::ReaderSetSubPanel(ReaderSubPanel::Toc),
-                                ),
-                                (
-                                    IconId::Sliders,
-                                    lbl_typo.as_str(),
-                                    reader.sub_panel == ReaderSubPanel::Typography,
-                                    Action::ReaderSetSubPanel(ReaderSubPanel::Typography),
-                                ),
-                                (
-                                    IconId::Light,
-                                    lbl_light.as_str(),
-                                    reader.sub_panel == ReaderSubPanel::Frontlight,
-                                    Action::ReaderSetSubPanel(ReaderSubPanel::Frontlight),
-                                ),
-                                (
-                                    IconId::Refresh,
-                                    lbl_refresh.as_str(),
-                                    reader.sub_panel == ReaderSubPanel::RefreshPolicy,
-                                    Action::ReaderSetSubPanel(ReaderSubPanel::RefreshPolicy),
-                                ),
-                                (
-                                    IconId::Bookmark,
-                                    lbl_notes.as_str(),
-                                    reader.sub_panel == ReaderSubPanel::Notes,
-                                    Action::ReaderSetSubPanel(ReaderSubPanel::Notes),
-                                ),
-                            ],
-                            reader.progress_ratio(),
-                            &page_label,
-                        );
-                    });
-                },
-            );
+        if reader.chrome_visible
+            && reader.sub_panel == ReaderSubPanel::Notes
+            && reader.unified.lightbox().is_none()
+        {
+            render_weread_notes_overlay(ui, reader);
         }
 
         if let Some(msg) = toast_msg {
+            let bottom_pad = unified_bottom_bar_height(&t).saturating_add(16);
             ui.vstack(
                 LayoutStyle::fill()
                     .with_align(Align::Center)
                     .with_justify(Justify::End)
-                    .with_padding(Edges::new(0, 0, t.toolbar_height + 56, 0)),
+                    .with_padding(Edges::new(0, 0, bottom_pad, 0)),
                 |ui| {
                     kindle_eink_ui::toast(ui, msg);
                 },
@@ -1194,311 +1087,16 @@ pub fn render_reader_screen(
     });
 }
 
-fn render_lightbox_overlay(ui: &mut Ui<'_, Action>, lb: &ImageLightboxState) {
+fn render_weread_notes_overlay(ui: &mut Ui<'_, Action>, reader: &ReaderState) {
     let t = *ui.theme();
-    let zoom_text = format!("{:.0}%", lb.zoom_pan.zoom * 100.0);
-    let caption = lb.caption.as_deref().unwrap_or("Image Viewer");
-    let target_w = t
-        .logical_width
-        .saturating_sub(u32::from(t.margin) * 2)
-        .max(64);
-    let target_h = t
-        .logical_height
-        .saturating_sub(u32::from(t.header_height) + u32::from(t.toolbar_height) + 32)
-        .max(64);
-    let view_img = lb.render_image(target_w, target_h);
-
-    ui.modal_barrier(
-        LayoutStyle::fill(),
-        BoxStyle::solid(t.palette.paper),
-        None,
-        |ui| {
-            ui.vstack(LayoutStyle::fill(), |ui| {
-                ui.panel(
-                    LayoutStyle::fill_width()
-                        .with_height(Size::Fixed(t.header_height))
-                        .with_padding(Edges::vh(0, t.gap_md)),
-                    BoxStyle::bordered(Some(t.palette.paper), t.palette.ink, t.control_border),
-                    |ui| {
-                        ui.hstack(
-                            LayoutStyle::fill()
-                                .with_align(Align::Center)
-                                .with_gap(t.gap_sm),
-                            |ui| {
-                                ui.text_with_layout(
-                                    caption,
-                                    TextStyle::new(t.heading_size, t.palette.ink)
-                                        .with_bold(true)
-                                        .with_max_lines(1),
-                                    LayoutStyle::fill_width(),
-                                );
-                                ui.text_with_layout(
-                                    &zoom_text,
-                                    TextStyle::new(t.caption_size, t.palette.secondary)
-                                        .with_bold(true)
-                                        .with_align(TextAlign::Center),
-                                    LayoutStyle::fixed(64, t.touch),
-                                );
-                                action_button(
-                                    ui,
-                                    "-",
-                                    None,
-                                    false,
-                                    lb.is_zoomed(),
-                                    Some(Action::Reader(ReaderAction::LightboxZoomStep(-1))),
-                                );
-                                action_button(
-                                    ui,
-                                    "1:1",
-                                    None,
-                                    false,
-                                    lb.is_zoomed(),
-                                    Some(Action::Reader(ReaderAction::LightboxResetZoom)),
-                                );
-                                action_button(
-                                    ui,
-                                    "+",
-                                    None,
-                                    false,
-                                    lb.zoom_pan.zoom < 2.99,
-                                    Some(Action::Reader(ReaderAction::LightboxZoomStep(1))),
-                                );
-                                icon_button(
-                                    ui,
-                                    IconId::Close,
-                                    false,
-                                    Action::Reader(ReaderAction::CloseLightbox),
-                                );
-                            },
-                        );
-                    },
-                );
-
-                ui.panel(
-                    LayoutStyle::fill().with_padding(Edges::all(t.gap_md)),
-                    BoxStyle::solid(t.palette.paper),
-                    |ui| {
-                        ui.image(view_img, ImageFit::Contain, LayoutStyle::fill());
-                    },
-                );
-            });
-        },
-    );
-}
-
-fn render_extensions_panel(ui: &mut Ui<'_, Action>, reader: &ReaderState) {
-    let t = *ui.theme();
-    let title = i18n::text("highlights_thoughts");
-
-    ui.panel(
-        LayoutStyle::fill_width()
-            .with_padding(Edges::all(t.margin))
-            .with_gap(t.gap_md),
-        BoxStyle::bordered(Some(t.palette.paper), t.palette.ink, t.popup_border),
-        |ui| {
-            ui.hstack(
-                LayoutStyle::fill_width()
-                    .with_align(Align::Center)
-                    .with_justify(Justify::SpaceBetween),
-                |ui| {
-                    ui.text(
-                        &title,
-                        TextStyle::new(t.heading_size, t.palette.ink).with_bold(true),
-                    );
-                    icon_button(
-                        ui,
-                        IconId::Close,
-                        false,
-                        Action::ReaderSetSubPanel(ReaderSubPanel::None),
-                    );
-                },
-            );
-
-            ui.hstack(
-                LayoutStyle::fill_width()
-                    .with_align(Align::Center)
-                    .with_gap(t.gap_md),
-                |ui| {
-                    for slot in &reader.unified.panel.extensions {
-                        let icon = match slot.id.as_str() {
-                            "thoughts" | "highlights" => Some(IconId::Bookmark),
-                            "statistics" => Some(IconId::List),
-                            _ => Some(IconId::More),
-                        };
-                        action_button(
-                            ui,
-                            &slot.label,
-                            icon,
-                            slot.active,
-                            true,
-                            Some(Action::Reader(ReaderAction::Extension(slot.id.clone()))),
-                        );
-                    }
-                },
-            );
-        },
-    );
-}
-
-fn render_toc_overlay(ui: &mut Ui<'_, Action>, reader: &ReaderState) {
-    let t = *ui.theme();
-    let per_page = if t.scribe { 14 } else { 10 };
-    let total_chapters = reader.chapters.len();
-    let total_pages = total_chapters.div_ceil(per_page).max(1);
-    let page = reader.toc_page.min(total_pages - 1);
-    let start = page * per_page;
-    let end = (start + per_page).min(total_chapters);
-
-    let meta_strings: Vec<String> = reader.chapters[start..end]
-        .iter()
-        .map(|ch| {
-            if ch.cached {
-                format!("#{}", ch.index + 1)
-            } else {
-                i18n::format("online_chapter_tag", &[("index", (ch.index + 1).to_string())])
-            }
-        })
-        .collect();
-
-    let entries: Vec<CatalogEntry<'_, Action>> = reader.chapters[start..end]
-        .iter()
-        .enumerate()
-        .map(|(i, ch)| CatalogEntry {
-            title: &ch.title,
-            meta: Some(&meta_strings[i]),
-            current: ch.index == reader.chapter_index,
-            action: Action::ReaderJumpChapter(ch.index),
-        })
-        .collect();
-
-    let title = i18n::text("catalog");
-    catalog_shell(
-        ui,
-        &title,
-        &entries,
-        page + 1,
-        total_pages,
-        Action::ReaderSetSubPanel(ReaderSubPanel::None),
-        (page > 0).then(|| Action::ReaderTocPage(page - 1)),
-        (page + 1 < total_pages).then(|| Action::ReaderTocPage(page + 1)),
-    );
-}
-
-fn render_typography_panel(ui: &mut Ui<'_, Action>, reader: &ReaderState, dark_mode: bool) {
-    let t = *ui.theme();
-    let font_label = format!("{} px", reader.font_size_px);
-    let lh_label = format!("{:.1}x", f32::from(reader.line_height_tenths) / 10.0);
-    let margin_label = format!("{} px", reader.horiz_margin_px);
-
-    let panel_title = i18n::text("typography");
-    let song_lbl = i18n::text("song_font_short");
-    let hei_lbl = i18n::text("hei_font_short");
-    let font_size_lbl = i18n::text("font_size");
-    let line_spacing_lbl = i18n::text("line_spacing");
-    let margin_lbl = i18n::text("margin");
-    let print_lbl = i18n::text("print_typography");
-    let print_hint = i18n::text("print_typography_hint");
-    let dark_lbl = i18n::text("night_mode");
-    let dark_hint = i18n::text("dark_mode_hint");
-
-    ui.panel(
-        LayoutStyle::fill_width()
-            .with_padding(Edges::all(t.margin))
-            .with_gap(t.gap_md),
-        BoxStyle::bordered(Some(t.palette.paper), t.palette.ink, t.popup_border),
-        |ui| {
-            ui.hstack(
-                LayoutStyle::fill_width()
-                    .with_align(Align::Center)
-                    .with_justify(Justify::SpaceBetween),
-                |ui| {
-                    ui.text(
-                        &panel_title,
-                        TextStyle::new(t.heading_size, t.palette.ink).with_bold(true),
-                    );
-                    icon_button(
-                        ui,
-                        IconId::Close,
-                        false,
-                        Action::ReaderSetSubPanel(ReaderSubPanel::None),
-                    );
-                },
-            );
-
-            segmented_control(
-                ui,
-                &[
-                    (
-                        song_lbl.as_str(),
-                        Action::ReaderSetFontFamily(FontFamily::Serif),
-                    ),
-                    (
-                        hei_lbl.as_str(),
-                        Action::ReaderSetFontFamily(FontFamily::Sans),
-                    ),
-                ],
-                if reader.font_family == FontFamily::Serif {
-                    0
-                } else {
-                    1
-                },
-            );
-
-            slider(
-                ui,
-                &font_size_lbl,
-                i32::from(reader.font_size_px),
-                16,
-                38,
-                2,
-                Some(&font_label),
-                |v| Action::ReaderSetFontSize(v.clamp(16, 38) as u16),
-            );
-
-            slider(
-                ui,
-                &line_spacing_lbl,
-                i32::from(reader.line_height_tenths),
-                13,
-                22,
-                1,
-                Some(&lh_label),
-                |v| Action::ReaderSetLineHeight(v.clamp(13, 22) as u16),
-            );
-
-            slider(
-                ui,
-                &margin_lbl,
-                i32::from(reader.horiz_margin_px),
-                16,
-                64,
-                8,
-                Some(&margin_label),
-                |v| Action::ReaderSetMargin(v.clamp(16, 64) as u16),
-            );
-
-            toggle_row(
-                ui,
-                &print_lbl,
-                Some(&print_hint),
-                reader.print_typography,
-                Action::ReaderTogglePrintTypography,
-            );
-
-            toggle_row(
-                ui,
-                &dark_lbl,
-                Some(&dark_hint),
-                dark_mode,
-                Action::ToggleDarkMode,
-            );
-        },
-    );
-}
-
-fn render_reader_notes_panel(ui: &mut Ui<'_, Action>, reader: &ReaderState) {
-    let t = *ui.theme();
-    let per_page = if t.scribe { 5 } else { 4 };
+    let bottom_bar_h = unified_bottom_bar_height(&t);
+    let per_page = if t.scribe {
+        if t.landscape { 4 } else { 5 }
+    } else if t.landscape {
+        2
+    } else {
+        4
+    };
     let total_items = reader.bookmarks.len() + reader.annotations.len();
     let total_pages = total_items.div_ceil(per_page).max(1);
     let page = reader.notes_page.min(total_pages - 1);
@@ -1513,173 +1111,185 @@ fn render_reader_notes_panel(ui: &mut Ui<'_, Action>, reader: &ReaderState) {
     };
     let empty_lbl = i18n::text("no_annotations");
 
-    ui.panel(
-        LayoutStyle::fill_width()
-            .with_padding(Edges::all(t.margin))
-            .with_gap(t.gap_sm),
-        BoxStyle::bordered(Some(t.palette.paper), t.palette.ink, t.popup_border),
+    ui.vstack(
+        LayoutStyle::fill()
+            .with_justify(Justify::End)
+            .with_padding(Edges::new(t.header_height, 0, bottom_bar_h, 0)),
         |ui| {
-            ui.hstack(
+            ui.panel(
                 LayoutStyle::fill_width()
-                    .with_align(Align::Center)
-                    .with_justify(Justify::SpaceBetween),
+                    .with_padding(Edges::all(t.gap_md))
+                    .with_gap(t.gap_sm),
+                BoxStyle::bordered(Some(t.palette.paper), t.palette.ink, t.popup_border),
                 |ui| {
-                    ui.text(
-                        &title,
-                        TextStyle::new(t.heading_size, t.palette.ink).with_bold(true),
-                    );
                     ui.hstack(
-                        LayoutStyle::default()
+                        LayoutStyle::fill_width()
                             .with_align(Align::Center)
-                            .with_gap(t.gap_sm),
+                            .with_justify(Justify::SpaceBetween),
                         |ui| {
-                            action_button(
-                                ui,
-                                &mark_btn_lbl,
-                                Some(IconId::Bookmark),
-                                false,
-                                true,
-                                Some(Action::ReaderToggleBookmark),
+                            ui.text(
+                                &title,
+                                TextStyle::new(t.heading_size, t.palette.ink).with_bold(true),
                             );
-                            icon_button(
-                                ui,
-                                IconId::Close,
-                                false,
-                                Action::ReaderSetSubPanel(ReaderSubPanel::None),
+                            ui.hstack(
+                                LayoutStyle::default()
+                                    .with_align(Align::Center)
+                                    .with_gap(t.gap_sm),
+                                |ui| {
+                                    action_button(
+                                        ui,
+                                        &mark_btn_lbl,
+                                        Some(IconId::Bookmark),
+                                        false,
+                                        true,
+                                        Some(Action::ReaderToggleBookmark),
+                                    );
+                                    icon_button(
+                                        ui,
+                                        IconId::Close,
+                                        false,
+                                        Action::ReaderSetSubPanel(ReaderSubPanel::None),
+                                    );
+                                },
                             );
                         },
                     );
-                },
-            );
 
-            if total_items == 0 {
-                ui.panel(
-                    LayoutStyle::fill_width().with_padding(Edges::vh(t.gap_md, t.gap_sm)),
-                    BoxStyle::solid(t.palette.pale),
-                    |ui| {
-                        ui.text(
-                            &empty_lbl,
-                            TextStyle::new(t.caption_size, t.palette.secondary),
-                        );
-                    },
-                );
-            } else {
-                for idx in start..end {
-                    if idx < reader.bookmarks.len() {
-                        let bm = &reader.bookmarks[idx];
-                        let title = if bm.label.is_empty() {
-                            i18n::format(
-                                "bookmark_label",
-                                &[("index", (bm.chapter_index + 1).to_string())],
-                            )
-                        } else {
-                            bm.label.clone()
-                        };
-                        let meta = i18n::format(
-                            "chapter_label",
-                            &[("index", (bm.chapter_index + 1).to_string())],
-                        );
-                        let row = ui.panel(
-                            LayoutStyle::fill_width()
-                                .with_height(Size::Fixed(t.touch))
-                                .with_padding(Edges::vh(4, t.gap_md)),
-                            BoxStyle::bordered(
-                                Some(t.palette.paper),
-                                t.palette.weak_line,
-                                t.rule_width,
-                            ),
+                    if total_items == 0 {
+                        ui.panel(
+                            LayoutStyle::fill_width().with_padding(Edges::vh(t.gap_md, t.gap_sm)),
+                            BoxStyle::solid(t.palette.pale),
                             |ui| {
-                                ui.hstack(
-                                    LayoutStyle::fill()
-                                        .with_align(Align::Center)
-                                        .with_justify(Justify::SpaceBetween)
-                                        .with_gap(t.gap_sm),
-                                    |ui| {
-                                        ui.icon(IconId::Bookmark, t.icon_size, t.palette.ink, true);
-                                        ui.text_with_layout(
-                                            &title,
-                                            TextStyle::new(t.body_size, t.palette.ink)
-                                                .with_max_lines(1),
-                                            LayoutStyle::fill_width(),
-                                        );
-                                        ui.text(
-                                            &meta,
-                                            TextStyle::new(t.meta_size, t.palette.muted),
-                                        );
-                                    },
+                                ui.text(
+                                    &empty_lbl,
+                                    TextStyle::new(t.caption_size, t.palette.secondary),
                                 );
                             },
-                        );
-                        ui.on_touch(
-                            row,
-                            Action::ReaderJumpPosition {
-                                chapter_index: bm.chapter_index,
-                                char_offset: bm.char_offset,
-                            },
-                            PressStyle::InvertBinary,
                         );
                     } else {
-                        let ann = &reader.annotations[idx - reader.bookmarks.len()];
-                        let text = if ann.note.is_empty() {
-                            ann.quote.as_str()
-                        } else {
-                            ann.note.as_str()
-                        };
-                        let meta = i18n::format(
-                            "chapter_label",
-                            &[("index", (ann.chapter_index + 1).to_string())],
-                        );
-                        let row = ui.panel(
-                            LayoutStyle::fill_width()
-                                .with_height(Size::Fixed(t.touch))
-                                .with_padding(Edges::vh(4, t.gap_md)),
-                            BoxStyle::bordered(
-                                Some(t.palette.pale),
-                                t.palette.weak_line,
-                                t.rule_width,
-                            ),
-                            |ui| {
-                                ui.hstack(
-                                    LayoutStyle::fill()
-                                        .with_align(Align::Center)
-                                        .with_justify(Justify::SpaceBetween)
-                                        .with_gap(t.gap_sm),
+                        for idx in start..end {
+                            if idx < reader.bookmarks.len() {
+                                let bm = &reader.bookmarks[idx];
+                                let title = if bm.label.is_empty() {
+                                    i18n::format(
+                                        "bookmark_label",
+                                        &[("index", (bm.chapter_index + 1).to_string())],
+                                    )
+                                } else {
+                                    bm.label.clone()
+                                };
+                                let meta = i18n::format(
+                                    "chapter_label",
+                                    &[("index", (bm.chapter_index + 1).to_string())],
+                                );
+                                let row = ui.panel(
+                                    LayoutStyle::fill_width()
+                                        .with_height(Size::Fixed(t.touch))
+                                        .with_padding(Edges::vh(4, t.gap_md)),
+                                    BoxStyle::bordered(
+                                        Some(t.palette.paper),
+                                        t.palette.weak_line,
+                                        t.rule_width,
+                                    ),
                                     |ui| {
-                                        ui.text_with_layout(
-                                            text,
-                                            TextStyle::new(t.caption_size, t.palette.ink)
-                                                .with_max_lines(1),
-                                            LayoutStyle::fill_width(),
-                                        );
-                                        ui.text(
-                                            &meta,
-                                            TextStyle::new(t.meta_size, t.palette.muted),
+                                        ui.hstack(
+                                            LayoutStyle::fill()
+                                                .with_align(Align::Center)
+                                                .with_justify(Justify::SpaceBetween)
+                                                .with_gap(t.gap_sm),
+                                            |ui| {
+                                                ui.icon(
+                                                    IconId::Bookmark,
+                                                    t.icon_size,
+                                                    t.palette.ink,
+                                                    true,
+                                                );
+                                                ui.text_with_layout(
+                                                    &title,
+                                                    TextStyle::new(t.body_size, t.palette.ink)
+                                                        .with_max_lines(1),
+                                                    LayoutStyle::fill_width(),
+                                                );
+                                                ui.text(
+                                                    &meta,
+                                                    TextStyle::new(t.meta_size, t.palette.muted),
+                                                );
+                                            },
                                         );
                                     },
                                 );
-                            },
-                        );
-                        ui.on_touch(
-                            row,
-                            Action::ReaderJumpPosition {
-                                chapter_index: ann.chapter_index,
-                                char_offset: ann.start,
-                            },
-                            PressStyle::InvertBinary,
+                                ui.on_touch(
+                                    row,
+                                    Action::ReaderJumpPosition {
+                                        chapter_index: bm.chapter_index,
+                                        char_offset: bm.char_offset,
+                                    },
+                                    PressStyle::InvertBinary,
+                                );
+                            } else {
+                                let ann = &reader.annotations[idx - reader.bookmarks.len()];
+                                let text = if ann.note.is_empty() {
+                                    ann.quote.as_str()
+                                } else {
+                                    ann.note.as_str()
+                                };
+                                let meta = i18n::format(
+                                    "chapter_label",
+                                    &[("index", (ann.chapter_index + 1).to_string())],
+                                );
+                                let row = ui.panel(
+                                    LayoutStyle::fill_width()
+                                        .with_height(Size::Fixed(t.touch))
+                                        .with_padding(Edges::vh(4, t.gap_md)),
+                                    BoxStyle::bordered(
+                                        Some(t.palette.pale),
+                                        t.palette.weak_line,
+                                        t.rule_width,
+                                    ),
+                                    |ui| {
+                                        ui.hstack(
+                                            LayoutStyle::fill()
+                                                .with_align(Align::Center)
+                                                .with_justify(Justify::SpaceBetween)
+                                                .with_gap(t.gap_sm),
+                                            |ui| {
+                                                ui.text_with_layout(
+                                                    text,
+                                                    TextStyle::new(t.caption_size, t.palette.ink)
+                                                        .with_max_lines(1),
+                                                    LayoutStyle::fill_width(),
+                                                );
+                                                ui.text(
+                                                    &meta,
+                                                    TextStyle::new(t.meta_size, t.palette.muted),
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                                ui.on_touch(
+                                    row,
+                                    Action::ReaderJumpPosition {
+                                        chapter_index: ann.chapter_index,
+                                        char_offset: ann.start,
+                                    },
+                                    PressStyle::InvertBinary,
+                                );
+                            }
+                        }
+                    }
+
+                    if total_pages > 1 {
+                        page_bar(
+                            ui,
+                            page + 1,
+                            total_pages,
+                            (page > 0).then(|| Action::ReaderNotesPage(page - 1)),
+                            (page + 1 < total_pages).then(|| Action::ReaderNotesPage(page + 1)),
                         );
                     }
-                }
-            }
-
-            if total_pages > 1 {
-                page_bar(
-                    ui,
-                    page + 1,
-                    total_pages,
-                    (page > 0).then(|| Action::ReaderNotesPage(page - 1)),
-                    (page + 1 < total_pages).then(|| Action::ReaderNotesPage(page + 1)),
-                );
-            }
+                },
+            );
         },
     );
 }

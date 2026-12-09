@@ -19,7 +19,7 @@ PROFILES = {
         "model": "kindle-paperwhite-6",
         "experimental_display": "pw6-5201-emulator",
         "physical_size": (1272, 1696),
-        "design_size": [632, 840],
+        "design_size": [636, 848],
         "logical_size": [636, 848],
         "library_pill": (100, 1580, 212, 1640),
         "settings_pill": (1060, 1580, 1176, 1640),
