@@ -1,4 +1,5 @@
 //! Shared decoded Reader response admission, independent of chapter scheduling.
+#![cfg_attr(not(test), allow(dead_code))]
 
 use super::{Result, SourceError};
 use std::sync::{

@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), allow(dead_code))]
+
 use super::content::{ReaderSession, html_to_text, normalize_catalog_checked};
 use super::protocol::{
     SKILL_VERSION, USER_AGENT, content_payload_checked as content_payload, normalize_cover_url,

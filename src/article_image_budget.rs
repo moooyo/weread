@@ -294,6 +294,7 @@ impl Budget {
     }
 }
 
+#[cfg(test)]
 pub(super) fn image_work_preflight(images: &[ArticleImage]) -> Result<(), ImageLimitError> {
     let mut budget = Budget::default();
     // Complete borrowed admission precedes any direct ImageWork Vec/index copy.

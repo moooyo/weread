@@ -52,9 +52,16 @@ sources = [
 ldflags = ["-ldl"]
 
 [launcher]
-sources = ["packaging/kindle/weread_launcher.c", "packaging/kindle/weread_supervisor.c"]
 cpu = "cortex_a7"
-cflags = ["-Os", "-pthread", "-s"]
+cflags = ["-Os", "-s", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"]
+
+[launcher.defines]
+APP_DEFAULT_PROFILE = "scribe"
+APP_HOME_ENV_VAR = "WEREAD_HOME"
+APP_CACHE_ENV_VAR = "WEREAD_CACHE_DIR"
+APP_LOCK_ENV_VAR = "WEREAD_LOCK_DIR"
+APP_SQLITE_PREFETCH_1 = "library.sqlite"
+APP_SQLITE_PREFETCH_2 = "covers/cache-index.sqlite3"
 
 [kual]
 enabled = true

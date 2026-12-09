@@ -483,6 +483,7 @@ fn total_year_limits() -> TotalYearLimits {
     TotalYearLimits::default()
 }
 
+#[cfg(test)]
 pub(crate) fn projection_now() -> DateTime<Utc> {
     #[cfg(test)]
     if let Some(now) = YEAR_PROJECTION_TEST_CONTEXT.with(|context| context.borrow().now) {

@@ -1,4 +1,5 @@
 //! Bounded, anonymous counters for actual download work and stage waits.
+#![cfg_attr(not(test), allow(dead_code))]
 
 use std::{
     sync::{

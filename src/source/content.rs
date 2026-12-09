@@ -1075,6 +1075,7 @@ fn extract_reader_session_in(html: &str, budget: &mut JsonInputBudget) -> Result
 
 /// Permission evidence must come from one actual script assignment, never a
 /// loose search through book text, JSON strings, or unrelated HTML fields.
+#[cfg(test)]
 pub(super) fn initial_reader_state(html: &str) -> Result<Option<Value>> {
     let mut budget = JsonInputBudget::new(html.len())?;
     initial_reader_state_in(html, &mut budget)
