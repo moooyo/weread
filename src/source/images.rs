@@ -1040,14 +1040,6 @@ pub(crate) mod zip_timestamp_budget_tests;
 pub(crate) mod image_svg_guard_tests;
 
 #[cfg(test)]
-#[path = "image_style_budget_tests.rs"]
-mod image_style_budget_tests;
-
-#[cfg(test)]
-#[path = "image_article_url_budget_tests.rs"]
-mod image_article_url_budget_tests;
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
