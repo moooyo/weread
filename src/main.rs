@@ -476,8 +476,8 @@ fn run_kindle_mode(t0: Instant, args: &CliArgs, config: EinkAppConfig) -> Result
     use kindle_book_kit::AnnotationPageKey;
     use kindle_eink_ui::{
         DamageRegion, EventLoopCore, FrontlightControl, InkFastPathConfig, KindleRunConfig,
-        Rotation, StylusTool, SurfaceClass, SysfsFrontlightBackend, ThemeMetrics,
-        open_hardware_with_supervisor, run_kindle_event_loop_with_stylus,
+        StylusTool, SurfaceClass, SysfsFrontlightBackend, open_hardware_with_supervisor,
+        run_kindle_event_loop_with_stylus,
     };
     use kindle_hw::frontlight::LightCapabilities;
     use kindle_hw::refresh::RefreshWaveform;
@@ -485,22 +485,13 @@ fn run_kindle_mode(t0: Instant, args: &CliArgs, config: EinkAppConfig) -> Result
     let run_cfg = KindleRunConfig::default();
     let mut hw =
         open_hardware_with_supervisor(&run_cfg).context("open Kindle hardware via supervisor")?;
-    let obs = hw.backend.observation();
     let detected_profile = args.device.unwrap_or(hw.profile);
 
     let mut effective_cfg = config;
     effective_cfg.profile = detected_profile;
 
-    let (mut app, fonts, mut theme) = WereadEinkApp::open(effective_cfg, true)?;
+    let (mut app, fonts, theme) = WereadEinkApp::open(effective_cfg, true)?;
     apply_aux_subtab(&mut app, &args.screen);
-
-    let landscape = matches!(
-        Rotation::from_fb_rotate(obs.rotation),
-        Rotation::Deg90 | Rotation::Deg270
-    );
-    if landscape {
-        theme = ThemeMetrics::for_profile_oriented(detected_profile, true, theme.dark_surface);
-    }
 
     let policy = app.refresh_policy_config();
     let rt = EinkRuntime::new(app, hw.backend, theme)
