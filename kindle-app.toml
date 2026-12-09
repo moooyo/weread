@@ -1,0 +1,15 @@
+[app]
+id = "weread"
+name = "WeRead"
+bin = "weread"
+version = "0.2.0"
+description = "Native E-ink WeRead client for Kindle Scribe and Paperwhite 6"
+author = "Kindle Dev Kit"
+
+[build]
+features = ["kindle"]
+default_args = ["--kindle"]
+
+[kual]
+enabled = true
+name = "WeRead"

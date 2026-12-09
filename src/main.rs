@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 use kindle_bench::{ContinuousTurnOutcome, TurnCacheStatus, measure_continuous_turns};
 use kindle_eink_ui::{
     DisplayBackend, EinkRuntime, HeadlessBackend, PreviewConfig, RefreshIntent,
-    serve_preview_with_actions,
+    serve_preview_with_event_loop,
 };
 use kindle_hw::profile::DeviceProfile;
 use kindle_hw::refresh_policy::{RefreshPolicyConfig, RefreshPreset};
@@ -606,9 +606,12 @@ fn run_kindle_mode(_t0: Instant, _args: &CliArgs, _config: EinkAppConfig) -> Res
 }
 
 fn run_preview_mode(args: &CliArgs, config: EinkAppConfig) -> Result<()> {
+    use std::time::Duration;
+
     let profile = config.profile;
     let (mut app, fonts, theme) = WereadEinkApp::open(config, true)?;
     apply_aux_subtab(&mut app, &args.screen);
+    let policy = app.refresh_policy_config();
 
     let preview_cfg = PreviewConfig {
         bind_addr: args.preview_addr.clone(),
@@ -616,8 +619,19 @@ fn run_preview_mode(args: &CliArgs, config: EinkAppConfig) -> Result<()> {
         initial_dark_mode: theme.dark_surface,
         initial_landscape: theme.landscape,
     };
-    serve_preview_with_actions(app, fonts, preview_cfg, [Action::WarmStartupDeferred])
-        .context("run desktop preview server")?;
+    let exit_after_ms = args.exit_after_ms;
+    serve_preview_with_event_loop(app, fonts, preview_cfg, move |core| {
+        core.runtime_mut().set_refresh_policy(policy);
+        let proxy = core.proxy();
+        core.runtime_mut().app_mut().attach_proxy(proxy);
+        core.timers_mut()
+            .schedule_after(2, Duration::from_millis(16), Action::WarmStartupDeferred);
+        if let Some(ms) = exit_after_ms {
+            core.timers_mut()
+                .schedule_after(1, Duration::from_millis(ms), Action::Quit);
+        }
+    })
+    .context("run desktop preview server")?;
     Ok(())
 }
 

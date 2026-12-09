@@ -11,7 +11,7 @@ pub mod screens;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::Result;
@@ -275,29 +275,6 @@ pub enum Action {
     },
 }
 
-/// Load the shared Pinyin dictionary from `/var/local/kindle-shared/pinyin/dictionary.tsv`
-/// without embedding the 1.3 MB TSV inside the ELF binary.
-pub fn shared_pinyin_dictionary() -> &'static Dictionary {
-    static DICT: OnceLock<Dictionary> = OnceLock::new();
-    DICT.get_or_init(|| {
-        #[cfg(test)]
-        let paths: &[&Path] = &[
-            Path::new("/var/local/kindle-shared/pinyin/dictionary.tsv"),
-            Path::new("third_party/kindle-dev-kit/assets/pinyin/dictionary.tsv"),
-            Path::new(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/third_party/kindle-dev-kit/assets/pinyin/dictionary.tsv"
-            )),
-        ];
-        #[cfg(not(test))]
-        let paths: &[&Path] = &[
-            Path::new("/var/local/kindle-shared/pinyin/dictionary.tsv"),
-            Path::new("third_party/kindle-dev-kit/assets/pinyin/dictionary.tsv"),
-        ];
-        Dictionary::load_shared_or_embedded(paths, None)
-    })
-}
-
 /// Complete native `kindle-eink-ui` WeRead application state implementing [`EinkApp`].
 pub struct WereadEinkApp {
     pub data_dir: PathBuf,
@@ -515,7 +492,7 @@ impl WereadEinkApp {
     }
 
     pub fn dictionary(&self) -> &'static Dictionary {
-        shared_pinyin_dictionary()
+        Dictionary::shared_global(Some(&self.data_dir))
     }
 
     pub fn refresh_policy_config(&self) -> RefreshPolicyConfig {
@@ -1349,7 +1326,7 @@ impl EinkApp for WereadEinkApp {
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }
             Action::Keyboard(kb_action) => {
-                let dict = shared_pinyin_dictionary();
+                let dict = self.dictionary();
                 match self
                     .search_input
                     .apply_ime_action(&mut self.ime, dict, &kb_action)
