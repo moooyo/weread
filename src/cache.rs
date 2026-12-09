@@ -71,6 +71,10 @@ impl PreparedGray8 {
         &self.grayscale
     }
 
+    pub(crate) fn into_gray(self) -> image::GrayImage {
+        self.grayscale
+    }
+
     pub(crate) fn encoded(&self) -> &[u8] {
         &self.encoded
     }

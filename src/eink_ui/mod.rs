@@ -867,22 +867,40 @@ impl WereadEinkApp {
             None
         };
 
-        if let (Some(parsed), Some(prelaid_ch)) = (preparsed, prelaid.as_ref()) {
+        if let Some(parsed) = preparsed {
+            let has_images = !parsed.image_anchors.is_empty();
             self.reader.apply_parsed_chapter_content(parsed, theme);
-            let target_byte = if start_at_end {
-                None
+            if !has_images && let Some(prelaid_ch) = prelaid.as_ref() {
+                let target_byte = if start_at_end {
+                    None
+                } else {
+                    Some(self.reader.byte_offset_for_char(char_offset))
+                };
+                let _ = self.reader.install_prelayout_chapter(
+                    clamped_idx,
+                    prelaid_ch.pages.clone(),
+                    prelaid_ch.total_bytes,
+                    config,
+                    target_byte,
+                    start_at_end,
+                    theme,
+                );
             } else {
-                Some(self.reader.byte_offset_for_char(char_offset))
-            };
-            let _ = self.reader.install_prelayout_chapter(
-                clamped_idx,
-                prelaid_ch.pages.clone(),
-                prelaid_ch.total_bytes,
-                config,
-                target_byte,
-                start_at_end,
-                theme,
-            );
+                let target_byte = if start_at_end {
+                    self.reader.source.len()
+                } else {
+                    self.reader.byte_offset_for_char(char_offset)
+                };
+                let measurer = self.active_measurer();
+                let _ = self
+                    .reader
+                    .repaginate(theme, measurer, Some(target_byte));
+                if start_at_end && self.reader.page_count() > 1 {
+                    let last = self.reader.page_count() - 1;
+                    let _ = self.reader.controller.jump_to_page(last, Instant::now());
+                    self.reader.sync_unified_controller();
+                }
+            }
         } else if cached_html.is_none()
             && !is_missing_body
             && let Some(prelaid_ch) = prelaid
@@ -2311,7 +2329,9 @@ impl EinkApp for WereadEinkApp {
                 image,
             } => {
                 if self.reader.book_id == book_id && self.reader.chapter_index == chapter_index {
-                    self.reader.attach_inline_image(&image_id, image);
+                    let measurer = self.active_measurer();
+                    self.reader
+                        .attach_inline_image_with_measurer(&image_id, image, measurer);
                     if self.screen == Screen::Reader {
                         ctx.request_refresh(RefreshIntent::UiNormal);
                     }
@@ -2328,19 +2348,22 @@ impl EinkApp for WereadEinkApp {
                     } else {
                         PrelayoutPriority::PrevChapter
                     };
+                    let has_images = !content.image_anchors.is_empty();
                     let text = Arc::clone(&content.source);
                     if self.reader.preparsed_neighbors.len() >= 4 {
                         self.reader.preparsed_neighbors.clear();
                     }
                     self.reader.preparsed_neighbors.insert(chapter_index, content);
-                    let measurer = self.active_measurer();
-                    self.reader.enqueue_single_prelayout(
-                        chapter_index,
-                        text,
-                        priority,
-                        &theme,
-                        measurer,
-                    );
+                    if !has_images {
+                        let measurer = self.active_measurer();
+                        self.reader.enqueue_single_prelayout(
+                            chapter_index,
+                            text,
+                            priority,
+                            &theme,
+                            measurer,
+                        );
+                    }
                 }
             }
             Action::BackendAnnotationsSynced {

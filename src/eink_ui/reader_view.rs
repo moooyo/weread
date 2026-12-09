@@ -31,7 +31,10 @@ use kindle_reader_kit::{
     ReaderExtensionSlot, ReaderPanelTab, SlotPlacement, TextControlState, TocItem,
     render_reader_view, render_reader_view_mapped,
 };
-use kindle_text_layout::{GlyphMeasurer, LaidOutPage, LayoutConfig, RichBlock, SpanStyle, paginate};
+use kindle_text_layout::{
+    BlockBoxSpec, GlyphMeasurer, LaidOutPage, LayoutConfig, PlacedBlockBox, RichBlock, SpanStyle,
+    paginate, paginate_with_blocks,
+};
 
 use crate::article::ArticleDocument;
 use crate::domain::{Annotation, Bookmark, Chapter};
@@ -309,9 +312,12 @@ pub struct ReaderState {
     pub image_anchors: Vec<InlineImageAnchor>,
     pub decoded_inline_images: HashMap<String, GrayImageRef>,
     pub inline_images: Vec<ResolvedInlineImage>,
-    /// Byte ranges `(byte_start, byte_end)` per page for O(pages) single-pass
-    /// inline image anchoring without any second `paginate_rich_blocks` pass.
-    page_byte_ranges: Vec<(usize, usize)>,
+    /// Placed non-overlapping block boxes `(page_index, PlacedBlockBox)` read
+    /// directly from each paginated `LaidOutPage::block_boxes`.
+    placed_block_boxes: Vec<(usize, PlacedBlockBox)>,
+    /// Cached glyph measurer from the last pagination pass so async inline
+    /// image arrival can re-paginate in place preserving the current byte offset.
+    last_measurer: Option<Arc<dyn GlyphMeasurer + Send + Sync>>,
 
     pub unified: ReaderController,
     pub controller: BookReaderController,
@@ -407,7 +413,8 @@ impl ReaderState {
             image_anchors: Vec::new(),
             decoded_inline_images: HashMap::new(),
             inline_images: Vec::new(),
-            page_byte_ranges: Vec::new(),
+            placed_block_boxes: Vec::new(),
+            last_measurer: None,
             unified,
             controller: BookReaderController::new("", 0, ProgressFlushPolicy::default()),
             typography,
@@ -579,6 +586,7 @@ impl ReaderState {
         &mut self,
         measurer: Arc<dyn GlyphMeasurer + Send + Sync>,
     ) -> &ChapterPrelayoutWorker {
+        self.last_measurer = Some(Arc::clone(&measurer));
         let needs_spawn =
             self.prelayout.is_none() || self.prelayout_family != Some(self.font_family);
         if needs_spawn {
@@ -627,7 +635,7 @@ impl ReaderState {
         self.decoded_inline_images.clear();
         self.inline_images.clear();
         self.image_anchors.clear();
-        self.page_byte_ranges.clear();
+        self.placed_block_boxes.clear();
         self.clear_prelayout_cache();
     }
 
@@ -669,6 +677,7 @@ impl ReaderState {
         self.image_anchors = parsed.image_anchors;
         self.decoded_inline_images.clear();
         self.inline_images.clear();
+        self.placed_block_boxes.clear();
         self.rebuild_rich_spans(parsed.base_spans, theme);
     }
 
@@ -733,10 +742,7 @@ impl ReaderState {
         start_at_end: bool,
         theme: &ThemeMetrics,
     ) -> Option<FlushReason> {
-        self.page_byte_ranges = pages
-            .iter()
-            .map(|p| (p.byte_start, p.byte_end))
-            .collect();
+        self.record_placed_block_boxes_from_arcs(&pages);
         self.layout_config = config;
         self.last_viewport = (theme.logical_width, theme.logical_height);
         self.controller.set_chapter_count(self.chapters.len().max(1));
@@ -753,8 +759,45 @@ impl ReaderState {
         flush
     }
 
+    /// Construct [`BlockBoxSpec`] entries for all discovered inline illustration
+    /// anchors, using exact decoded image dimensions when available and a
+    /// non-overlapping placeholder box prior to image decoding.
+    fn build_block_box_specs(&self, config: &LayoutConfig) -> Vec<BlockBoxSpec> {
+        if self.image_anchors.is_empty() {
+            return Vec::new();
+        }
+        let content_w = config.width.max(1.0);
+        let page_h = config.height.max(1.0);
+        let max_img_h = (page_h * 0.48).max(160.0).min(page_h);
+        let placeholder_w = (content_w * 0.78).max(1.0);
+        let placeholder_h = (page_h * 0.32).clamp(120.0, 320.0).min(page_h);
+
+        self.image_anchors
+            .iter()
+            .enumerate()
+            .map(|(idx, anchor)| {
+                let (width, height) =
+                    if let Some(img) = self.decoded_inline_images.get(&anchor.image_id) {
+                        let raw_w = (img.width.max(1)) as f32;
+                        let raw_h = (img.height.max(1)) as f32;
+                        let scale = (content_w / raw_w).min(max_img_h / raw_h).min(1.0);
+                        ((raw_w * scale).max(1.0), (raw_h * scale).max(1.0))
+                    } else {
+                        (placeholder_w, placeholder_h)
+                    };
+                BlockBoxSpec {
+                    byte_offset: anchor.byte_offset,
+                    width,
+                    height,
+                    tag: idx as u32,
+                }
+            })
+            .collect()
+    }
+
     /// Single-pass re-pagination of `self.source` for `theme` using `measurer`,
-    /// eliminating the redundant double `paginate` + `paginate_rich_blocks` pass.
+    /// reserving non-overlapping vertical boxes via `paginate_with_blocks`
+    /// whenever the chapter contains inline illustrations.
     pub fn repaginate(
         &mut self,
         theme: &ThemeMetrics,
@@ -768,16 +811,20 @@ impl ReaderState {
             self.source = Arc::from(i18n::text("no_content"));
         }
 
-        let adapter = ArcMeasurer(measurer);
-        let doc = paginate(&self.source, &config, &adapter);
-        self.page_byte_ranges = doc
-            .pages
-            .iter()
-            .map(|p| (p.byte_start, p.byte_end))
-            .collect();
-
         self.layout_config = config;
         self.last_viewport = (theme.logical_width, theme.logical_height);
+        self.last_measurer = Some(Arc::clone(&measurer));
+
+        let adapter = ArcMeasurer(measurer);
+        let block_specs = self.build_block_box_specs(&config);
+        let doc = if block_specs.is_empty() {
+            paginate(&self.source, &config, &adapter)
+        } else {
+            paginate_with_blocks(&self.source, &config, &adapter, &block_specs)
+        };
+        let resolved_page = doc.page_for_byte_offset(prev_byte);
+        self.record_placed_block_boxes_from_slice(&doc.pages);
+
         self.controller.set_chapter_count(self.chapters.len().max(1));
         let flush = self.controller.set_chapter_pages(
             self.chapter_index as usize,
@@ -786,6 +833,9 @@ impl ReaderState {
             false,
             Instant::now(),
         );
+        if self.controller.page_index() != resolved_page {
+            let _ = self.controller.jump_to_page(resolved_page, Instant::now());
+        }
         self.recompute_inline_image_slots();
         self.sync_unified_controller();
         flush
@@ -989,55 +1039,116 @@ impl ReaderState {
     }
 
     /// Attach a decoded inline image (received off-thread from `BackendWorker`)
-    /// to its matching single-pass anchor slot(s).
+    /// to its matching anchor and re-paginate in place using the cached measurer
+    /// so the illustration's reserved box matches its exact decoded aspect ratio
+    /// with zero text overlap while preserving the current reading byte offset.
     pub fn attach_inline_image(&mut self, image_id: &str, image: GrayImageRef) {
+        let measurer = self.last_measurer.clone();
+        self.attach_inline_image_inner(image_id, image, measurer);
+    }
+
+    /// Attach a decoded inline image and re-paginate using an explicit `measurer`
+    /// while preserving the active reading byte offset.
+    pub fn attach_inline_image_with_measurer(
+        &mut self,
+        image_id: &str,
+        image: GrayImageRef,
+        measurer: Arc<dyn GlyphMeasurer + Send + Sync>,
+    ) {
+        self.attach_inline_image_inner(image_id, image, Some(measurer));
+    }
+
+    fn attach_inline_image_inner(
+        &mut self,
+        image_id: &str,
+        image: GrayImageRef,
+        measurer: Option<Arc<dyn GlyphMeasurer + Send + Sync>>,
+    ) {
         self.decoded_inline_images
             .insert(image_id.to_owned(), image);
+        if !self.image_anchors.is_empty()
+            && !self.source.trim().is_empty()
+            && let Some(measurer) = measurer
+        {
+            self.repaginate_for_inline_images(measurer);
+        } else {
+            self.recompute_inline_image_slots();
+        }
+    }
+
+    fn repaginate_for_inline_images(&mut self, measurer: Arc<dyn GlyphMeasurer + Send + Sync>) {
+        let cur_byte_start = self.current_byte_offset();
+        let config = self.layout_config;
+        self.last_measurer = Some(Arc::clone(&measurer));
+
+        let adapter = ArcMeasurer(measurer);
+        let block_specs = self.build_block_box_specs(&config);
+        let doc = paginate_with_blocks(&self.source, &config, &adapter, &block_specs);
+        let preserved_page = doc.page_for_byte_offset(cur_byte_start);
+        self.record_placed_block_boxes_from_slice(&doc.pages);
+
+        self.controller.set_chapter_count(self.chapters.len().max(1));
+        let _ = self.controller.set_chapter_pages(
+            self.chapter_index as usize,
+            doc,
+            Some(cur_byte_start),
+            false,
+            Instant::now(),
+        );
+        if self.controller.page_index() != preserved_page {
+            let _ = self.controller.jump_to_page(preserved_page, Instant::now());
+        }
         self.recompute_inline_image_slots();
+        self.sync_unified_controller();
+    }
+
+    fn record_placed_block_boxes_from_slice(&mut self, pages: &[LaidOutPage]) {
+        self.placed_block_boxes.clear();
+        for page in pages {
+            for &bx in &page.block_boxes {
+                self.placed_block_boxes.push((page.page_index, bx));
+            }
+        }
+    }
+
+    fn record_placed_block_boxes_from_arcs(&mut self, pages: &[Arc<LaidOutPage>]) {
+        self.placed_block_boxes.clear();
+        for page in pages {
+            for &bx in &page.block_boxes {
+                self.placed_block_boxes.push((page.page_index, bx));
+            }
+        }
     }
 
     fn recompute_inline_image_slots(&mut self) {
         self.inline_images.clear();
-        if self.decoded_inline_images.is_empty() || self.image_anchors.is_empty() {
+        if self.decoded_inline_images.is_empty()
+            || self.image_anchors.is_empty()
+            || self.placed_block_boxes.is_empty()
+        {
             return;
         }
-        let max_w = (self.layout_config.width.round() as i32).max(120);
-        let max_h = ((self.layout_config.height * 0.42).round() as i32).max(96);
-        let page_h = (self.layout_config.height.round() as i32).max(200);
-
-        let mut per_page_stack: HashMap<usize, i32> = HashMap::new();
-        for anchor in &self.image_anchors {
+        for &(page_index, bx) in &self.placed_block_boxes {
+            let Some(anchor) = self.image_anchors.get(bx.tag as usize) else {
+                continue;
+            };
             let Some(img) = self.decoded_inline_images.get(&anchor.image_id) else {
                 continue;
             };
-            let page_index = self.page_index_for_byte(anchor.byte_offset);
-            let iw = (img.width.max(1) as i32).min(max_w);
-            let ih = ((img.height as i64 * iw as i64) / (img.width.max(1) as i64))
-                .clamp(64, max_h as i64) as i32;
-            let x = ((max_w - iw) / 2).max(0);
-            let cursor = per_page_stack
-                .entry(page_index)
-                .or_insert_with(|| ((page_h - ih) / 2).max(24));
-            let y = (*cursor).min((page_h - ih).max(0));
-            *cursor = y + ih + 12;
+            let x = bx.x.round().max(0.0) as i32;
+            let y = bx.y.ceil().max(0.0) as i32;
+            let w = bx.width.round().max(1.0) as i32;
+            let bottom = (bx.y + bx.height).floor().max((y + 1) as f32) as i32;
+            let h = (bottom - y).max(1);
 
             self.inline_images.push(ResolvedInlineImage {
                 page_index,
                 image_id: anchor.image_id.clone(),
                 caption: anchor.caption.clone(),
-                rect: RectI32::new(x, y, iw, ih),
+                rect: RectI32::new(x, y, w, h),
                 image: img.clone(),
             });
         }
-    }
-
-    fn page_index_for_byte(&self, byte_offset: usize) -> usize {
-        for (idx, &(start, end)) in self.page_byte_ranges.iter().enumerate() {
-            if byte_offset >= start && byte_offset <= end {
-                return idx;
-            }
-        }
-        self.page_byte_ranges.len().saturating_sub(1)
     }
 
     /// Return the caption of the `idx`-th inline illustration on the active page.
@@ -1354,4 +1465,158 @@ fn render_weread_notes_overlay(ui: &mut Ui<'_, Action>, reader: &ReaderState) {
             );
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kindle_eink_ui::SurfaceClass;
+    use kindle_text_layout::EstimateMeasurer;
+
+    #[test]
+    fn html_inline_image_slots_never_overlap_laid_out_text_lines() {
+        let html = concat!(
+            "<html><body>",
+            "<h1>Illustrated Chapter</h1>",
+            "<p>Opening paragraph one with enough text to verify vertical spacing above the figure.</p>",
+            "<p>Opening paragraph two right before the inline illustration.</p>",
+            "<img src=\"https://res.weread.qq.com/demo/fig1.jpg\" alt=\"Figure 1\"/>",
+            "<p>Following paragraph one immediately after the inline illustration.</p>",
+            "<p>Following paragraph two verifying subsequent lines sit strictly below the box.</p>",
+            "</body></html>",
+        );
+
+        for profile in [DeviceProfile::Scribe, DeviceProfile::Paperwhite6] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let theme = ThemeMetrics::for_profile(profile, false);
+            let measurer: Arc<dyn GlyphMeasurer + Send + Sync> = Arc::new(EstimateMeasurer);
+
+            let mut reader = ReaderState::empty(profile, dir.path());
+            reader.book_id = "book-inline-overlap".to_owned();
+            reader.set_chapter_content(Some(html), "fallback", &theme);
+            let _ = reader.repaginate(&theme, Arc::clone(&measurer), Some(0));
+
+            assert_eq!(reader.image_anchors.len(), 1);
+            let line_h = reader.layout_config.line_height();
+
+            // Even before the image finishes decoding, a non-overlapping placeholder
+            // block box must be reserved in `page.block_boxes`.
+            let initial_page = reader.current_page().expect("initial page");
+            assert_eq!(
+                initial_page.block_boxes.len(),
+                1,
+                "placeholder block box must be reserved before image decode on {profile:?}"
+            );
+            let placeholder_box = initial_page.block_boxes[0];
+            for line in &initial_page.lines {
+                let line_top = line.y;
+                let line_bot = line.y + line_h;
+                let box_top = placeholder_box.y;
+                let box_bot = placeholder_box.y + placeholder_box.height;
+                assert!(
+                    line_bot <= box_top + 0.01 || line_top >= box_bot - 0.01,
+                    "placeholder box [{box_top}, {box_bot}) overlapped line [{line_top}, {line_bot}) on {profile:?}"
+                );
+            }
+
+            // Attach a decoded image whose aspect ratio differs from the placeholder.
+            let img_id = reader.image_anchors[0].image_id.clone();
+            let decoded = GrayImageRef::from_vec(
+                vec![180u8; 480 * 240],
+                480,
+                240,
+                42,
+                SurfaceClass::PhotoRaw,
+            );
+            reader.attach_inline_image_with_measurer(&img_id, decoded, Arc::clone(&measurer));
+
+            // Walk every page and assert no InlineImageSlot overlaps any LaidOutLine.
+            let mut total_slots = 0usize;
+            let mut saw_above_and_below = false;
+            for page_idx in 0..reader.page_count() {
+                let _ = reader.controller.jump_to_page(page_idx, Instant::now());
+                let page = reader.current_page().expect("page");
+                let slots = reader.inline_images_for_current_page_vec();
+                total_slots += slots.len();
+
+                for slot in &slots {
+                    let slot_top = slot.rect.y as f32;
+                    let slot_bot = (slot.rect.y + slot.rect.h) as f32;
+                    assert!(slot.rect.w > 0 && slot.rect.h > 0);
+                    let mut has_line_above = false;
+                    let mut has_line_below = false;
+
+                    for line in &page.lines {
+                        let line_top = line.y;
+                        let line_bot = line.y + line_h;
+                        assert!(
+                            line_bot <= slot_top + 0.01 || line_top >= slot_bot - 0.01,
+                            "InlineImageSlot [{slot_top}, {slot_bot}) overlapped LaidOutLine [{line_top}, {line_bot}) on page {page_idx} ({profile:?})"
+                        );
+                        if line_bot <= slot_top + 0.01 {
+                            has_line_above = true;
+                        }
+                        if line_top >= slot_bot - 0.01 {
+                            has_line_below = true;
+                        }
+                    }
+                    if has_line_above && has_line_below {
+                        saw_above_and_below = true;
+                    }
+                }
+            }
+
+            assert_eq!(total_slots, 1, "expected 1 resolved inline image slot on {profile:?}");
+            assert!(
+                saw_above_and_below,
+                "inline image must sit cleanly between preceding and following paragraphs on {profile:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn attach_inline_image_repaginates_and_preserves_reading_byte_offset() {
+        let mut html = String::from("<html><body>");
+        for i in 0..8 {
+            html.push_str(&format!(
+                "<p>Leading paragraph {i} with repeated text to push the illustration onto a later page in the chapter.</p>"
+            ));
+        }
+        html.push_str("<img src=\"https://res.weread.qq.com/demo/wide.jpg\" alt=\"Wide\"/>");
+        for i in 0..24 {
+            html.push_str(&format!(
+                "<p>Trailing paragraph {i} with repeated text to span multiple pages after the illustration so reading position preservation can be verified cleanly.</p>"
+            ));
+        }
+        html.push_str("</body></html>");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let theme = ThemeMetrics::for_profile(DeviceProfile::Paperwhite6, false);
+        let measurer: Arc<dyn GlyphMeasurer + Send + Sync> = Arc::new(EstimateMeasurer);
+
+        let mut reader = ReaderState::empty(DeviceProfile::Paperwhite6, dir.path());
+        reader.book_id = "book-preserve".to_owned();
+        reader.set_chapter_content(Some(&html), "fallback", &theme);
+        let _ = reader.repaginate(&theme, Arc::clone(&measurer), Some(0));
+        assert!(reader.page_count() >= 3);
+
+        // Turn to a later page past the image, record its starting byte offset.
+        let target_page = reader.page_count() - 1;
+        let _ = reader.controller.jump_to_page(target_page, Instant::now());
+        let saved_byte = reader.current_byte_offset();
+        assert!(saved_byte > 0);
+
+        // Decode a much shorter banner image (400 x 80) to trigger reflow.
+        let img_id = reader.image_anchors[0].image_id.clone();
+        let banner = GrayImageRef::from_vec(vec![128u8; 400 * 80], 400, 80, 99, SurfaceClass::PhotoRaw);
+        reader.attach_inline_image(&img_id, banner);
+
+        let active_page = reader.current_page().expect("active page after reflow");
+        assert!(
+            saved_byte >= active_page.byte_start && saved_byte <= active_page.byte_end,
+            "reading byte offset {saved_byte} must remain inside active page [{}, {}]",
+            active_page.byte_start,
+            active_page.byte_end
+        );
+    }
 }

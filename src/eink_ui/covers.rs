@@ -140,7 +140,8 @@ fn resize_and_wrap_gray(
 }
 
 /// Persist a downloaded cover as a pre-decoded `WRG8` thumbnail inside
-/// `FileCache` and return the display-ready `GrayImageRef` completely off the UI thread.
+/// `FileCache` and return the display-ready `GrayImageRef` completely off the UI
+/// thread without re-reading the written cache file back from disk.
 pub fn prepare_and_cache_cover_off_thread(
     cache_dir: &Path,
     book_id: &str,
@@ -150,14 +151,21 @@ pub fn prepare_and_cache_cover_off_thread(
     if bytes.is_empty() || bytes.len() > MAX_COVER_FILE_BYTES {
         return None;
     }
-    if let Ok(cache) = FileCache::open_deferred_maintenance(cache_dir, 64 * 1024 * 1024) {
-        let key = format!("cover-gray8:{book_id}");
-        if let Ok(path) = cache.put_cover_gray8(&key, bytes, COVER_TARGET_W, COVER_TARGET_H)
-            && let Ok(wrg8_bytes) = fs::read(&path)
-            && let Some(img) =
-                decode_gray_image_off_thread(&wrg8_bytes, COVER_TARGET_W, COVER_TARGET_H, generation)
-        {
-            return Some(img);
+    if let Ok(prepared) = FileCache::prepare_cover_gray8(bytes, COVER_TARGET_W, COVER_TARGET_H) {
+        if let Ok(cache) = FileCache::open_deferred_maintenance(cache_dir, 64 * 1024 * 1024) {
+            let key = format!("cover-gray8:{book_id}");
+            let _ = cache.put_prepared_gray8(&key, &prepared);
+        }
+        let grayscale = prepared.into_gray();
+        let (w, h) = grayscale.dimensions();
+        if w > 0 && h > 0 {
+            return Some(GrayImageRef::from_vec(
+                grayscale.into_raw(),
+                w,
+                h,
+                generation,
+                SurfaceClass::PhotoRaw,
+            ));
         }
     }
     decode_gray_image_off_thread(bytes, COVER_TARGET_W, COVER_TARGET_H, generation)
@@ -288,4 +296,38 @@ pub fn build_qr_image(payload: &str, module_px: u32, generation: u64) -> Option<
         .map(|c| matches!(c, Color::Dark))
         .collect();
     render_qr_image_gray8(&modules, side, module_px.max(2), 3, generation).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::ImageEncoder;
+
+    #[test]
+    fn prepare_and_cache_cover_returns_in_memory_wrg8_matching_cached_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut rgb = vec![0u8; 64 * 96 * 3];
+        for y in 0..96usize {
+            for x in 0..64usize {
+                let idx = (y * 64 + x) * 3;
+                let v = ((x * 3 + y * 2) % 256) as u8;
+                rgb[idx] = v;
+                rgb[idx + 1] = v;
+                rgb[idx + 2] = v;
+            }
+        }
+        let mut png_bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png_bytes)
+            .write_image(&rgb, 64, 96, image::ExtendedColorType::Rgb8)
+            .expect("encode png");
+
+        let direct = prepare_and_cache_cover_off_thread(dir.path(), "book-42", &png_bytes, 11)
+            .expect("prepared cover");
+        let cached = load_cached_cover_off_thread(dir.path(), "book-42", "", 12)
+            .expect("cached cover");
+
+        assert_eq!(direct.width, cached.width);
+        assert_eq!(direct.height, cached.height);
+        assert_eq!(direct.pixels.as_ref(), cached.pixels.as_ref());
+    }
 }
