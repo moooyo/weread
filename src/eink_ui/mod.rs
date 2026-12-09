@@ -1700,7 +1700,7 @@ impl EinkApp for WereadEinkApp {
                 self.library_page = page;
                 self.show_sort_popover = false;
                 let _ = self.warm_visible_covers();
-                ctx.request_refresh(RefreshIntent::UiNormal);
+                ctx.request_refresh(RefreshIntent::FastUi);
             }
             Action::SyncBookshelf => {
                 self.show_sort_popover = false;
@@ -1741,23 +1741,29 @@ impl EinkApp for WereadEinkApp {
             }
             Action::SetSearchPage(page) => {
                 self.search_page = page;
-                ctx.request_refresh(RefreshIntent::UiNormal);
+                ctx.request_refresh(RefreshIntent::FastUi);
             }
             Action::Keyboard(kb_action) => {
                 let dict = self.dictionary();
-                match self
+                let outcome = self
                     .search_input
-                    .apply_ime_action(&mut self.ime, dict, &kb_action)
-                {
-                    KeyboardOutcome::Changed | KeyboardOutcome::Submitted(_, _) => {
+                    .apply_ime_action(&mut self.ime, dict, &kb_action);
+                let refresh = match outcome {
+                    KeyboardOutcome::Changed => {
                         self.run_search();
+                        RefreshIntent::FastUi
                     }
-                    KeyboardOutcome::Closed | KeyboardOutcome::Ignored => {}
+                    KeyboardOutcome::Submitted(_, _) => {
+                        self.run_search();
+                        RefreshIntent::UiNormal
+                    }
+                    KeyboardOutcome::Closed | KeyboardOutcome::Ignored => RefreshIntent::UiNormal,
                     KeyboardOutcome::Rejected => {
                         self.toast = Some(i18n::text("input_limit_reached"));
+                        RefreshIntent::UiNormal
                     }
-                }
-                ctx.request_refresh(RefreshIntent::UiNormal);
+                };
+                ctx.request_refresh(refresh);
             }
             Action::ToggleDetailShelf => {
                 if let Some(ref mut book) = self.detail_book {
@@ -1854,11 +1860,11 @@ impl EinkApp for WereadEinkApp {
             Action::ReaderTocPage(page) => {
                 self.reader.toc_page = page;
                 self.reader.sync_unified_controller();
-                ctx.request_refresh(RefreshIntent::UiNormal);
+                ctx.request_refresh(RefreshIntent::FastUi);
             }
             Action::ReaderNotesPage(page) => {
                 self.reader.notes_page = page;
-                ctx.request_refresh(RefreshIntent::UiNormal);
+                ctx.request_refresh(RefreshIntent::FastUi);
             }
             Action::ReaderJumpChapter(chapter_index) => {
                 self.reader.sub_panel = ReaderSubPanel::None;
@@ -2070,7 +2076,7 @@ impl EinkApp for WereadEinkApp {
             }
             Action::SetNotesPage(page) => {
                 self.notes_page = page;
-                ctx.request_refresh(RefreshIntent::UiNormal);
+                ctx.request_refresh(RefreshIntent::FastUi);
             }
             Action::ToggleDarkMode => {
                 self.preferences.dark_mode = !self.preferences.dark_mode;
