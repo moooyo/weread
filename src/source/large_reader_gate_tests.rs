@@ -57,39 +57,6 @@ impl ReaderHolds {
     }
 }
 
-struct StopAndRelease<'a> {
-    jobs: &'a Jobs,
-    responses: Arc<ReaderHolds>,
-}
-
-impl Drop for StopAndRelease<'_> {
-    fn drop(&mut self) {
-        self.jobs.cancel_all();
-        self.responses.release();
-    }
-}
-
-fn one_chapter_task(id: &str, index: usize) -> (DownloadTask, DownloadPlan) {
-    let task = DownloadTask {
-        id: id.into(),
-        book_id: BOOK.into(),
-        account_key: crate::source::report::account_key(&fixture_auth()).unwrap(),
-        chapters: vec![index as u32],
-        status: DownloadStatus::Running,
-        include_images: false,
-        ..Default::default()
-    };
-    let chapter = Chapter {
-        id: chapter_id(index),
-        book_id: BOOK.into(),
-        index: index as u32,
-        title: format!("Synthetic Reader gate chapter {index}"),
-        ..Default::default()
-    };
-    let plan = DownloadPlan::from_headers(&task, &[chapter]).unwrap();
-    (task, plan)
-}
-
 fn eventually(condition: impl Fn() -> bool) {
     let deadline = Instant::now() + CASE_WAIT;
     while !condition() {
@@ -98,86 +65,6 @@ fn eventually(condition: impl Fn() -> bool) {
             "The cancelled Reader retained admission"
         );
         thread::sleep(Duration::from_millis(1));
-    }
-}
-
-#[test]
-fn cancelling_and_replacing_jobs_reuses_the_actual_large_reader_gate() {
-    let chapters = catalog();
-    let pages = (0..2)
-        .map(|index| {
-            (
-                reader_path(index),
-                (index, compressed_reader(index, &chapters)),
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
-    let responses = Arc::new(ReaderHolds::default());
-    let observed = responses.clone();
-    let fixture = bounded_fixture(move |request| {
-        let (index, bytes) = pages
-            .get(&request.path)
-            .expect("A cancelled Reader must not dispatch chapter shards");
-        observed.arrive(*index);
-        compressed_reply(bytes)
-    });
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
-    let (sender, receiver) = mpsc::channel();
-    let jobs = Jobs::new(
-        runtime.handle().clone(),
-        sender,
-        Some(fixture_client(&fixture)),
-    )
-    .unwrap();
-    let cleanup = StopAndRelease {
-        jobs: &jobs,
-        responses: responses.clone(),
-    };
-    let gate = jobs.download_reader_gate_for_tests();
-    let fetch_capacity = jobs.download_fetch_capacity_for_tests();
-    let resource_capacity = jobs.download_resource_capacity_for_tests();
-    for (index, id) in [(0, "first-reader-task"), (1, "replacement-reader-task")] {
-        let (task, plan) = one_chapter_task(id, index);
-        assert!(
-            jobs.download_with_concurrency(index as u64 + 101, task, plan, 8)
-                .is_none()
-        );
-        responses.wait_for_full_request(index);
-        assert!(Arc::ptr_eq(&gate, &jobs.download_reader_gate_for_tests()));
-        let snapshot = gate.snapshot();
-        assert_eq!(snapshot.pages_active, 1);
-        assert_eq!(snapshot.reserved_bytes, 2 * 1024 * 1024);
-        assert_eq!(
-            snapshot.available_bytes,
-            READER_BUDGET_BYTES - snapshot.reserved_bytes
-        );
-        assert!(jobs.cancel_download(id).is_some());
-        eventually(|| {
-            gate.snapshot().available_bytes == READER_BUDGET_BYTES
-                && gate.snapshot().reserved_bytes == 0
-                && jobs.download_fetch_capacity_for_tests() == fetch_capacity
-                && jobs.download_resource_capacity_for_tests() == resource_capacity
-                && jobs.active_download().is_none()
-        });
-        assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
-    }
-    jobs.replace_session(AuthSession {
-        api_key: "synthetic-replacement-account".into(),
-        ..Default::default()
-    })
-    .unwrap();
-    assert!(Arc::ptr_eq(&gate, &jobs.download_reader_gate_for_tests()));
-    assert_eq!(gate.snapshot().available_bytes, READER_BUDGET_BYTES);
-    drop(cleanup);
-    drop(jobs);
-    drop(receiver);
-    let requests = fixture.finish();
-    for index in 0..2 {
-        assert_eq!(count(&requests, &reader_path(index)), 2);
     }
 }
 

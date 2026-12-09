@@ -144,7 +144,7 @@ impl DownloadDiagnostics {
 
     pub(crate) fn serial_fallback(&self) {
         let previous = self.effective.swap(1, Ordering::SeqCst);
-        crate::diagnostic!(
+        kindle_diag::diagnostic!(
             "weread: download run={} event=mode_change scope=chapter reason=prefetch_budget configured={} effective_before={previous} effective_after=1",
             self.run,
             self.configured,
@@ -154,7 +154,7 @@ impl DownloadDiagnostics {
     pub(crate) fn resume_parallel(&self) {
         let previous = self.effective.swap(self.configured, Ordering::SeqCst);
         if previous != self.configured {
-            crate::diagnostic!(
+            kindle_diag::diagnostic!(
                 "weread: download run={} event=mode_change scope=chapter reason=checkpoint_acked configured={} effective_before={previous} effective_after={}",
                 self.run,
                 self.configured,
@@ -170,7 +170,7 @@ impl DownloadDiagnostics {
         observed_bytes: usize,
         declared_bytes: Option<u64>,
     ) {
-        crate::diagnostic!(
+        kindle_diag::diagnostic!(
             "weread: download run={} event=budget_exceeded phase={} limit_bytes={limit_bytes} observed_bytes={observed_bytes} declared_bytes={} has_declared_bytes={}",
             self.run,
             phase.label(),
@@ -180,7 +180,7 @@ impl DownloadDiagnostics {
     }
 
     pub(crate) fn source_budget_exceeded(&self, phase: ResponsePhase, observed_bytes: usize) {
-        crate::diagnostic!(
+        kindle_diag::diagnostic!(
             "weread: download run={} event=budget_exceeded phase={} reason=source_budget limit_bytes=unknown observed_bytes={observed_bytes}",
             self.run,
             phase.label(),
@@ -202,7 +202,7 @@ impl DownloadDiagnostics {
         }
         // All timing values are cumulative since task start. HTTP/read sums
         // can exceed elapsed time because their operations overlap.
-        crate::diagnostic!(
+        kindle_diag::diagnostic!(
             "weread: download run={} event=summary outcome={outcome} configured={} effective={} remaining_at_start={} include_images={} elapsed_ms={elapsed_ms} chapter_reads_started={} chapter_reads_active={} chapter_reads_peak={} chapter_http_started={} chapter_http_active={} chapter_http_peak={} checkpoints_acked={} reader_responses={} reader_response_max_bytes={} text_wait_total_ms={} image_stage_total_ms={} preparation_wait_total_ms={} ack_wait_total_ms={} chapter_read_total_ms={} chapter_http_total_ms={}",
             self.run,
             self.configured,
@@ -275,7 +275,7 @@ pub(crate) struct DownloadRun {
 
 impl DownloadRun {
     pub(crate) fn new(diagnostics: Arc<DownloadDiagnostics>) -> Self {
-        crate::diagnostic!(
+        kindle_diag::diagnostic!(
             "weread: download run={} event=start configured={} remaining_at_start={} include_images={}",
             diagnostics.run,
             diagnostics.configured,

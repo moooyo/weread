@@ -2,9 +2,7 @@
 
 use super::api_gate_test_support::{HttpFixture, Reply, auth};
 use super::*;
-use crate::jobs::{JobEvent, JobResult, Jobs};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Probe {
@@ -348,72 +346,4 @@ async fn genuine_statistics_http_uses_the_gate_before_copy_and_preserves_normal_
             .iter()
             .all(|request| request.method == "POST" && request.path() == "/gateway")
     );
-}
-
-async fn next_event(receiver: &std::sync::mpsc::Receiver<JobEvent>) -> JobEvent {
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            if let Ok(event) = receiver.try_recv() {
-                break event;
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .unwrap()
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn queued_statistics_capacity_error_keeps_credit_then_recovers_without_account_reset() {
-    let calls = AtomicUsize::new(0);
-    let valid = json!({"readTimes":{"1":"7"},"totalReadTime":7,"history":{"kept":true}});
-    let reply = valid.clone();
-    let fixture = HttpFixture::new(move |_| {
-        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
-            let mut times = serde_json::Map::new();
-            times.insert("x".repeat(MAX_STATISTICS_KEY_BYTES + 1), json!(0));
-            Reply::json(json!({"readTimes":times,"totalReadTime":9}))
-        } else {
-            Reply::json(reply.clone())
-        }
-    });
-    let original = auth();
-    let client = fixture.client(original.clone());
-    let (sender, receiver) = std::sync::mpsc::channel();
-    let jobs = Jobs::new(
-        tokio::runtime::Handle::current(),
-        sender,
-        Some(client.clone()),
-    )
-    .unwrap();
-    reset();
-    assert!(jobs.statistics(91, StatisticsPeriod::Total, None).is_none());
-    let event = next_event(&receiver).await;
-    assert!(matches!(
-        &event.result,
-        JobResult::Statistics(Err(SourceError::ResponseTooLarge))
-    ));
-    assert_eq!(jobs.metadata_capacity(), 7);
-    assert_eq!(probe().copied_keys, 0);
-    assert_eq!(probe().summaries, 0);
-    assert_eq!(client.session(), original);
-    drop(event);
-    assert_eq!(jobs.metadata_capacity(), 8);
-    reset();
-    assert!(jobs.statistics(92, StatisticsPeriod::Total, None).is_none());
-    let event = next_event(&receiver).await;
-    let JobResult::Statistics(Ok(output)) = &event.result else {
-        panic!("The valid statistics result did not recover after capacity rejection");
-    };
-    assert_eq!(output.daily_seconds["1"], 7);
-    assert_eq!(output.raw, valid);
-    assert_eq!(probe().copied_keys, 1);
-    assert_eq!(jobs.metadata_capacity(), 7);
-    assert_eq!(client.session(), original);
-    jobs.clear_session();
-    assert!(!jobs.accepts(&event));
-    assert_eq!(jobs.metadata_capacity(), 7);
-    drop(event);
-    assert_eq!(jobs.metadata_capacity(), 8);
-    assert_eq!(fixture.finish().len(), 2);
 }

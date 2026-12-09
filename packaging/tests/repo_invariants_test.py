@@ -37,7 +37,6 @@ def create_minimal_valid_repo(root: Path) -> None:
         "src/store.rs",
         "use rusqlite::Connection;\nfn init(version: i64) { assert!(version == 0); let _ = \"user_version\"; }\n",
     )
-    write_file(root, "src/reader.rs", "pub struct Reader;\n")
     write_file(root, "src/article.rs", "pub struct Article;\n")
     write_file(root, "src/preferences.rs", "pub struct Preferences;\n")
     write_file(root, "src/source/mod.rs", "use reqwest::Client;\npub struct Source(Client);\n")

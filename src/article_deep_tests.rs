@@ -1,7 +1,6 @@
 //! Deep HTML contracts exercised in isolated, small-stack child processes.
 
 use std::{
-    collections::BTreeSet,
     fs::File,
     io::Read,
     path::Path,
@@ -10,13 +9,10 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use kindle_text_layout::RichBlock;
 use scraper::{Html, Node};
 
-use crate::{
-    article::{ArticleDocument, image_anchors},
-    book_assets::prepare_chapter_metadata,
-    reader::{Layout, TextMetrics},
-};
+use crate::article::{ArticleDocument, image_anchors};
 
 const DEPTH: usize = 30_000;
 const STACK_BYTES: usize = 512 * 1024;
@@ -85,21 +81,23 @@ fn article_body_contract() -> Result<()> {
         document.plain_text() == format!("Heading \u{1f642}\n{text}\nTail paragraph"),
         "Deep article text lost Unicode, order, or hidden-subtree suppression"
     );
-    let pages = document.paginate(
-        &Layout {
-            width: 480.0,
-            height: 240.0,
-            font_size: 18.0,
-            ..Layout::default()
-        },
-        &TextMetrics::default(),
-        &BTreeSet::new(),
-    );
-    let text_blocks: Vec<_> = pages
+    let rich = document.to_rich_blocks();
+    let text_blocks: Vec<_> = rich
         .iter()
-        .flatten()
-        .filter(|block| !block.text.is_empty())
-        .map(|block| (block.kind.as_str(), block.text.as_str()))
+        .filter_map(|block| match block {
+            RichBlock::Heading { text, .. } => Some(("heading", text.as_str())),
+            RichBlock::Paragraph {
+                text,
+                quote_bar: true,
+                ..
+            } => Some(("quote", text.as_str())),
+            RichBlock::Paragraph {
+                text,
+                quote_bar: false,
+                ..
+            } => Some(("paragraph", text.as_str())),
+            _ => None,
+        })
         .collect();
     ensure!(
         text_blocks
@@ -140,8 +138,6 @@ fn book_anchor_contract() -> Result<()> {
         anchors.iter().all(|image| image.anchor == expected),
         "Deep book anchors must address Unicode scalars rather than bytes"
     );
-    prepare_chapter_metadata(&html, &canonical)
-        .context("Prepare deep book metadata through the production entry")?;
     Ok(())
 }
 
@@ -160,8 +156,6 @@ fn caption_contract() -> Result<()> {
         anchors.len() == 1 && anchors[0].anchor == Some(0) && anchors[0].caption == caption,
         "Deep book captions lost their suppression or optional-text alignment"
     );
-    prepare_chapter_metadata(&html, &canonical)
-        .context("Prepare deep caption metadata through the production entry")?;
 
     // The article renderer historically collects every descendant text inside
     // figcaption. That differs from the book mapper's suppressed caption walk.

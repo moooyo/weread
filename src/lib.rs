@@ -1,8 +1,6 @@
 pub mod article;
-pub mod book_assets;
 pub mod cache;
 pub mod demo;
-pub mod diagnostics;
 pub mod domain;
 mod download_diagnostics;
 pub mod eink_ui;
@@ -10,10 +8,8 @@ pub mod hot_pages;
 pub mod i18n;
 #[path = "import.rs"]
 pub mod importer;
-pub mod input;
 pub mod jobs;
 pub mod preferences;
-pub mod reader;
 pub mod session;
 pub mod source;
 pub mod statistics;

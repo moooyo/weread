@@ -38,16 +38,6 @@ LAYER_FORBIDDEN_IMPORTS: dict[str, tuple[str, ...]] = {
         r"\bslint_backend_kindle\b",
         r"\bkindle_hw\b(?!::sqlite_pragma\b)",
     ),
-    "src/reader.rs": (
-        r"\breqwest\b",
-        r"\brusqlite\b",
-        r"\bslint\b",
-        r"\bkindle_eink_ui\b",
-        r"\bcrate::eink_ui\b",
-        r"\bcrate::platform\b",
-        r"\bcrate::source\b",
-        r"\bcrate::store\b",
-    ),
     "src/article.rs": (
         r"\breqwest\b",
         r"\brusqlite\b",
@@ -349,7 +339,9 @@ def check_kindle_dev_kit_repo_lint(repo_root: Path) -> list[str]:
         return [f"unable to load {lint_path}"]
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return [f"kindle-dev-kit: {err}" for err in module.run_all_checks(kdk_root)]
+    errors = [f"kindle-dev-kit: {err}" for err in module.run_all_checks(kdk_root)]
+    errors.extend(f"repo_lint --check-app: {err}" for err in module.check_app(repo_root))
+    return errors
 
 
 def run_all_checks(repo_root: Path) -> list[str]:

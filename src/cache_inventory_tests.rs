@@ -89,7 +89,8 @@ fn transparent_png(seed: u8) -> Result<Vec<u8>> {
 
 #[test]
 fn tiny_valid_png_puts_have_a_real_finite_payload_floor_without_pricing_inventory() -> Result<()> {
-    let (_directory, cache) = fixture(crate::book_assets::DEFAULT_IMAGE_BUDGET)?;
+    const DEFAULT_IMAGE_BUDGET: u64 = 64 * 1024 * 1024;
+    let (_directory, cache) = fixture(DEFAULT_IMAGE_BUDGET)?;
     let mut original_digests = BTreeSet::new();
     let mut total = 0_u64;
     let mut smallest = u64::MAX;

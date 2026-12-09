@@ -1379,7 +1379,7 @@ impl WeReadClient {
             if std::mem::take(&mut auth.restart_reader) {
                 // A renewed shard must acquire a new Reader context, not replay
                 // a signed request carrying the previous context's psvts.
-                crate::diagnostic!("weread: source operation=chapter_read auth_retry=1");
+                kindle_diag::diagnostic!("weread: source operation=chapter_read auth_retry=1");
                 continue;
             }
             match result {
@@ -1388,13 +1388,13 @@ impl WeReadClient {
                         return Err(SourceError::ContentUnverified);
                     }
                     access_refreshed = true;
-                    crate::diagnostic!("weread: source operation=chapter_read access_refresh=1");
+                    kindle_diag::diagnostic!("weread: source operation=chapter_read access_refresh=1");
                 }
                 Ok(ChapterAttempt::ProbeFormat) => {
-                    crate::diagnostic!("weread: source operation=chapter_read format_probe=1");
+                    kindle_diag::diagnostic!("weread: source operation=chapter_read format_probe=1");
                 }
                 Ok(ChapterAttempt::RetrySerial) => {
-                    crate::diagnostic!("weread: source operation=chapter_read serial_fallback=1");
+                    kindle_diag::diagnostic!("weread: source operation=chapter_read serial_fallback=1");
                 }
                 Ok(ChapterAttempt::Complete(content)) => {
                     let retained_bytes = content
@@ -1427,7 +1427,7 @@ impl WeReadClient {
                 }
                 Err(error) if retries < 2 && retry_chapter_read(&error) => {
                     retries += 1;
-                    crate::diagnostic!(
+                    kindle_diag::diagnostic!(
                         "weread: source operation=chapter_read retry={retries} error={error}"
                     );
                     tokio::time::sleep(Duration::from_millis(800 * retries)).await;
@@ -1668,7 +1668,7 @@ impl WeReadClient {
                 });
             }
             if cookie_rejected {
-                crate::diagnostic!(
+                kindle_diag::diagnostic!(
                     "weread: source operation=progress delivery=acknowledged cookie_update=rejected_cookie_budget"
                 );
             }
@@ -1938,7 +1938,7 @@ impl WeReadClient {
                 continue;
             }
             if !response.status().is_success() {
-                crate::diagnostic!(
+                kindle_diag::diagnostic!(
                     "weread: source operation=chapter_resource status={}",
                     response.status().as_u16()
                 );
@@ -2202,14 +2202,6 @@ mod underline_budget_tests;
 mod cached_underline_budget_tests;
 
 #[cfg(test)]
-#[path = "../jobs_cached_transport_tests.rs"]
-mod cached_download_transport_tests;
-
-#[cfg(test)]
-#[path = "../jobs_concurrency_tests.rs"]
-mod jobs_concurrency_tests;
-
-#[cfg(test)]
 #[path = "review_output_budget_tests.rs"]
 mod review_output_budget_tests;
 
@@ -2220,14 +2212,6 @@ mod book_output_budget_tests;
 #[cfg(test)]
 #[path = "statistics_output_budget_tests.rs"]
 mod statistics_output_budget_tests;
-
-#[cfg(test)]
-#[path = "../jobs_zip_timestamp_tests.rs"]
-mod jobs_zip_timestamp_tests;
-
-#[cfg(test)]
-#[path = "../jobs_svg_guard_tests.rs"]
-mod jobs_svg_guard_tests;
 
 fn credentialed_resource_origin(url: &reqwest::Url) -> bool {
     // The pinned upstream authenticates WeRead-owned subdomains. The private

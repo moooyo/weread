@@ -214,7 +214,7 @@ impl WeReadClient {
                 .as_ref()
                 .err()
                 .expect("A rejected shard has an error");
-            crate::diagnostic!(
+            kindle_diag::diagnostic!(
                 "weread: source operation=chapter_shard status={} error={error}",
                 status.as_u16()
             );
@@ -304,7 +304,7 @@ impl WeReadClient {
                     .as_ref()
                     .err()
                     .expect("The rejected read has an error");
-                crate::diagnostic!(
+                kindle_diag::diagnostic!(
                     "weread: source operation={} status={} error={error}",
                     web_operation(template.url().path()),
                     status.as_u16()
@@ -331,7 +331,7 @@ impl WeReadClient {
                     .as_ref()
                     .err()
                     .expect("The rejected read has an error");
-                crate::diagnostic!(
+                kindle_diag::diagnostic!(
                     "weread: source operation={} status={} error={error}",
                     web_operation(template.url().path()),
                     status.as_u16()
@@ -421,7 +421,7 @@ impl WeReadClient {
             return Ok(false);
         }
         if !status.is_success() {
-            crate::diagnostic!(
+            kindle_diag::diagnostic!(
                 "weread: source operation={} status={}",
                 web_operation(url.path()),
                 status.as_u16()
@@ -551,7 +551,7 @@ impl WeReadClient {
             .map_err(network_error)?;
         let response = self.execute_web(&request, &sent).await?;
         if !response.status().is_success() {
-            crate::diagnostic!(
+            kindle_diag::diagnostic!(
                 "weread: source operation=renewal status={}",
                 response.status().as_u16()
             );
@@ -564,7 +564,7 @@ impl WeReadClient {
         if !self.commit_web_headers(&sent, &headers, true)? {
             return Err(SourceError::Unsupported("renewal_account_changed"));
         }
-        crate::diagnostic!("weread: source operation=renewal result=acknowledged");
+        kindle_diag::diagnostic!("weread: source operation=renewal result=acknowledged");
         Ok(self.session())
     }
 }

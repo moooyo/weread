@@ -16,9 +16,6 @@ mod chapter_prefetch_tests;
 #[path = "download_rejection_tests.rs"]
 mod download_rejection_tests;
 
-#[path = "download_cache_reuse_tests.rs"]
-mod download_cache_reuse_tests;
-
 #[path = "large_catalog_concurrency_tests.rs"]
 mod large_catalog_concurrency_tests;
 

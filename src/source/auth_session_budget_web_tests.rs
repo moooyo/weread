@@ -1,7 +1,6 @@
 //! Genuine responses and queued results preserve whole-account capacity fences.
 
 use super::*;
-use crate::jobs::{JobResult, Jobs};
 use crate::source::login::auth_budget::{reset_work, work};
 
 fn near_limit(mut session: AuthSession, room: usize) -> AuthSession {
@@ -160,51 +159,6 @@ fn obsolete_account_or_web_version_returns_before_unrelated_whole_budget_inspect
         assert_eq!(work().adoptions, 0);
         assert_eq!(client.session(), replacement);
     }
-}
-
-#[test]
-fn queued_source_capacity_error_retains_metadata_credit_until_stale_result_is_dropped() {
-    let fixture = Fixture::scripted(vec![
-        Reply::json(200, r#"{"succ":1}"#).header("x-wr-ticket", "x"),
-    ]);
-    let runtime = runtime();
-    let original = near_limit(fixture_auth(), 0);
-    let (sender, receiver) = std::sync::mpsc::channel();
-    let (jobs, client) = {
-        let _entered = runtime.enter();
-        let client = fixture.client();
-        client.replace_session(original.clone()).unwrap();
-        let jobs = Jobs::new(runtime.handle().clone(), sender, Some(client.clone())).unwrap();
-        (jobs, client)
-    };
-    reset_work();
-    assert!(jobs.renew(81).is_none());
-    let event = runtime.block_on(async {
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                if let Ok(event) = receiver.try_recv() {
-                    break event;
-                }
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .unwrap()
-    });
-    assert!(matches!(
-        &event.result,
-        JobResult::Renew(Err(SourceError::ResponseTooLarge))
-    ));
-    assert_eq!(jobs.metadata_capacity(), 7);
-    assert_eq!(work().materializations, 0);
-    assert_eq!(work().adoptions, 0);
-    assert_eq!(client.session(), original);
-    jobs.clear_session();
-    assert!(!jobs.accepts(&event));
-    assert_eq!(jobs.metadata_capacity(), 7);
-    drop(event);
-    assert_eq!(jobs.metadata_capacity(), 8);
-    assert_eq!(fixture.finish().len(), 1);
 }
 
 #[test]

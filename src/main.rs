@@ -519,20 +519,12 @@ fn run_kindle_mode(t0: Instant, args: &CliArgs, config: EinkAppConfig) -> Result
                 last_ink_key = current_key.clone();
             }
 
-            // 3. Replay active or persisted strokes over re-rendered UI tiles.
+            // 3. Always replay persisted strokes from `InkAnnotationStore` AND live
+            // strokes from `InkFastPath` over re-rendered UI tiles.
             if let Some(ref key) = current_key {
                 let damage_rects = plan.active_rects();
-                let live_req = {
-                    let mut surface = runtime.backend_mut().surface_mut();
-                    ink.replay_strokes_over_rects(&mut surface, damage_rects, None)
-                };
-                if let Some(req) = live_req {
-                    let region = req.to_damage_region();
-                    runtime.backend_mut().present_direct_region(&region)?;
-                }
-
                 let saved_strokes = runtime.app().reader.ink_store.strokes(key).to_vec();
-                if !saved_strokes.is_empty() && ink.strokes().is_empty() {
+                if !saved_strokes.is_empty() {
                     let saved_rect = {
                         let mut surface = runtime.backend_mut().surface_mut();
                         rasterize_saved_strokes(&mut surface, &saved_strokes, damage_rects)
@@ -547,6 +539,15 @@ fn run_kindle_mode(t0: Instant, args: &CliArgs, config: EinkAppConfig) -> Result
                         };
                         runtime.backend_mut().present_direct_region(&region)?;
                     }
+                }
+
+                let live_req = {
+                    let mut surface = runtime.backend_mut().surface_mut();
+                    ink.replay_strokes_over_rects(&mut surface, damage_rects, None)
+                };
+                if let Some(req) = live_req {
+                    let region = req.to_damage_region();
+                    runtime.backend_mut().present_direct_region(&region)?;
                 }
             }
             Ok(())
@@ -673,6 +674,12 @@ fn main() -> Result<()> {
         .data_dir
         .clone()
         .unwrap_or_else(|| default_data_dir(args.kindle));
+    let _diag_guard = kindle_diag::init_app_diagnostics(
+        &data_dir,
+        "weread",
+        env!("CARGO_PKG_VERSION"),
+        option_env!("GIT_SHA").unwrap_or("dev"),
+    );
     let initial_screen = Screen::parse(&args.screen).unwrap_or(Screen::Library);
 
     let config = EinkAppConfig {

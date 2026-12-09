@@ -29,7 +29,7 @@ hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 kindle-bench = { path = "third_party/kindle-dev-kit/crates/kindle-bench" }
 kindle-book-kit = { path = "third_party/kindle-dev-kit/crates/kindle-book-kit" }
-kindle-diag = { path = "third_party/kindle-dev-kit/crates/kindle-diag" }
+kindle-diag = { path = "third_party/kindle-dev-kit/crates/kindle-diag", features = ["log-bridge"] }
 kindle-eink-ui = { path = "third_party/kindle-dev-kit/crates/kindle-eink-ui" }
 kindle-fonts = { path = "third_party/kindle-dev-kit/crates/kindle-fonts" }
 kindle-hot-pages = { path = "third_party/kindle-dev-kit/crates/kindle-hot-pages" }
@@ -39,7 +39,6 @@ kindle-ime = { path = "third_party/kindle-dev-kit/crates/kindle-ime" }
 kindle-text-layout = { path = "third_party/kindle-dev-kit/crates/kindle-text-layout" }
 libc = "0.2"
 md5 = "0.7"
-owned_ttf_parser = "0.25"
 qrcode = { version = "0.14", default-features = false }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip", "deflate"] }
 roxmltree = "0.21"

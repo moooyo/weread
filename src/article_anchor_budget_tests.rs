@@ -184,32 +184,13 @@ fn cursor_overflow_keeps_all_occurrences_and_a_conservative_unknown_suffix() {
 }
 
 #[test]
-fn production_metadata_quota_failure_preserves_existing_body_and_asset_publication() -> AnyResult<()>
-{
+fn production_metadata_quota_failure_preserves_existing_body() -> AnyResult<()> {
     use crate::{
         article::image_budget_tests::ObservationScope as ImageScope,
-        book_assets::BookAssetStore,
-        domain::{Book, Chapter},
         source::SourceError,
         source::images::make_plan,
-        store::Store,
     };
 
-    let directory = tempfile::tempdir()?;
-    let store = Store::open(directory.path().join("metadata.sqlite3"))?;
-    store.upsert_book(&Book::new("book", "Fixture book"))?;
-    store.upsert_chapter(&Chapter {
-        id: "uid".into(),
-        book_id: "book".into(),
-        index: 0,
-        title: "Fixture chapter".into(),
-        body: Some("Before".into()),
-        ..Chapter::default()
-    })?;
-    let assets = BookAssetStore::open(directory.path().join("images"), 1024 * 1024)?;
-    let previous =
-        assets.commit_prepared_chapter(&store, "book", "uid", "<p>Before</p>", "Before", None)?;
-    assert!(previous.complete && previous.images.is_empty());
     let reference = "<img src='https://images.example.test/same.png'>";
     // The exact admitted Source boundary still deduplicates repeated URLs.
     // Its independent occurrence gate now precedes the old 2,049-row fixture.
@@ -233,31 +214,11 @@ fn production_metadata_quota_failure_preserves_existing_body_and_asset_publicati
         assert_eq!(usage.url_input_copies, 0);
         assert_eq!(usage.url_output_copies, 0);
         assert_eq!(usage.url_hashes, 0);
-        assert_eq!(
-            assets.chapter(&store, "book", "uid")?,
-            Some(previous.clone())
-        );
-        assert_eq!(
-            store.chapter_body_by_uid("book", "uid")?,
-            Some("Before".into())
-        );
-        assert_eq!(assets.usage()?, 0);
     }
-    // Keep the original strict BookAssets entry and all of its occurrence,
-    // graph-work, body-binding, and publication-preservation assertions.
-    let error = assets
-        .commit_prepared_chapter(&store, "book", "uid", &html, "Before", None)
-        .unwrap_err();
-    let quota = error.downcast_ref::<AnchorLimitError>().unwrap();
+    let quota = image_anchors(&html, "Before").unwrap_err();
     assert_eq!(quota.kind, AnchorLimitKind::Occurrences);
     assert_eq!(quota.usage.occurrences, 2048);
     assert_eq!(quota.usage.edges, 0);
     assert_eq!(quota.usage.matching_work, 0);
-    assert_eq!(assets.chapter(&store, "book", "uid")?, Some(previous));
-    assert_eq!(
-        store.chapter_body_by_uid("book", "uid")?,
-        Some("Before".into())
-    );
-    assert_eq!(assets.usage()?, 0);
     Ok(())
 }

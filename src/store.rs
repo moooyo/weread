@@ -11,9 +11,7 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use crate::domain::{
     Annotation, Book, BookMetadata, BookStatisticsMetadata, Bookmark, Chapter, ContentStatus,
-    DownloadChapterCommit, DownloadChapterProgress, DownloadChapterRetry, DownloadChapterState,
-    DownloadChapterStatus, DownloadStatus, DownloadTask, ReadingPosition, ReadingSession,
-    StorageSummary,
+    DownloadStatus, DownloadTask, ReadingPosition, ReadingSession, StorageSummary,
 };
 
 const MAX_CATALOG_HEADERS: usize = 8192;
@@ -24,13 +22,6 @@ const MAX_ENCODED_SETTING_BYTES: usize = 64 * 1024 * 1024;
 // Rust's White_Space set, expressed as a scalar SQL predicate. GLOB inspects
 // borrowed SQLite text instead of materializing a trimmed chapter-sized copy.
 const NONBLANK_BODY_PATTERN: &str = "*[^\u{9}\u{a}\u{b}\u{c}\u{d}\u{20}\u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}]*";
-
-#[path = "store_chapter_state.rs"]
-mod chapter_state;
-
-#[cfg(test)]
-#[path = "store_chapter_state_tests.rs"]
-mod chapter_state_tests;
 
 #[cfg(test)]
 #[path = "store_resource_tests.rs"]
@@ -2860,20 +2851,7 @@ impl Store {
                 [book_id],
             )?;
         }
-        let task_state_held =
-            tasks
-                .iter()
-                .try_fold(catalog_held, |held, task| -> Result<usize> {
-                    let (bytes, _) = task_borrowed_price(task)?;
-                    inventory_sum(&[held, bytes])
-                })?;
-        for mut task in tasks {
-            chapter_state::reconcile_catalog_states_on(
-                &transaction,
-                self.text_encoding,
-                &mut task,
-                task_state_held,
-            )?;
+        for task in tasks {
             persist_task_on(&transaction, &task)?;
         }
         transaction.execute_batch("DROP TABLE weread_catalog_map")?;
@@ -4852,7 +4830,6 @@ impl Store {
                 "incomplete task cannot be marked complete"
             );
             validate_completed_task_on(&self.connection, self.text_encoding, task)?;
-            chapter_state::validate_normalized_completion_on(&self.connection, task)?;
         }
         Ok(())
     }
@@ -4868,38 +4845,6 @@ impl Store {
         } else {
             task_inventory_by_id_on(&self.connection, self.text_encoding, id)
         }
-    }
-
-    /// Inspect one recent chapter recovery candidate.
-    /// Its identifier is admitted before copying and its payload uses the same
-    /// task inventory gate as a selected task; no historical JSON scan occurs.
-    pub fn latest_download_notice_candidate(&self) -> Result<Option<DownloadTask>> {
-        let transaction = self.connection.unchecked_transaction()?;
-        let maximum = self.text_encoding.maximum_encoded(4096)?;
-        let selected: Option<Option<String>> = transaction
-            .query_row(
-                "SELECT CASE WHEN typeof(id)='text' AND COALESCE(octet_length(id),0)<=?1
-                        THEN id ELSE NULL END FROM download_tasks AS t
-                 WHERE status IN ('pending','running','paused','failed')
-                   AND EXISTS(
-                     SELECT 1 FROM task_chapter_states AS s WHERE s.task_id=t.id
-                       AND s.status IN ('retry_wait','blocked'))
-                 ORDER BY updated_at DESC,rowid DESC LIMIT 1",
-                [maximum],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let result = match selected {
-            None => None,
-            Some(None) => return Err(StoreInventoryUnavailable.into()),
-            Some(Some(id)) => {
-                inventory_admit("task notice identifier", id.len(), 4096)?;
-                validate_identifier(&id)?;
-                task_inventory_by_id_on(&transaction, self.text_encoding, &id)?
-            }
-        };
-        transaction.commit()?;
-        Ok(result)
     }
 
     pub fn tasks(&self) -> Result<Vec<DownloadTask>> {
@@ -8987,7 +8932,6 @@ fn persist_task_on(connection: &Connection, task: &DownloadTask) -> Result<()> {
     inventory_admit("task persistence metadata", bytes, limits.metadata_bytes)?;
     inventory_admit("task persistence scratch", bytes, limits.scratch_bytes)?;
     inventory_admit("task persistence work", work, limits.work_bytes)?;
-    chapter_state::clean_states_before_task_write_on(connection, task)?;
     connection.execute("INSERT INTO download_tasks (id, book_id, status, updated_at, payload) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(id) DO UPDATE SET book_id=excluded.book_id, status=excluded.status, updated_at=excluded.updated_at, payload=excluded.payload", params![task.id, task.book_id, task.status.as_str(), task.updated_at, serde_json::to_string(task)?])?;
     Ok(())
 }
@@ -9233,15 +9177,15 @@ fn initialize_schema(connection: &mut Connection) -> Result<()> {
         version == 0,
         "versioned development databases are unsupported; use a new data directory"
     );
-    const EXPECTED_SCHEMA_OBJECTS: i64 = 16;
+    const EXPECTED_SCHEMA_OBJECTS: i64 = 14;
     let present: i64 = connection.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE
          (type = 'table' AND name IN (
              'books','chapters','positions','annotations','bookmarks',
-             'download_tasks','settings','reading_sessions','query_history','task_chapter_states'
+             'download_tasks','settings','reading_sessions','query_history'
          )) OR (type = 'index' AND name IN (
              'annotations_metadata','annotations_created_at','bookmarks_book',
-             'tasks_status','sessions_date','task_chapter_retry'
+             'tasks_status','sessions_date'
          ))",
         [],
         |row| row.get(0),
@@ -9312,19 +9256,6 @@ fn initialize_schema(connection: &mut Connection) -> Result<()> {
         );
         CREATE INDEX IF NOT EXISTS sessions_date ON reading_sessions(started_at);
         CREATE TABLE IF NOT EXISTS query_history (query TEXT PRIMARY KEY NOT NULL,sequence INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS task_chapter_states (
-                task_id TEXT NOT NULL REFERENCES download_tasks(id) ON DELETE CASCADE,
-                chapter_uid TEXT NOT NULL,
-                ordinal INTEGER NOT NULL CHECK(ordinal>=0 AND ordinal<8192),
-                chapter_index INTEGER NOT NULL CHECK(chapter_index>=0 AND chapter_index<=4294967295),
-                status TEXT NOT NULL CHECK(status IN ('pending','complete','retry_wait','blocked')),
-                retry_count INTEGER NOT NULL DEFAULT 0 CHECK(retry_count>=0 AND retry_count<=4),
-                retry_not_before INTEGER NOT NULL DEFAULT 0,
-                error TEXT,
-                PRIMARY KEY(task_id,chapter_uid),
-                UNIQUE(task_id,ordinal)
-             );
-             CREATE INDEX IF NOT EXISTS task_chapter_retry ON task_chapter_states(task_id,status,retry_not_before);
     ")?;
     transaction.commit()?;
     Ok(())

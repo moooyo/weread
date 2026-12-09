@@ -8,12 +8,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-#[cfg(test)]
-pub(crate) use super::client::api_gate_test_support::{
-    HttpFixture as AllocationHttpFixture, RecordedRequest as AllocationRecordedRequest,
-    Reply as AllocationReply,
-};
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReadReportRequest {
     /// Local outbox identity. It is not sent as an invented server parameter.
@@ -370,7 +364,7 @@ async fn finish_elapsed_report(
         }
     })?;
     if cookie_rejected {
-        crate::diagnostic!(
+        kindle_diag::diagnostic!(
             "weread: source operation=reading_report delivery=acknowledged cookie_update=rejected_cookie_budget"
         );
     }

@@ -60,7 +60,7 @@ impl DownloadReaderContext {
         let next = attempted.next()?;
         let previous = self.learned_tier.fetch_max(next.0, Ordering::SeqCst);
         if previous < next.0 {
-            crate::diagnostic!(
+            kindle_diag::diagnostic!(
                 "weread: source operation=reader_response_tier previous_limit_bytes={} next_limit_bytes={} pool_bytes={}",
                 ReaderTier(previous).bytes(),
                 next.bytes(),
@@ -192,7 +192,7 @@ impl ReaderAdmission {
             + tier.bytes();
         self.peak_response_allowance_bytes
             .fetch_max(allowance, Ordering::SeqCst);
-        crate::diagnostic!(
+        kindle_diag::diagnostic!(
             "weread: source operation=reader_admission response_limit_bytes={} reserved_bytes={reserved} response_allowance_bytes={allowance} pool_bytes={} reader_pages_active={active} wait_ms={}",
             tier.bytes(),
             self.budget_bytes(),
@@ -277,7 +277,7 @@ impl ReaderPage {
             let result = parse(&page.html);
             let bytes = page.html.len();
             drop(page);
-            crate::diagnostic!(
+            kindle_diag::diagnostic!(
                 "weread: source operation=reader_parse response_bytes={bytes} parser_workers_active={} parser_workers_peak={} wait_ms={wait_ms} parse_ms={}",
                 parser.admission.parsers_active.load(Ordering::SeqCst),
                 parser.admission.peak_parsers_active.load(Ordering::SeqCst),

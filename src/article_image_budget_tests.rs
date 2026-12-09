@@ -178,24 +178,15 @@ fn article_image_unsafe_skips_keep_caption_association_and_first_seen_inventory(
     let images = document.images();
     assert_eq!(images.len(), 1);
     assert_eq!(images[0].caption, "Override");
-    let pages = document.paginate(
-        &Layout::default(),
-        &TextMetrics::default(),
-        &BTreeSet::new(),
-    );
-    let blocks = pages
+    let rich = document.to_rich_blocks();
+    let captions: Vec<_> = rich
         .iter()
-        .flatten()
-        .filter(|block| block.kind == "image")
-        .collect::<Vec<_>>();
-    assert_eq!(blocks.len(), 2);
-    assert_eq!(blocks[0].text, "Override");
-    assert_eq!(blocks[1].text, "Second");
-    assert!(
-        blocks
-            .iter()
-            .all(|block| block.image_url.as_deref() == Some("https://fixture.invalid/a.png"))
-    );
+        .filter_map(|block| match block {
+            kindle_text_layout::RichBlock::Image { caption, .. } => caption.as_deref(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(captions, vec!["Override", "Second"]);
 }
 
 #[test]
