@@ -657,14 +657,21 @@ pub fn render_detail_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
     });
 }
 
-/// 4. Auth / QR Login screen using real `LoginFlow` + `render_qr_image_gray8`.
+/// 4. Auth / QR Login screen using real `LoginFlow`, 4-digit OTP keypad, and
+/// `render_qr_image_gray8`.
 pub fn render_auth_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
     let t = *ui.theme();
     let qr_box_side = if t.scribe { 340 } else { 250 };
     let title = i18n::text("login_title");
-    let scan_lbl = i18n::text("login_scan");
+    let scan_lbl = if app.auth_need_otp {
+        i18n::text("login_code_hint")
+    } else {
+        i18n::text("login_scan")
+    };
     let refresh_lbl = i18n::text("login_refresh");
     let demo_lbl = i18n::text("demo_library");
+    let submit_lbl = i18n::text("login_submit");
+    let logout_lbl = i18n::text("logout");
 
     ui.zstack(LayoutStyle::fill(), |ui| {
         ui.panel(LayoutStyle::fill(), BoxStyle::solid(t.palette.paper), |ui| {
@@ -689,24 +696,28 @@ pub fn render_auth_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                             .with_align(TextAlign::Center),
                     );
 
-                    ui.panel(
-                        LayoutStyle::fixed(qr_box_side, qr_box_side)
-                            .with_padding(Edges::all(t.gap_sm))
-                            .with_align(Align::Center)
-                            .with_justify(Justify::Center),
-                        BoxStyle::bordered(
-                            Some(kindle_eink_ui::Gray::WHITE),
-                            t.palette.ink,
-                            t.popup_border,
-                        ),
-                        |ui| {
-                            if let Some(qr) = app.auth_qr_image.clone() {
-                                ui.image(qr, ImageFit::Contain, LayoutStyle::fill());
-                            } else {
-                                ui.icon(IconId::Lock, 64, t.palette.muted, false);
-                            }
-                        },
-                    );
+                    if app.auth_need_otp {
+                        render_otp_entry_widget(ui, app);
+                    } else {
+                        ui.panel(
+                            LayoutStyle::fixed(qr_box_side, qr_box_side)
+                                .with_padding(Edges::all(t.gap_sm))
+                                .with_align(Align::Center)
+                                .with_justify(Justify::Center),
+                            BoxStyle::bordered(
+                                Some(kindle_eink_ui::Gray::WHITE),
+                                t.palette.ink,
+                                t.popup_border,
+                            ),
+                            |ui| {
+                                if let Some(qr) = app.auth_qr_image.clone() {
+                                    ui.image(qr, ImageFit::Contain, LayoutStyle::fill());
+                                } else {
+                                    ui.icon(IconId::Lock, 64, t.palette.muted, false);
+                                }
+                            },
+                        );
+                    }
 
                     ui.text_with_layout(
                         &app.auth_status,
@@ -729,6 +740,16 @@ pub fn render_auth_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                             .with_align(Align::Center)
                             .with_gap(t.gap_md),
                         |ui| {
+                            if app.auth_need_otp {
+                                action_button(
+                                    ui,
+                                    &submit_lbl,
+                                    Some(IconId::Check),
+                                    true,
+                                    app.auth_otp_digits.len() == 4 && !app.auth_otp_submitting,
+                                    Some(Action::AuthOtpSubmit),
+                                );
+                            }
                             action_button(
                                 ui,
                                 &refresh_lbl,
@@ -737,14 +758,25 @@ pub fn render_auth_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                                 true,
                                 Some(Action::RefreshQrCode),
                             );
-                            action_button(
-                                ui,
-                                &demo_lbl,
-                                Some(IconId::Book),
-                                true,
-                                true,
-                                Some(Action::EnableOfflineDemo),
-                            );
+                            if app.backend.is_authenticated() {
+                                action_button(
+                                    ui,
+                                    &logout_lbl,
+                                    Some(IconId::Close),
+                                    false,
+                                    true,
+                                    Some(Action::SignOut),
+                                );
+                            } else {
+                                action_button(
+                                    ui,
+                                    &demo_lbl,
+                                    Some(IconId::Book),
+                                    !app.auth_need_otp,
+                                    true,
+                                    Some(Action::EnableOfflineDemo),
+                                );
+                            }
                         },
                     );
                 },
@@ -753,6 +785,104 @@ pub fn render_auth_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
 
         render_toast_overlay(ui, app.toast.as_deref());
     });
+}
+
+fn render_otp_entry_widget(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
+    let t = *ui.theme();
+    let slot_side = if t.scribe { 68 } else { 56 };
+    let key_w = if t.scribe { 96 } else { 78 };
+    let key_h = t.touch;
+
+    // 4-digit OTP slot display.
+    ui.hstack(
+        LayoutStyle::default()
+            .with_align(Align::Center)
+            .with_gap(t.gap_md),
+        |ui| {
+            let digits: Vec<char> = app.auth_otp_digits.chars().collect();
+            for idx in 0..4 {
+                let text = digits
+                    .get(idx)
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "_".to_owned());
+                ui.panel(
+                    LayoutStyle::fixed(slot_side, slot_side)
+                        .with_align(Align::Center)
+                        .with_justify(Justify::Center),
+                    BoxStyle::bordered(Some(t.palette.paper), t.palette.ink, t.popup_border),
+                    |ui| {
+                        ui.text(
+                            &text,
+                            TextStyle::new(t.title_size, t.palette.ink)
+                                .with_bold(true)
+                                .with_align(TextAlign::Center),
+                        );
+                    },
+                );
+            }
+        },
+    );
+
+    // 3x4 E-ink numeric keypad with guaranteed minimum touch targets.
+    let rows: [[(&str, Action); 3]; 4] = [
+        [
+            ("1", Action::AuthOtpDigit('1')),
+            ("2", Action::AuthOtpDigit('2')),
+            ("3", Action::AuthOtpDigit('3')),
+        ],
+        [
+            ("4", Action::AuthOtpDigit('4')),
+            ("5", Action::AuthOtpDigit('5')),
+            ("6", Action::AuthOtpDigit('6')),
+        ],
+        [
+            ("7", Action::AuthOtpDigit('7')),
+            ("8", Action::AuthOtpDigit('8')),
+            ("9", Action::AuthOtpDigit('9')),
+        ],
+        [
+            ("C", Action::AuthOtpClear),
+            ("0", Action::AuthOtpDigit('0')),
+            ("<-", Action::AuthOtpBackspace),
+        ],
+    ];
+    ui.vstack(
+        LayoutStyle::default()
+            .with_align(Align::Center)
+            .with_gap(t.gap_sm),
+        |ui| {
+            for row in rows {
+                ui.hstack(
+                    LayoutStyle::default()
+                        .with_align(Align::Center)
+                        .with_gap(t.gap_sm),
+                    |ui| {
+                        for (label, act) in row {
+                            let btn = ui.panel(
+                                LayoutStyle::fixed(key_w, key_h)
+                                    .with_align(Align::Center)
+                                    .with_justify(Justify::Center),
+                                BoxStyle::bordered(
+                                    Some(t.palette.paper),
+                                    t.palette.ink,
+                                    t.control_border,
+                                ),
+                                |ui| {
+                                    ui.text(
+                                        label,
+                                        TextStyle::new(t.heading_size, t.palette.ink)
+                                            .with_bold(true)
+                                            .with_align(TextAlign::Center),
+                                    );
+                                },
+                            );
+                            ui.on_touch(btn, act, PressStyle::InvertBinary);
+                        }
+                    },
+                );
+            }
+        },
+    );
 }
 
 /// 5. Auxiliary screen: Notes / Statistics / Settings & Local Import.
@@ -1079,7 +1209,16 @@ fn render_settings_tab(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
         &[("count", app.import_candidates.len().to_string())],
     );
     let import_all_lbl = i18n::text("import_all");
-    let login_btn_lbl = i18n::text("login_title");
+    let login_btn_lbl = if app.backend.is_authenticated() {
+        i18n::text("logout")
+    } else {
+        i18n::text("login_title")
+    };
+    let login_btn_action = if app.backend.is_authenticated() {
+        Action::SignOut
+    } else {
+        Action::OpenAuth
+    };
     let sleep_btn_lbl = i18n::text("sleep_cover_preview");
     let exit_btn_lbl = i18n::text("exit_app");
 
@@ -1180,7 +1319,7 @@ fn render_settings_tab(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                                 Some(IconId::Lock),
                                 false,
                                 true,
-                                Some(Action::OpenAuth),
+                                Some(login_btn_action),
                             );
                             action_button(
                                 ui,

@@ -36,6 +36,8 @@ kindle-hot-pages = { path = "third_party/kindle-dev-kit/crates/kindle-hot-pages"
 kindle-hw = { path = "third_party/kindle-dev-kit/crates/kindle-hw" }
 kindle-imaging = { path = "third_party/kindle-dev-kit/crates/kindle-imaging", features = ["jpeg-luma", "webp-luma"] }
 kindle-ime = { path = "third_party/kindle-dev-kit/crates/kindle-ime" }
+kindle-local-import = { path = "third_party/kindle-dev-kit/crates/kindle-local-import" }
+kindle-reader-kit = { path = "third_party/kindle-dev-kit/crates/kindle-reader-kit" }
 kindle-text-layout = { path = "third_party/kindle-dev-kit/crates/kindle-text-layout" }
 libc = "0.2"
 md5 = "0.7"
@@ -78,6 +80,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.kindle-imaging]
+opt-level = 3
+
+[profile.release.package.kindle-reader-kit]
 opt-level = 3
 
 [profile.release.package.kindle-text-layout]

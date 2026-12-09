@@ -1,5 +1,6 @@
 //! Offline import of unencrypted UTF-8 text and EPUB reading-order text.
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     fs::File,
     io::{Cursor, Read},
@@ -7,6 +8,10 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use kindle_local_import::{
+    EpubReadingDirection, TxtChapterSpan, index_txt_chapters, parse_epub_container_opf_path,
+    parse_epub_ncx_toc, parse_epub_opf_spine,
+};
 use scraper::{ElementRef, Html, Selector};
 use sha2::{Digest, Sha256};
 use zip::ZipArchive;
@@ -144,6 +149,13 @@ fn append_limited(
 pub struct ImportedBook {
     pub book: Book,
     pub chapters: Vec<Chapter>,
+    pub cover_path: Option<String>,
+    pub reading_direction: EpubReadingDirection,
+}
+
+/// Zero-copy chapter span indexing backed directly by `kindle-local-import`.
+pub fn index_local_txt_spans(text: &str) -> Vec<TxtChapterSpan> {
+    index_txt_chapters(text)
 }
 
 /// Imports local bytes only. No links, images, fonts or external resources are fetched.
@@ -187,46 +199,80 @@ fn import_text(bytes: &[u8], id: &str, title: &str) -> Result<ImportedBook> {
         "text exceeds the 32 MiB book limit"
     );
     let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    let text = std::str::from_utf8(bytes).context("TXT import requires UTF-8 encoding")?;
+    let raw_text = std::str::from_utf8(bytes).context("TXT import requires UTF-8 encoding")?;
     ensure!(
-        !text.contains('\0'),
+        !raw_text.contains('\0'),
         "TXT import contains binary null characters"
     );
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    // Avoid allocating a second full-book buffer when input is already LF-only.
+    let text: Cow<'_, str> = if raw_text.contains('\r') {
+        Cow::Owned(raw_text.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        Cow::Borrowed(raw_text)
+    };
+    let text = text.as_ref();
     ensure!(!text.trim().is_empty(), "text has no readable content");
     let mut budget = RetainedBudget::new();
     budget.book(id, title, "", "", "")?;
-    let mut chapters = Vec::new();
+
+    // Index chapter body spans by zero-copy UTF-8 byte offsets into `text`,
+    // eliminating the per-line intermediate `String` copy on large novels.
+    let mut spans: Vec<TxtChapterSpan> = Vec::new();
     let mut section_title = title.to_owned();
     let mut has_pending_heading = false;
-    let mut body = String::new();
-    for line in text.lines() {
-        if is_heading(line.trim()) {
-            if !body.trim().is_empty() {
-                append_text_chapters(id, &section_title, &body, &mut chapters, &mut budget)?;
-                body.clear();
-                section_title = line.trim().to_owned();
+    let mut body_range: Option<(usize, usize)> = None;
+    let mut cursor = 0usize;
+    let total_len = text.len();
+
+    while cursor < total_len {
+        let line_start = cursor;
+        let (line_end, next_cursor) = match text[cursor..].find('\n') {
+            Some(rel) => (cursor + rel, cursor + rel + 1),
+            None => (total_len, total_len),
+        };
+        cursor = next_cursor;
+        let line = &text[line_start..line_end];
+        let trimmed = line.trim();
+
+        if is_heading(trimmed) {
+            if let Some((start, end)) = body_range.take()
+                && !text[start..end].trim().is_empty()
+            {
+                spans.push(TxtChapterSpan {
+                    title: std::mem::take(&mut section_title),
+                    body_start: start,
+                    body_end: end,
+                });
+                section_title = trimmed.to_owned();
             } else if has_pending_heading {
                 check_title_length(
                     section_title
                         .len()
                         .checked_add(3)
-                        .and_then(|length| length.checked_add(line.trim().len()))
+                        .and_then(|length| length.checked_add(trimmed.len()))
                         .context("import title size overflow")?,
                 )?;
                 section_title.push_str(" / ");
-                section_title.push_str(line.trim());
+                section_title.push_str(trimmed);
             } else {
-                section_title = line.trim().to_owned();
+                section_title = trimmed.to_owned();
             }
             has_pending_heading = true;
-        } else {
-            body.push_str(line);
-            body.push('\n');
+        } else if let Some((_, end)) = &mut body_range {
+            *end = line_end;
+        } else if !trimmed.is_empty() {
+            body_range = Some((line_start, line_end));
         }
     }
-    if !body.trim().is_empty() {
-        append_text_chapters(id, &section_title, &body, &mut chapters, &mut budget)?;
+
+    let mut chapters = Vec::new();
+    for span in &spans {
+        append_text_chapters(id, &span.title, span.body(text), &mut chapters, &mut budget)?;
+    }
+    if let Some((start, end)) = body_range
+        && !text[start..end].trim().is_empty()
+    {
+        append_text_chapters(id, &section_title, &text[start..end], &mut chapters, &mut budget)?;
     } else if has_pending_heading {
         append_text_chapters(
             id,
@@ -238,9 +284,18 @@ fn import_text(bytes: &[u8], id: &str, title: &str) -> Result<ImportedBook> {
     }
     // A heading-only text is still readable; keep it instead of silently dropping it.
     if chapters.is_empty() {
-        append_text_chapters(id, title, &text, &mut chapters, &mut budget)?;
+        append_text_chapters(id, title, text, &mut chapters, &mut budget)?;
     }
-    finish_import(id, title, "", "", "", chapters)
+    finish_import(
+        id,
+        title,
+        "",
+        "",
+        "",
+        chapters,
+        None,
+        EpubReadingDirection::Default,
+    )
 }
 
 fn append_text_chapters(
@@ -611,9 +666,9 @@ fn import_epub(bytes: &[u8], id: &str, fallback_title: &str) -> Result<ImportedB
             "archive is not an EPUB publication"
         );
     }
-    let container = reader.read_text("META-INF/container.xml")?;
-    let container = parse_bounded_xml(&container, false).context("parse EPUB container XML")?;
-    let rootfile = container
+    let container_xml = reader.read_text("META-INF/container.xml")?;
+    let container = parse_bounded_xml(&container_xml, false).context("parse EPUB container XML")?;
+    let rootfile_from_xml = container
         .descendants()
         .find(|node| {
             node.is_element()
@@ -626,10 +681,20 @@ fn import_epub(bytes: &[u8], id: &str, fallback_title: &str) -> Result<ImportedB
                 .find(|node| node.is_element() && node.tag_name().name() == "rootfile")
         })
         .and_then(|node| node.attribute("full-path"))
-        .context("EPUB container has no package document")?;
-    let package_path = resolve_href("", rootfile)?;
-    let package = reader.read_text(&package_path)?;
-    let package = parse_bounded_xml(&package, false).context("parse EPUB package XML")?;
+        .map(str::to_owned);
+    let rootfile = match rootfile_from_xml {
+        Some(path) => path,
+        None => parse_epub_container_opf_path(&container_xml)
+            .context("EPUB container has no package document")?,
+    };
+    let package_path = resolve_href("", &rootfile)?;
+    let package_xml = reader.read_text(&package_path)?;
+    let opf_summary = parse_epub_opf_spine(&package_path, &package_xml).ok();
+    let epub_cover_path = opf_summary.as_ref().and_then(|s| s.cover_path.clone());
+    let epub_reading_direction = opf_summary
+        .as_ref()
+        .map_or(EpubReadingDirection::Default, |s| s.reading_direction);
+    let package = parse_bounded_xml(&package_xml, false).context("parse EPUB package XML")?;
     let metadata = package
         .descendants()
         .find(|node| node.is_element() && node.tag_name().name() == "metadata");
@@ -745,8 +810,29 @@ fn import_epub(bytes: &[u8], id: &str, fallback_title: &str) -> Result<ImportedB
                     }
                     Err(_) => {
                         // Keep the existing malformed-NCX fallback without
-                        // charging a map that the failed parser already dropped.
+                        // charging a map that the failed parser already dropped,
+                        // trying kindle-local-import's tolerant NCX parser if
+                        // the XML was merely missing DTD/namespace polish.
                         reader.budget = before_navigation;
+                        if let Ok(entries) = parse_epub_ncx_toc(&path, &ncx) {
+                            for entry in entries {
+                                let target = entry.href.split(['#', '?']).next().unwrap_or_default();
+                                if !target.is_empty()
+                                    && !entry.label.is_empty()
+                                    && entry.label.len() <= MAX_TITLE_BYTES
+                                    && !titles.contains_key(target)
+                                    && reader
+                                        .budget
+                                        .strings(
+                                            &[target, &entry.label],
+                                            2 * std::mem::size_of::<(String, String)>(),
+                                        )
+                                        .is_ok()
+                                {
+                                    titles.insert(target.to_owned(), entry.label);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -823,7 +909,16 @@ fn import_epub(bytes: &[u8], id: &str, fallback_title: &str) -> Result<ImportedB
         !chapters.is_empty(),
         "EPUB has no readable unencrypted spine text"
     );
-    finish_import(id, title, &author, &category, &intro, chapters)
+    finish_import(
+        id,
+        title,
+        &author,
+        &category,
+        &intro,
+        chapters,
+        epub_cover_path,
+        epub_reading_direction,
+    )
 }
 
 fn encrypted_resources(reader: &mut EpubReader<'_>) -> Result<HashSet<String>> {
@@ -1398,6 +1493,8 @@ fn finish_import(
     category: &str,
     intro: &str,
     chapters: Vec<Chapter>,
+    cover_path: Option<String>,
+    reading_direction: EpubReadingDirection,
 ) -> Result<ImportedBook> {
     ensure!(!chapters.is_empty(), "import has no readable chapters");
     let count = u32::try_from(chapters.len())?;
@@ -1415,6 +1512,8 @@ fn finish_import(
             ..Book::default()
         },
         chapters,
+        cover_path,
+        reading_direction,
     })
 }
 

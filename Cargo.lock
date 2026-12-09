@@ -883,6 +883,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kindle-comic-kit"
+version = "0.1.0"
+dependencies = [
+ "kindle-eink-ui",
+ "kindle-hw",
+ "kindle-imaging",
+]
+
+[[package]]
 name = "kindle-diag"
 version = "0.1.0"
 dependencies = [
@@ -971,6 +980,18 @@ dependencies = [
  "kindle-storage",
  "libc",
  "log",
+]
+
+[[package]]
+name = "kindle-reader-kit"
+version = "0.1.0"
+dependencies = [
+ "kindle-book-kit",
+ "kindle-comic-kit",
+ "kindle-eink-ui",
+ "kindle-hw",
+ "kindle-imaging",
+ "kindle-text-layout",
 ]
 
 [[package]]
@@ -2202,6 +2223,8 @@ dependencies = [
  "kindle-hw",
  "kindle-imaging",
  "kindle-ime",
+ "kindle-local-import",
+ "kindle-reader-kit",
  "kindle-text-layout",
  "libc",
  "md5",

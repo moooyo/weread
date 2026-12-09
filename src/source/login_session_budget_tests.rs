@@ -251,3 +251,83 @@ async fn cancellation_fences_a_late_oversized_user_response_before_its_budget_or
     assert!(flow.state.lock().unwrap().challenge.is_none());
     assert_eq!(fixture.finish().len(), 4);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn web_cookie_only_login_fallback_completes_when_skills_not_enabled() {
+    let _guard = auth();
+    let fixture = HttpFixture::new(|request| match request.path() {
+        "/r/weread-skills" => Reply::text("Ready").cookie("wr_gid=synthetic-bootstrap; Path=/"),
+        "/api/auth/getLoginUid" => Reply::json(serde_json::json!({"uid": "web-only-uid"})),
+        "/api/auth/getLoginInfo" => Reply::json(serde_json::json!({
+            "succeed": true,
+            "webLoginVid": 123,
+            "accessToken": 12345678,
+            "refreshToken": ""
+        }))
+        .cookie("wr_poll=synthetic-poll; Path=/"),
+        "/api/userInfo" => Reply::json(serde_json::json!({"name": NAME})),
+        "/api/skills/apikeyGet" => {
+            Reply::json(serde_json::json!({"errCode": -2010, "errMsg": "skills not enabled"}))
+        }
+        path => panic!("Unexpected web-cookie-only login path: {path}"),
+    });
+    let flow = flow(&fixture);
+    let challenge = flow.begin().await.unwrap();
+    let state = flow.poll(&challenge.uid, None).await.unwrap();
+    let QrLoginState::Authenticated(session) = state else {
+        panic!("expected web-cookie-only Authenticated state, got {state:?}");
+    };
+    assert_eq!(session.api_key_opt(), None);
+    assert!(!session.has_api_key());
+    assert!(session.has_web_session());
+    assert!(session.is_configured());
+    assert_eq!(session.user_vid, VID);
+    assert_eq!(session.account_name, NAME);
+    assert_eq!(session.cookies.get("wr_skey").map(String::as_str), Some(SKEY));
+    let _ = fixture.finish();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn qr_login_otp_challenge_roundtrips_need_code_and_authenticates() {
+    let _guard = auth();
+    let fixture = HttpFixture::new(|request| match request.path() {
+        "/r/weread-skills" => Reply::text("Ready").cookie("wr_gid=synthetic-bootstrap; Path=/"),
+        "/api/auth/getLoginUid" => Reply::json(serde_json::json!({"uid": "otp-uid"})),
+        "/api/auth/getLoginInfo" => {
+            if request.target.contains("otp=4829") {
+                Reply::json(serde_json::json!({
+                    "succeed": true,
+                    "webLoginVid": 123,
+                    "accessToken": 12345678,
+                    "refreshToken": ""
+                }))
+                .cookie("wr_poll=synthetic-poll; Path=/")
+            } else if request.target.contains("otp=") {
+                Reply::json(serde_json::json!({"succeed": false, "logicCode": "OTP_NOT_MATCH"}))
+            } else {
+                Reply::json(serde_json::json!({"succeed": false, "logicCode": "NEED_OTP"}))
+            }
+        }
+        "/api/userInfo" => Reply::json(serde_json::json!({"name": NAME})),
+        "/api/skills/apikeyGet" => Reply::json(serde_json::json!({"apikey": KEY})),
+        path => panic!("Unexpected OTP login path: {path}"),
+    });
+    let flow = flow(&fixture);
+    let challenge = flow.begin().await.unwrap();
+    assert!(matches!(
+        flow.poll(&challenge.uid, None).await.unwrap(),
+        QrLoginState::NeedCode
+    ));
+    assert!(matches!(
+        flow.poll(&challenge.uid, Some("0000")).await.unwrap(),
+        QrLoginState::CodeMismatch
+    ));
+    let QrLoginState::Authenticated(session) =
+        flow.poll(&challenge.uid, Some("4829")).await.unwrap()
+    else {
+        panic!("expected Authenticated after matching 4-digit OTP");
+    };
+    assert_eq!(session.api_key_opt(), Some(KEY));
+    assert_eq!(session.user_vid, VID);
+    let _ = fixture.finish();
+}

@@ -404,35 +404,71 @@ impl LoginFlow {
             if generation != self.generation.load(Ordering::SeqCst) {
                 return Err(SourceError::Unsupported("login_cancelled"));
             }
-            let value = self
+            match self
                 .authenticated_json(
                     &format!("{}/api/skills/apikeyGet?only_show=1", self.origin()),
                     &mut cookies,
                     &user_vid,
                     &access_token,
                 )
-                .await?;
-            if generation != self.generation.load(Ordering::SeqCst) {
-                return Err(SourceError::Unsupported("login_cancelled"));
-            }
-            let api_key = scalar_text_at(&value, &["apikey"]);
-            if !api_key.is_empty() {
-                let mut proposal = AuthSessionView::login(
-                    BorrowedCookies::from_jar(&cookies)?,
-                    &user_vid,
-                    now_seconds(),
-                );
-                proposal.api_key = api_key.as_str();
-                proposal.account_name = account_name.as_str();
-                // Both selected response fields remain borrowed through the
-                // exact encoded forecast. Only an admitted session can queue.
-                return Ok(proposal.admit()?.into_owned());
+                .await
+            {
+                Ok(value) => {
+                    if generation != self.generation.load(Ordering::SeqCst) {
+                        return Err(SourceError::Unsupported("login_cancelled"));
+                    }
+                    let api_key = scalar_text_at(&value, &["apikey"]);
+                    if !api_key.is_empty() {
+                        let mut proposal = AuthSessionView::login(
+                            BorrowedCookies::from_jar(&cookies)?,
+                            &user_vid,
+                            now_seconds(),
+                        );
+                        proposal.api_key = api_key.as_str();
+                        proposal.account_name = account_name.as_str();
+                        // Both selected response fields remain borrowed through the
+                        // exact encoded forecast. Only an admitted session can queue.
+                        return Ok(proposal.admit()?.into_owned());
+                    }
+                    // If the server explicitly reports a Skills-disabled error code,
+                    // fall back to web-cookie-only login immediately without stalling.
+                    if value
+                        .get("errCode")
+                        .and_then(Value::as_i64)
+                        .is_some_and(|code| code != 0)
+                    {
+                        break;
+                    }
+                }
+                Err(
+                    SourceError::Api(_)
+                    | SourceError::Http(400)
+                    | SourceError::Http(403)
+                    | SourceError::Http(404),
+                ) => {
+                    // Skills endpoint unavailable or not enabled for this account;
+                    // complete login in web-cookie-only mode.
+                    break;
+                }
+                Err(error) => return Err(error),
             }
             if attempt < 2 {
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
             }
         }
-        Err(SourceError::Unsupported("skill_not_enabled"))
+        if generation != self.generation.load(Ordering::SeqCst) {
+            return Err(SourceError::Unsupported("login_cancelled"));
+        }
+        // Web-cookie-only fallback: Skills is not enabled, so complete login
+        // without an API key (`api_key` empty / `api_key_opt() == None`) rather
+        // than locking out users who can still use web-cookie endpoints.
+        let mut proposal = AuthSessionView::login(
+            BorrowedCookies::from_jar(&cookies)?,
+            &user_vid,
+            now_seconds(),
+        );
+        proposal.account_name = account_name.as_str();
+        Ok(proposal.admit()?.into_owned())
     }
 
     async fn authenticated_json(

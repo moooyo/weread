@@ -1036,7 +1036,14 @@ impl WeReadClient {
         mp_limits: MpAccountLimits,
         book_limits: BookOutputLimits,
     ) -> Result<ShelfSnapshot> {
-        let result = self.gateway("/shelf/sync", json!({})).await?;
+        let result = if self.session().has_api_key() {
+            self.gateway("/shelf/sync", json!({})).await?
+        } else if self.session().has_web_session() {
+            let request = self.web_request_template(Method::GET, "/web/shelf/sync")?;
+            self.web_json_read(request).await?
+        } else {
+            return Err(SourceError::ApiKeyRequired);
+        };
         let Some(books) = result.get("books").and_then(Value::as_array) else {
             return Err(SourceError::InvalidResponse("shelf_books"));
         };
@@ -1103,9 +1110,17 @@ impl WeReadClient {
         if book_id.len() > limits.id_bytes.min(MAX_BOOK_ID_BYTES) {
             return Err(SourceError::ResponseTooLarge);
         }
-        let result = self
-            .gateway("/book/info", json!({"bookId": book_id}))
-            .await?;
+        let result = if self.session().has_api_key() {
+            self.gateway("/book/info", json!({"bookId": book_id}))
+                .await?
+        } else if self.session().has_web_session() {
+            let request = self
+                .web_request_template(Method::GET, "/web/book/info")?
+                .query(&[("bookId", book_id)]);
+            self.web_json_read(request).await?
+        } else {
+            return Err(SourceError::ApiKeyRequired);
+        };
         normalize_single_book(&result, book_id, limits)
     }
 
@@ -1620,9 +1635,17 @@ impl WeReadClient {
             .map_err(|_| SourceError::ResponseTooLarge)?;
         #[cfg(test)]
         position_budget_tests::observe_request_constructor();
-        let result = self
-            .gateway("/book/getprogress", json!({"bookId": book_id}))
-            .await?;
+        let result = if self.session().has_api_key() {
+            self.gateway("/book/getprogress", json!({"bookId": book_id}))
+                .await?
+        } else if self.session().has_web_session() {
+            let request = self
+                .web_request_template(Method::GET, "/web/book/getProgress")?
+                .query(&[("bookId", book_id)]);
+            self.web_json_read(request).await?
+        } else {
+            return Err(SourceError::ApiKeyRequired);
+        };
         normalize_position_in(&result, book_id, &mut budget)
     }
 

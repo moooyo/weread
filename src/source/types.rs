@@ -24,6 +24,11 @@ impl AuthSession {
         !self.api_key.trim().is_empty()
     }
 
+    pub fn api_key_opt(&self) -> Option<&str> {
+        let trimmed = self.api_key.trim();
+        (!trimmed.is_empty()).then_some(trimmed)
+    }
+
     pub fn has_web_session(&self) -> bool {
         self.cookies.get("wr_skey").is_some_and(|s| s.len() >= 8)
             || self.cookies.get("wr_gid").is_some_and(|s| s.len() >= 5)

@@ -9,6 +9,7 @@ pub mod fonts;
 pub mod reader_view;
 pub mod screens;
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,7 +17,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use chrono::Utc;
-use kindle_book_kit::{PageTurnOutcome, ReaderGestureAction};
+use kindle_book_kit::{FontChoice, PageTurnOutcome, PrelayoutPriority, ReaderGestureAction};
 use kindle_eink_ui::{
     AdmissionPolicy, AppContext, AppProxy, EinkApp, FontFamily, FrontlightControl, Gesture,
     GrayImageRef, KeyboardAction, KeyboardOutcome, RefreshIntent, TextInputState, ThemeMetrics, Ui,
@@ -26,11 +27,13 @@ use kindle_hw::profile::DeviceProfile;
 use kindle_hw::refresh::SwipeDirection;
 use kindle_hw::refresh_policy::{RefreshPolicyConfig, RefreshPreset};
 use kindle_ime::{Dictionary, ImeController};
+use kindle_reader_kit::{NavigationRequest, PageScene, ReaderAction};
 use kindle_text_layout::GlyphMeasurer;
 
 use crate::demo;
 use crate::domain::{
-    Annotation, Book, BookMetadata, Bookmark, Chapter, ReadingPosition, StorageSummary,
+    Annotation, Book, BookMetadata, Bookmark, Chapter, ReadingPosition, ReadingSession,
+    StorageSummary,
 };
 use crate::i18n;
 use crate::importer;
@@ -42,7 +45,8 @@ use crate::store::Store;
 use backend_worker::{BackendWorker, chapter_html_path, format_account_label};
 use covers::{CoverCache, build_qr_image};
 use fonts::{LoadedFonts, load_shared_fonts};
-use reader_view::{ReaderState, ReaderSubPanel, render_reader_screen};
+pub use reader_view::render_unified_reader_view;
+use reader_view::{ParsedChapterContent, ReaderState, ReaderSubPanel, render_reader_screen};
 
 /// Named timer ID for debounced reading-progress persistence (avoids per-turn SQLite fsync).
 pub const TIMER_ID_FLUSH_PROGRESS: u64 = 100;
@@ -156,7 +160,7 @@ pub struct NoteEntry {
 }
 
 /// Application semantic actions routed through `EinkApp::update`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum Action {
     // Navigation
     SelectNavTab(NavTab),
@@ -190,6 +194,9 @@ pub enum Action {
     // Book Detail
     ToggleDetailShelf,
 
+    // Unified kindle-reader-kit action dispatch
+    Reader(ReaderAction),
+
     // Reader
     ReaderNextPage {
         swipe: Option<SwipeDirection>,
@@ -222,8 +229,15 @@ pub enum Action {
     SetFullRefreshCadence(u32),
     ManualCleanFlash,
 
-    // Auth / Settings / Auxiliary
+    // Auth / OTP / Sign Out / Settings / Auxiliary
     RefreshQrCode,
+    AuthOtpDigit(char),
+    AuthOtpBackspace,
+    AuthOtpClear,
+    AuthOtpSubmit,
+    SignOut,
+    SyncChapterSocial,
+    SyncStatistics,
     EnableOfflineDemo,
     SetNotesPage(usize),
     ToggleDarkMode,
@@ -237,6 +251,13 @@ pub enum Action {
         generation: u64,
         uid: String,
         confirm_url: String,
+    },
+    BackendQrNeedCode {
+        generation: u64,
+        uid: String,
+    },
+    BackendQrCodeMismatch {
+        generation: u64,
     },
     BackendQrStatus {
         generation: u64,
@@ -266,9 +287,29 @@ pub enum Action {
         book_id: String,
         chapter_index: u32,
     },
+    BackendInlineImageReady {
+        book_id: String,
+        chapter_index: u32,
+        image_id: String,
+        image: GrayImageRef,
+    },
+    BackendNeighborParsed {
+        book_id: String,
+        chapter_index: u32,
+        content: ParsedChapterContent,
+    },
+    BackendAnnotationsSynced {
+        book_id: String,
+        chapter_index: u32,
+        count: usize,
+    },
+    BackendStatisticsSynced,
     BackendCoverReady {
         book_id: String,
-        bytes: Vec<u8>,
+        image: GrayImageRef,
+    },
+    BackendCoverMissing {
+        book_id: String,
     },
     BackendError {
         message: String,
@@ -316,10 +357,14 @@ pub struct WereadEinkApp {
     pub refresh_preset: RefreshPreset,
     pub full_refresh_every: u32,
 
-    // Auth / QR state
+    // Auth / QR / OTP state
+    pub auth_qr_uid: String,
     pub auth_qr_payload: String,
     pub auth_qr_image: Option<GrayImageRef>,
     pub auth_qr_generation: u64,
+    pub auth_need_otp: bool,
+    pub auth_otp_digits: String,
+    pub auth_otp_submitting: bool,
     pub auth_status: String,
     pub account_label: String,
 
@@ -335,7 +380,6 @@ pub struct WereadEinkApp {
     pub shared_store_root: PathBuf,
     pub font_source_label: String,
     pub font_fingerprint: u64,
-    covers_opened: bool,
 
     // Transient UI state
     pub toast: Option<String>,
@@ -456,9 +500,13 @@ impl WereadEinkApp {
             frontlight,
             refresh_preset: RefreshPreset::Normal,
             full_refresh_every,
+            auth_qr_uid: String::new(),
             auth_qr_payload: String::new(),
             auth_qr_image: None,
             auth_qr_generation: 0,
+            auth_need_otp: false,
+            auth_otp_digits: String::new(),
+            auth_otp_submitting: false,
             auth_status: if config.offline || config.demo {
                 i18n::text("offline_banner")
             } else {
@@ -474,7 +522,6 @@ impl WereadEinkApp {
             shared_store_root,
             font_source_label,
             font_fingerprint,
-            covers_opened: false,
             toast: None,
             theme_snapshot: theme,
         };
@@ -564,13 +611,9 @@ impl WereadEinkApp {
         self.search_results = self.library_books.clone();
     }
 
-    /// Lazily open `CoverCache`, warm only the currently visible shelf page,
-    /// and kick off async background cover downloads for missing remote URLs.
+    /// Dispatch off-UI-thread cover disk-probe / network-fetch + `WRG8` decode
+    /// for books visible on the current shelf page (zero JPEG/PNG/WRG8 I/O on UI thread).
     pub fn warm_visible_covers(&mut self) -> usize {
-        if !self.covers_opened {
-            self.covers = CoverCache::open(&self.data_dir);
-            self.covers_opened = true;
-        }
         let page_size = if self.theme_snapshot.profile.is_scribe() {
             8
         } else {
@@ -584,17 +627,14 @@ impl WereadEinkApp {
             .take(page_size)
             .map(|b| (b.id.clone(), b.cover_url.clone()))
             .collect();
-        let mut loaded = 0usize;
+        let mut scheduled = 0usize;
         for (id, url) in targets {
-            if self.covers.get_loaded(&id).is_none() {
-                if self.covers.load_or_get(&id, &url).is_some() {
-                    loaded += 1;
-                } else if !self.offline && !self.demo_mode && url.starts_with("http") {
-                    self.backend.fetch_cover(id, url);
-                }
+            if !self.covers.is_probed(&id) && !url.is_empty() {
+                self.backend.load_or_fetch_cover(id, url);
+                scheduled += 1;
             }
         }
-        loaded
+        scheduled
     }
 
     pub fn reload_library(&mut self) {
@@ -658,12 +698,11 @@ impl WereadEinkApp {
     pub fn open_detail(&mut self, book_id: &str) {
         self.detail_book = self.store.book(book_id).ok().flatten();
         if let Some(ref b) = self.detail_book
-            && self.covers.load_or_get(&b.id, &b.cover_url).is_none()
-            && !self.offline
-            && !self.demo_mode
-            && b.cover_url.starts_with("http")
+            && !self.covers.is_probed(&b.id)
+            && !b.cover_url.is_empty()
         {
-            self.backend.fetch_cover(b.id.clone(), b.cover_url.clone());
+            self.backend
+                .load_or_fetch_cover(b.id.clone(), b.cover_url.clone());
         }
         self.detail_chapters = self.store.chapter_metadata(book_id).unwrap_or_default();
         self.screen = Screen::Detail;
@@ -694,10 +733,11 @@ impl WereadEinkApp {
             saved_pos.as_ref().map_or(0, |p| p.char_offset)
         };
 
-        self.reader.book_id = book_id.to_owned();
-        self.reader.book_title = book
+        let book_title = book
             .as_ref()
             .map_or_else(|| book_id.to_owned(), |b| b.title.clone());
+        self.reader.book_id = book_id.to_owned();
+        self.reader.book_title = book_title.clone();
         self.reader.book_author = book.as_ref().map_or_else(String::new, |b| b.author.clone());
         let chapter_count = chapters.len().max(1);
         self.reader.chapters = chapters;
@@ -707,7 +747,7 @@ impl WereadEinkApp {
         self.reader.sub_panel = ReaderSubPanel::None;
         self.reader.toc_page = 0;
         self.reader.notes_page = 0;
-        self.reader.reset_for_book(book_id, chapter_count);
+        self.reader.reset_for_book(book_id, &book_title, chapter_count);
 
         self.load_reader_chapter(target_chapter, target_char, false, theme);
         self.screen = Screen::Reader;
@@ -774,12 +814,35 @@ impl WereadEinkApp {
         self.reader.chapter_index = clamped_idx;
         self.reader.chapter_title = chapter_title;
 
-        // If we have no HTML sidecar and a pre-laid-out chapter is ready from
-        // `ChapterPrelayoutWorker`, adopt its `Arc<LaidOutPage>` slice directly!
+        // Adopt pre-laid-out `Arc<LaidOutPage>` pages from `ChapterPrelayoutWorker`
+        // for BOTH plain-text and pre-parsed HTML chapters!
         let config = self.reader.build_layout_config(theme);
-        if cached_html.is_none()
+        let preparsed = self.reader.preparsed_neighbors.remove(&clamped_idx);
+        let prelaid = if !is_missing_body {
+            self.reader.take_prelaid_chapter(clamped_idx, theme)
+        } else {
+            None
+        };
+
+        if let (Some(parsed), Some(prelaid_ch)) = (preparsed, prelaid.as_ref()) {
+            self.reader.apply_parsed_chapter_content(parsed, theme);
+            let target_byte = if start_at_end {
+                None
+            } else {
+                Some(self.reader.byte_offset_for_char(char_offset))
+            };
+            let _ = self.reader.install_prelayout_chapter(
+                clamped_idx,
+                prelaid_ch.pages.clone(),
+                prelaid_ch.total_bytes,
+                config,
+                target_byte,
+                start_at_end,
+                theme,
+            );
+        } else if cached_html.is_none()
             && !is_missing_body
-            && let Some(prelaid) = self.reader.take_prelaid_chapter(clamped_idx, theme)
+            && let Some(prelaid_ch) = prelaid
         {
             self.reader.set_chapter_content(None, &body, theme);
             let target_byte = if start_at_end {
@@ -789,8 +852,8 @@ impl WereadEinkApp {
             };
             let _ = self.reader.install_prelayout_chapter(
                 clamped_idx,
-                prelaid.pages,
-                prelaid.total_bytes,
+                prelaid_ch.pages,
+                prelaid_ch.total_bytes,
                 config,
                 target_byte,
                 start_at_end,
@@ -811,7 +874,21 @@ impl WereadEinkApp {
             if start_at_end && self.reader.page_count() > 1 {
                 let last = self.reader.page_count() - 1;
                 let _ = self.reader.controller.jump_to_page(last, Instant::now());
+                self.reader.sync_unified_controller();
             }
+        }
+
+        // Fetch inline chapter illustration images off the UI thread when present.
+        if !self.reader.image_anchors.is_empty()
+            && !self.offline
+            && !self.demo_mode
+            && self.backend.is_authenticated()
+        {
+            self.backend.fetch_chapter_images(
+                self.reader.book_id.clone(),
+                clamped_idx,
+                self.reader.image_anchors.clone(),
+            );
         }
 
         // If body is missing locally and online, request async chapter download.
@@ -832,8 +909,8 @@ impl WereadEinkApp {
             }
         }
 
-        // Enqueue neighboring chapters into `ChapterPrelayoutWorker` for instant
-        // chapter transitions.
+        // Enqueue neighboring chapters (both plain text AND HTML sidecars) into
+        // `ChapterPrelayoutWorker` for instant chapter transitions.
         self.enqueue_neighbor_chapters(theme);
     }
 
@@ -842,40 +919,85 @@ impl WereadEinkApp {
             return;
         }
         let next_idx = self.reader.chapter_index.saturating_add(1);
-        let next_text = if (next_idx as usize) < self.reader.chapters.len() {
-            self.store
-                .chapter_body(&self.reader.book_id, next_idx)
-                .ok()
-                .flatten()
-                .filter(|s| !s.trim().is_empty())
-                .map(Arc::<str>::from)
-        } else {
-            None
-        };
-        let prev_text = if self.reader.chapter_index > 0 {
-            self.store
-                .chapter_body(&self.reader.book_id, self.reader.chapter_index - 1)
-                .ok()
-                .flatten()
-                .filter(|s| !s.trim().is_empty())
-                .map(Arc::<str>::from)
-        } else {
-            None
-        };
+        let mut next_plain = None;
+        if (next_idx as usize) < self.reader.chapters.len() {
+            let html_path = chapter_html_path(&self.data_dir, &self.reader.book_id, next_idx);
+            if html_path.is_file() {
+                self.backend.preparse_neighbor_chapter(
+                    self.reader.book_id.clone(),
+                    next_idx,
+                    theme.palette.secondary,
+                    theme.palette.pale,
+                    theme.palette.muted,
+                );
+            } else {
+                next_plain = self
+                    .store
+                    .chapter_body(&self.reader.book_id, next_idx)
+                    .ok()
+                    .flatten()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(Arc::<str>::from);
+            }
+        }
+
+        let mut prev_plain = None;
+        if self.reader.chapter_index > 0 {
+            let prev_idx = self.reader.chapter_index - 1;
+            let html_path = chapter_html_path(&self.data_dir, &self.reader.book_id, prev_idx);
+            if html_path.is_file() {
+                self.backend.preparse_neighbor_chapter(
+                    self.reader.book_id.clone(),
+                    prev_idx,
+                    theme.palette.secondary,
+                    theme.palette.pale,
+                    theme.palette.muted,
+                );
+            } else {
+                prev_plain = self
+                    .store
+                    .chapter_body(&self.reader.book_id, prev_idx)
+                    .ok()
+                    .flatten()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(Arc::<str>::from);
+            }
+        }
+
         let measurer = self.active_measurer();
         self.reader
-            .enqueue_neighbor_prelayout(theme, measurer, next_text, prev_text);
+            .enqueue_neighbor_prelayout(theme, measurer, next_plain, prev_plain);
     }
 
-    /// Persist dirty reading progress and EMR ink annotations locally (and
-    /// schedule async cloud progress upload when online). Never called on every
-    /// individual page turn; triggered by debounce timer, turn threshold,
-    /// chapter boundary, leaving the reader, sleep, or exit.
+    /// Persist dirty reading progress, real active reading duration
+    /// (`reading_sessions`), and EMR ink annotations locally (and schedule
+    /// async cloud progress upload with real `elapsed_seconds` when online).
     pub fn flush_reader_progress_local(&mut self) {
+        self.flush_reader_progress_at(Instant::now());
+    }
+
+    /// Deterministic variant of [`Self::flush_reader_progress_local`] taking
+    /// an explicit [`Instant`] (for unit-testing real `elapsed_seconds` tracking).
+    pub fn flush_reader_progress_at(&mut self, now: Instant) -> u32 {
         self.reader.save_ink_if_dirty();
         if self.reader.book_id.is_empty() {
-            return;
+            return 0;
         }
+        let (total_elapsed, delta_elapsed) = self.reader.take_reading_elapsed_delta(now);
+        if total_elapsed > 0
+            && let Some(started_at) = self.reader.session_started_utc
+            && !self.reader.session_id.is_empty()
+        {
+            let session = ReadingSession {
+                id: self.reader.session_id.clone(),
+                book_id: self.reader.book_id.clone(),
+                started_at,
+                ended_at: started_at.saturating_add(total_elapsed as i64),
+                seconds: total_elapsed,
+            };
+            let _ = self.store.record_session(&session);
+        }
+
         let pos = ReadingPosition {
             book_id: self.reader.book_id.clone(),
             chapter_index: self.reader.chapter_index,
@@ -889,6 +1011,7 @@ impl WereadEinkApp {
             .store
             .save_position_and_progress(&pos, progress, finished);
         self.reader.controller.mark_flushed();
+        self.reader.unified.mark_progress_flushed();
 
         if !self.offline && !self.demo_mode && self.backend.is_authenticated() {
             let uid = self
@@ -911,10 +1034,11 @@ impl WereadEinkApp {
                     self.reader.chapter_index,
                     pos.char_offset,
                     (progress * 100.0).round() as u32,
-                    0,
+                    delta_elapsed,
                 );
             }
         }
+        delta_elapsed
     }
 
     fn flush_reader_progress_and_cancel_timer(&mut self, ctx: &mut AppContext<Action>) {
@@ -982,6 +1106,10 @@ impl WereadEinkApp {
     /// polling) when online, or render an offline skills QR fallback when
     /// disconnected or in demo mode.
     pub fn begin_qr_login(&mut self) {
+        self.auth_need_otp = false;
+        self.auth_otp_digits.clear();
+        self.auth_otp_submitting = false;
+        self.auth_qr_uid.clear();
         if self.offline || self.demo_mode {
             self.auth_qr_generation = self.auth_qr_generation.saturating_add(1);
             self.auth_qr_payload = SKILLS_FALLBACK_QR_URL.to_owned();
@@ -994,6 +1122,9 @@ impl WereadEinkApp {
         self.auth_qr_generation = self.backend.start_qr_login();
     }
 
+    /// Reload Notes, Statistics, and Settings data using single-shot batch
+    /// SQLite queries (`list_all_annotations` + `list_all_bookmarks`) instead
+    /// of per-book N+1 loops.
     pub fn reload_auxiliary_data(&mut self) {
         let books = self.store.books().unwrap_or_default();
         let sessions = self
@@ -1001,46 +1132,56 @@ impl WereadEinkApp {
             .sessions(0, Utc::now().timestamp() + 86_400)
             .unwrap_or_default();
 
-        let mut all_annotations = Vec::new();
-        let mut all_notes = Vec::new();
+        let title_by_id: HashMap<&str, &str> = books
+            .iter()
+            .filter(|b| !b.id.starts_with("article:"))
+            .map(|b| (b.id.as_str(), b.title.as_str()))
+            .collect();
 
-        for book in &books {
-            if book.id.starts_with("article:") {
-                continue;
-            }
-            for ann in load_bounded_annotations(&self.store, &book.id, 64) {
-                all_notes.push(NoteEntry {
-                    book_id: book.id.clone(),
-                    book_title: book.title.clone(),
-                    chapter_index: ann.chapter_index,
-                    location: i18n::format(
-                        "note_label",
-                        &[("index", (ann.chapter_index + 1).to_string())],
-                    ),
-                    excerpt: if ann.note.is_empty() {
-                        ann.quote.clone()
-                    } else {
-                        ann.note.clone()
-                    },
-                });
-                all_annotations.push(ann);
-            }
-            for bm in load_bounded_bookmarks(&self.store, &book.id, 64) {
-                all_notes.push(NoteEntry {
-                    book_id: book.id.clone(),
-                    book_title: book.title.clone(),
-                    chapter_index: bm.chapter_index,
-                    location: i18n::format(
-                        "bookmark_label",
-                        &[("index", (bm.chapter_index + 1).to_string())],
-                    ),
-                    excerpt: if bm.label.is_empty() {
-                        format!("#{}", bm.char_offset)
-                    } else {
-                        bm.label
-                    },
-                });
-            }
+        let all_annotations = self.store.list_all_annotations(512).unwrap_or_default();
+        let all_bookmarks = self.store.list_all_bookmarks(512).unwrap_or_default();
+
+        let mut all_notes = Vec::with_capacity(all_annotations.len() + all_bookmarks.len());
+        for ann in &all_annotations {
+            let book_title = title_by_id
+                .get(ann.book_id.as_str())
+                .copied()
+                .unwrap_or(ann.book_id.as_str());
+            all_notes.push(NoteEntry {
+                book_id: ann.book_id.clone(),
+                book_title: book_title.to_owned(),
+                chapter_index: ann.chapter_index,
+                location: i18n::format(
+                    "note_label",
+                    &[("index", (ann.chapter_index + 1).to_string())],
+                ),
+                excerpt: if ann.note.is_empty() {
+                    ann.quote.clone()
+                } else {
+                    ann.note.clone()
+                },
+            });
+        }
+        for bm in all_bookmarks {
+            let book_title = title_by_id
+                .get(bm.book_id.as_str())
+                .copied()
+                .unwrap_or(bm.book_id.as_str())
+                .to_owned();
+            all_notes.push(NoteEntry {
+                book_id: bm.book_id,
+                book_title,
+                chapter_index: bm.chapter_index,
+                location: i18n::format(
+                    "bookmark_label",
+                    &[("index", (bm.chapter_index + 1).to_string())],
+                ),
+                excerpt: if bm.label.is_empty() {
+                    format!("#{}", bm.char_offset)
+                } else {
+                    bm.label
+                },
+            });
         }
 
         self.all_notes = all_notes;
@@ -1074,12 +1215,17 @@ impl WereadEinkApp {
     }
 
     /// Enter sleep cover mode directly (used by `EventLoopCore::with_sleep_cover_hook`),
-    /// flushing any dirty reading progress and EMR ink annotations before sleep.
+    /// pausing the active reading timer and flushing any dirty reading progress
+    /// and EMR ink annotations before sleep.
     pub fn enter_sleep_cover(&mut self) {
+        let now = Instant::now();
+        self.reader.pause_reading_session(now);
         if self.reader.controller.request_lifecycle_flush().is_some()
             || self.reader.ink_store.is_dirty()
+            || self.reader.active_reading_elapsed_secs(now)
+                > self.reader.last_reported_elapsed_secs
         {
-            self.flush_reader_progress_local();
+            self.flush_reader_progress_at(now);
         }
         if self.screen != Screen::SleepCover {
             self.prev_screen_before_sleep = self.screen;
@@ -1091,7 +1237,190 @@ impl WereadEinkApp {
     pub fn exit_sleep_cover(&mut self) {
         if self.screen == Screen::SleepCover {
             self.screen = self.prev_screen_before_sleep;
+            if self.screen == Screen::Reader {
+                self.reader.resume_reading_session(Instant::now());
+            }
         }
+    }
+
+    fn handle_unified_reader_action(
+        &mut self,
+        reader_action: ReaderAction,
+        theme: &ThemeMetrics,
+        ctx: &mut AppContext<Action>,
+    ) {
+        let scene = self.reader.build_page_scene();
+        let now = Instant::now();
+        let res = self
+            .reader
+            .unified
+            .apply_action(reader_action.clone(), scene.as_ref(), now);
+
+        // Enrich lightbox caption with the HTML illustration caption when available.
+        if let ReaderAction::OpenInlineImage(idx) = reader_action
+            && let Some(caption) = self.reader.inline_image_caption_on_current_page(idx)
+            && let Some(lb) = self.reader.unified.lightbox_mut()
+        {
+            lb.caption = Some(caption);
+        }
+
+        match reader_action {
+            ReaderAction::NextPage => {
+                ctx.dispatch(Action::ReaderNextPage { swipe: None });
+                return;
+            }
+            ReaderAction::PrevPage => {
+                ctx.dispatch(Action::ReaderPrevPage { swipe: None });
+                return;
+            }
+            ReaderAction::ToggleBookmark => {
+                self.toggle_current_bookmark();
+                ctx.request_refresh(res.refresh_intent);
+                return;
+            }
+            ReaderAction::ToggleDarkMode => {
+                ctx.dispatch(Action::ToggleDarkMode);
+                return;
+            }
+            ReaderAction::SetFrontlightBrightness(level) => {
+                ctx.dispatch(Action::SetBrightness(level));
+                return;
+            }
+            ReaderAction::SetFrontlightWarmth(level) => {
+                ctx.dispatch(Action::SetWarmth(level));
+                return;
+            }
+            ReaderAction::SetFrontlightPreset(b, w) => {
+                ctx.dispatch(Action::ApplyFrontlightPreset(b, w));
+                return;
+            }
+            ReaderAction::SetRefreshPreset(preset) => {
+                ctx.dispatch(Action::SetRefreshPreset(preset));
+                return;
+            }
+            ReaderAction::SetFullRefreshEvery(n) => {
+                ctx.dispatch(Action::SetFullRefreshCadence(n));
+                return;
+            }
+            ReaderAction::TriggerFullRefresh => {
+                self.reader.chrome_visible = false;
+                self.reader.sub_panel = ReaderSubPanel::None;
+                self.reader.sync_unified_controller();
+                ctx.request_refresh(RefreshIntent::CleanFlash);
+                return;
+            }
+            ReaderAction::SetFontChoice(choice) => {
+                let family = match choice {
+                    FontChoice::Heiti => FontFamily::Sans,
+                    _ => FontFamily::Serif,
+                };
+                ctx.dispatch(Action::ReaderSetFontFamily(family));
+                return;
+            }
+            ReaderAction::SetFontSize(px) => {
+                ctx.dispatch(Action::ReaderSetFontSize(px));
+                return;
+            }
+            ReaderAction::StepFontSize(delta) => {
+                let next = (i32::from(self.reader.font_size_px) + i32::from(delta)).clamp(16, 38);
+                ctx.dispatch(Action::ReaderSetFontSize(next as u16));
+                return;
+            }
+            ReaderAction::StepLineHeight(tenths) => {
+                let next =
+                    (i32::from(self.reader.line_height_tenths) + i32::from(tenths)).clamp(13, 22);
+                ctx.dispatch(Action::ReaderSetLineHeight(next as u16));
+                return;
+            }
+            ReaderAction::SetMargins(margins) => {
+                ctx.dispatch(Action::ReaderSetMargin(margins.left));
+                return;
+            }
+            ReaderAction::ToggleCjkSqueeze => {
+                ctx.dispatch(Action::ReaderTogglePrintTypography);
+                return;
+            }
+            _ => {}
+        }
+
+        // Handle external navigation requests emitted by `ReaderController`.
+        if let Some(nav) = res.navigation {
+            match nav {
+                NavigationRequest::ExitReader => {
+                    ctx.dispatch(Action::BackToLibrary);
+                    return;
+                }
+                NavigationRequest::LoadChapter {
+                    chapter_index,
+                    start_at_end,
+                } => {
+                    self.reader.chrome_visible = false;
+                    self.reader.sub_panel = ReaderSubPanel::None;
+                    self.flush_reader_progress_and_cancel_timer(ctx);
+                    self.load_reader_chapter(chapter_index as u32, 0, start_at_end, theme);
+                    self.flush_reader_progress_local();
+                    ctx.request_refresh(res.refresh_intent);
+                    return;
+                }
+                NavigationRequest::JumpToBookmark(bm) => {
+                    self.reader.chrome_visible = false;
+                    self.reader.sub_panel = ReaderSubPanel::None;
+                    self.flush_reader_progress_and_cancel_timer(ctx);
+                    self.load_reader_chapter(bm.chapter_index as u32, 0, false, theme);
+                    self.flush_reader_progress_local();
+                    ctx.request_refresh(res.refresh_intent);
+                    return;
+                }
+                NavigationRequest::ScrubToPercent(pct) => {
+                    let count = self.reader.page_count();
+                    if count > 1 {
+                        let target = ((usize::from(pct.min(100)) * (count - 1) + 50) / 100)
+                            .min(count - 1);
+                        let _ = self.reader.controller.jump_to_page(target, now);
+                        self.reader.sync_unified_controller();
+                        self.schedule_or_flush_after_turn(ctx);
+                    }
+                    ctx.request_refresh(res.refresh_intent);
+                    return;
+                }
+            }
+        }
+
+        // Handle WeRead business extension slots ("thoughts", "highlights", "statistics").
+        if let Some(ext_id) = res.extension_triggered {
+            match ext_id.as_str() {
+                "thoughts" | "highlights" => {
+                    self.reader.chrome_visible = true;
+                    self.reader.sub_panel = ReaderSubPanel::Notes;
+                    self.reader.sync_unified_controller();
+                    ctx.dispatch(Action::SyncChapterSocial);
+                    ctx.request_refresh(RefreshIntent::UiNormal);
+                    return;
+                }
+                "statistics" => {
+                    self.flush_reader_progress_and_cancel_timer(ctx);
+                    self.reader.chrome_visible = false;
+                    self.reader.sub_panel = ReaderSubPanel::None;
+                    self.aux_tab = AuxTab::Statistics;
+                    self.reload_auxiliary_data();
+                    self.screen = Screen::Auxiliary;
+                    if !self.offline && !self.demo_mode && self.backend.is_authenticated() {
+                        self.backend.sync_statistics();
+                    }
+                    ctx.request_refresh(RefreshIntent::UiNormal);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        self.reader.chrome_visible = self.reader.unified.chrome_visible();
+        self.reader.sub_panel = if self.reader.chrome_visible {
+            ReaderSubPanel::from_reader_panel_tab(self.reader.unified.panel.active_tab)
+        } else {
+            ReaderSubPanel::None
+        };
+        ctx.request_refresh(res.refresh_intent);
     }
 }
 
@@ -1165,6 +1494,7 @@ impl EinkApp for WereadEinkApp {
                 if self.screen == Screen::Auth {
                     self.backend.cancel_qr_login();
                 }
+                self.backend.cancel_navigation_tasks();
                 self.show_sort_popover = false;
                 self.ime.close();
                 self.search_input.set_focused(false);
@@ -1203,11 +1533,13 @@ impl EinkApp for WereadEinkApp {
                 if self.screen == Screen::Auth {
                     self.backend.cancel_qr_login();
                 }
+                self.backend.cancel_navigation_tasks();
                 self.show_sort_popover = false;
                 self.ime.close();
                 self.search_input.set_focused(false);
                 self.reader.chrome_visible = false;
                 self.reader.sub_panel = ReaderSubPanel::None;
+                self.reader.sync_unified_controller();
                 self.reload_library();
                 self.screen = Screen::Library;
                 ctx.request_refresh(RefreshIntent::UiNormal);
@@ -1354,6 +1686,9 @@ impl EinkApp for WereadEinkApp {
                 }
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }
+            Action::Reader(reader_action) => {
+                self.handle_unified_reader_action(reader_action, &theme, ctx);
+            }
             Action::ReaderNextPage { swipe } => {
                 self.reader.chrome_visible = false;
                 self.reader.sub_panel = ReaderSubPanel::None;
@@ -1415,6 +1750,7 @@ impl EinkApp for WereadEinkApp {
                 } else {
                     self.reader.chrome_visible = !self.reader.chrome_visible;
                 }
+                self.reader.sync_unified_controller();
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }
             Action::ReaderSetSubPanel(panel) => {
@@ -1426,6 +1762,7 @@ impl EinkApp for WereadEinkApp {
                         self.reader.chrome_visible = true;
                     }
                 }
+                self.reader.sync_unified_controller();
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }
             Action::ReaderTocPage(page) => {
@@ -1544,6 +1881,90 @@ impl EinkApp for WereadEinkApp {
                 self.begin_qr_login();
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }
+            Action::AuthOtpDigit(ch) => {
+                if self.auth_need_otp && ch.is_ascii_digit() && self.auth_otp_digits.len() < 4 {
+                    self.auth_otp_digits.push(ch);
+                    ctx.request_refresh(RefreshIntent::UiNormal);
+                }
+            }
+            Action::AuthOtpBackspace => {
+                if self.auth_need_otp && self.auth_otp_digits.pop().is_some() {
+                    ctx.request_refresh(RefreshIntent::UiNormal);
+                }
+            }
+            Action::AuthOtpClear => {
+                if self.auth_need_otp && !self.auth_otp_digits.is_empty() {
+                    self.auth_otp_digits.clear();
+                    ctx.request_refresh(RefreshIntent::UiNormal);
+                }
+            }
+            Action::AuthOtpSubmit => {
+                if self.auth_need_otp
+                    && self.auth_otp_digits.len() == 4
+                    && self.auth_otp_digits.bytes().all(|b| b.is_ascii_digit())
+                    && !self.auth_qr_uid.is_empty()
+                    && !self.auth_otp_submitting
+                {
+                    self.auth_otp_submitting = true;
+                    self.auth_status = i18n::text("synchronizing");
+                    self.backend.submit_qr_otp(
+                        self.auth_qr_generation,
+                        self.auth_qr_uid.clone(),
+                        self.auth_otp_digits.clone(),
+                    );
+                    ctx.request_refresh(RefreshIntent::UiNormal);
+                }
+            }
+            Action::SignOut => {
+                if self.screen == Screen::Reader {
+                    self.flush_reader_progress_and_cancel_timer(ctx);
+                }
+                let _ = self.backend.sign_out();
+                let _ = self.store.invalidate_content_ownership(None);
+                self.demo_mode = false;
+                self.auth_need_otp = false;
+                self.auth_otp_digits.clear();
+                self.auth_otp_submitting = false;
+                self.auth_qr_uid.clear();
+                self.account_label = i18n::text("not_signed_in");
+                self.toast = Some(i18n::text("logout"));
+                self.reload_library();
+                self.reload_auxiliary_data();
+                ctx.request_refresh(RefreshIntent::UiNormal);
+            }
+            Action::SyncChapterSocial => {
+                if !self.offline
+                    && !self.demo_mode
+                    && self.backend.is_authenticated()
+                    && !self.reader.book_id.is_empty()
+                {
+                    let uid = self
+                        .reader
+                        .chapters
+                        .iter()
+                        .find(|c| c.index == self.reader.chapter_index)
+                        .map(|c| c.id.clone())
+                        .or_else(|| {
+                            self.store
+                                .chapter_uid(&self.reader.book_id, self.reader.chapter_index)
+                                .ok()
+                                .flatten()
+                        })
+                        .unwrap_or_default();
+                    if !uid.is_empty() {
+                        self.backend.sync_chapter_social(
+                            self.reader.book_id.clone(),
+                            self.reader.chapter_index,
+                            uid,
+                        );
+                    }
+                }
+            }
+            Action::SyncStatistics => {
+                if !self.offline && !self.demo_mode && self.backend.is_authenticated() {
+                    self.backend.sync_statistics();
+                }
+            }
             Action::EnableOfflineDemo => {
                 self.backend.cancel_qr_login();
                 self.demo_mode = true;
@@ -1607,14 +2028,36 @@ impl EinkApp for WereadEinkApp {
             // Async backend completion handlers
             Action::BackendQrChallenge {
                 generation,
-                uid: _,
+                uid,
                 confirm_url,
             } => {
                 if generation == self.auth_qr_generation {
+                    self.auth_qr_uid = uid;
+                    self.auth_need_otp = false;
+                    self.auth_otp_digits.clear();
+                    self.auth_otp_submitting = false;
                     self.auth_qr_payload = confirm_url;
                     self.auth_qr_image =
                         build_qr_image(&self.auth_qr_payload, 6, generation);
                     self.auth_status = i18n::text("login_scan");
+                    ctx.request_refresh(RefreshIntent::UiNormal);
+                }
+            }
+            Action::BackendQrNeedCode { generation, uid } => {
+                if generation == self.auth_qr_generation {
+                    self.auth_qr_uid = uid;
+                    self.auth_need_otp = true;
+                    self.auth_otp_submitting = false;
+                    self.auth_status = i18n::text("login_code_hint");
+                    ctx.request_refresh(RefreshIntent::UiNormal);
+                }
+            }
+            Action::BackendQrCodeMismatch { generation } => {
+                if generation == self.auth_qr_generation {
+                    self.auth_need_otp = true;
+                    self.auth_otp_digits.clear();
+                    self.auth_otp_submitting = false;
+                    self.auth_status = i18n::text("login_code_mismatch");
                     ctx.request_refresh(RefreshIntent::UiNormal);
                 }
             }
@@ -1626,6 +2069,9 @@ impl EinkApp for WereadEinkApp {
             }
             Action::BackendQrExpired { generation } => {
                 if generation == self.auth_qr_generation {
+                    self.auth_need_otp = false;
+                    self.auth_otp_digits.clear();
+                    self.auth_otp_submitting = false;
                     self.auth_status = i18n::text("login_expired");
                     ctx.request_refresh(RefreshIntent::UiNormal);
                 }
@@ -1635,6 +2081,7 @@ impl EinkApp for WereadEinkApp {
                 message,
             } => {
                 if generation == self.auth_qr_generation {
+                    self.auth_otp_submitting = false;
                     self.auth_status = message;
                     if self.auth_qr_image.is_none() {
                         self.auth_qr_payload = SKILLS_FALLBACK_QR_URL.to_owned();
@@ -1647,6 +2094,9 @@ impl EinkApp for WereadEinkApp {
             Action::BackendLoginSucceeded { account_label } => {
                 self.account_label = account_label;
                 self.demo_mode = false;
+                self.auth_need_otp = false;
+                self.auth_otp_digits.clear();
+                self.auth_otp_submitting = false;
                 self.auth_status = i18n::text("login_success");
                 self.toast = Some(i18n::text("login_success"));
                 self.reload_library();
@@ -1693,16 +2143,72 @@ impl EinkApp for WereadEinkApp {
                     ctx.request_refresh(RefreshIntent::UiNormal);
                 }
             }
-            Action::BackendCoverReady { book_id, bytes } => {
-                if !self.covers_opened {
-                    self.covers = CoverCache::open(&self.data_dir);
-                    self.covers_opened = true;
+            Action::BackendInlineImageReady {
+                book_id,
+                chapter_index,
+                image_id,
+                image,
+            } => {
+                if self.reader.book_id == book_id && self.reader.chapter_index == chapter_index {
+                    self.reader.attach_inline_image(&image_id, image);
+                    if self.screen == Screen::Reader {
+                        ctx.request_refresh(RefreshIntent::UiNormal);
+                    }
                 }
-                if self.covers.store_downloaded_bytes(&book_id, &bytes).is_some()
-                    && matches!(self.screen, Screen::Library | Screen::Detail | Screen::SleepCover)
-                {
+            }
+            Action::BackendNeighborParsed {
+                book_id,
+                chapter_index,
+                content,
+            } => {
+                if self.reader.book_id == book_id {
+                    let priority = if chapter_index == self.reader.chapter_index.saturating_add(1) {
+                        PrelayoutPriority::NextChapter
+                    } else {
+                        PrelayoutPriority::PrevChapter
+                    };
+                    let text = Arc::clone(&content.source);
+                    if self.reader.preparsed_neighbors.len() >= 4 {
+                        self.reader.preparsed_neighbors.clear();
+                    }
+                    self.reader.preparsed_neighbors.insert(chapter_index, content);
+                    let measurer = self.active_measurer();
+                    self.reader.enqueue_single_prelayout(
+                        chapter_index,
+                        text,
+                        priority,
+                        &theme,
+                        measurer,
+                    );
+                }
+            }
+            Action::BackendAnnotationsSynced {
+                book_id,
+                chapter_index: _,
+                count,
+            } => {
+                if self.reader.book_id == book_id {
+                    self.reader.annotations = load_bounded_annotations(&self.store, &book_id, 64);
+                    self.reader.refresh_annotation_spans(&theme);
+                    if count > 0 && self.screen == Screen::Reader {
+                        ctx.request_refresh(RefreshIntent::UiNormal);
+                    }
+                }
+            }
+            Action::BackendStatisticsSynced => {
+                if self.screen == Screen::Auxiliary && self.aux_tab == AuxTab::Statistics {
+                    self.reload_auxiliary_data();
                     ctx.request_refresh(RefreshIntent::UiNormal);
                 }
+            }
+            Action::BackendCoverReady { book_id, image } => {
+                self.covers.insert(book_id, image);
+                if matches!(self.screen, Screen::Library | Screen::Detail | Screen::SleepCover) {
+                    ctx.request_refresh(RefreshIntent::UiNormal);
+                }
+            }
+            Action::BackendCoverMissing { book_id } => {
+                self.covers.mark_missing(book_id);
             }
             Action::BackendError { message } => {
                 self.toast = Some(message);
@@ -1748,9 +2254,35 @@ impl EinkApp for WereadEinkApp {
                 }
             }
             Screen::Reader => {
+                // 1. Unified ImageLightbox pan / tap-to-close gestures.
+                if self.reader.unified.lightbox().is_some() {
+                    let scene = self.reader.build_page_scene();
+                    if let Some(act) = self.reader.unified.map_gesture(
+                        gesture,
+                        theme.logical_width as f32,
+                        theme.logical_height as f32,
+                        scene.as_ref(),
+                    ) {
+                        ctx.dispatch(Action::Reader(act));
+                    }
+                    return;
+                }
+                // 2. Dismiss reader chrome on tap outside controls.
                 if self.reader.chrome_visible && matches!(gesture, Gesture::Tap { .. }) {
                     ctx.dispatch(Action::ReaderToggleChrome);
                     return;
+                }
+                // 3. Tapping an inline illustration opens the shared ImageLightboxState.
+                if !self.reader.chrome_visible
+                    && let Gesture::Tap { x, y } = gesture
+                    && let Some(PageScene::Composite(comp)) = self.reader.build_page_scene()
+                {
+                    let v_margin = i32::from(ReaderState::vertical_margin_px(&theme));
+                    let h_margin = i32::from(self.reader.horiz_margin_px.clamp(12, 96));
+                    if let Some(idx) = comp.hit_inline_image(x - h_margin, y - v_margin) {
+                        ctx.dispatch(Action::Reader(ReaderAction::OpenInlineImage(idx)));
+                        return;
+                    }
                 }
                 match self.reader.controller.map_gesture(
                     gesture,
@@ -2272,13 +2804,13 @@ mod tests {
                 .arena()
                 .hit_boxes
                 .iter()
-                .find(|hb| hb.action == Action::ReaderTogglePrintTypography)
+                .find(|hb| matches!(hb.action, Action::ReaderTogglePrintTypography))
                 .expect("Print Typography toggle row must exist in Typography panel");
             let dark_row = rt
                 .arena()
                 .hit_boxes
                 .iter()
-                .find(|hb| hb.action == Action::ToggleDarkMode)
+                .find(|hb| matches!(hb.action, Action::ToggleDarkMode))
                 .expect("Dark Mode toggle row must exist in Typography panel");
             let print_rect = print_row.touch_rect;
             let dark_rect = dark_row.touch_rect;
@@ -2366,5 +2898,390 @@ mod tests {
                 "FastFirstScreen frame 0 must cover 100% of the physical panel on {profile:?}"
             );
         }
+    }
+
+    #[test]
+    fn otp_qr_login_state_transitions_and_keypad_touch_targets_on_both_devices() {
+        for profile in [DeviceProfile::Scribe, DeviceProfile::Paperwhite6] {
+            let (_dir, mut rt) = make_runtime(profile, false);
+            let _ = rt.render_frame(RefreshIntent::Auto).unwrap();
+
+            let _ = rt.dispatch(Action::OpenAuth).unwrap();
+            let generation = rt.app().auth_qr_generation;
+
+            let _ = rt
+                .dispatch(Action::BackendQrChallenge {
+                    generation,
+                    uid: "otp-test-uid".to_owned(),
+                    confirm_url: "https://weread.qq.com/web/confirm?uid=otp-test-uid".to_owned(),
+                })
+                .unwrap();
+            assert!(!rt.app().auth_need_otp);
+            assert_eq!(rt.app().auth_qr_uid, "otp-test-uid");
+
+            let _ = rt
+                .dispatch(Action::BackendQrNeedCode {
+                    generation,
+                    uid: "otp-test-uid".to_owned(),
+                })
+                .unwrap();
+            assert!(rt.app().auth_need_otp);
+            rt.backend().assert_min_touch_targets(rt.arena());
+
+            for digit in ['4', '8', '2', '9', '5'] {
+                let _ = rt.dispatch(Action::AuthOtpDigit(digit)).unwrap();
+            }
+            // Capped at 4 digits.
+            assert_eq!(rt.app().auth_otp_digits, "4829");
+
+            let _ = rt.dispatch(Action::AuthOtpBackspace).unwrap();
+            assert_eq!(rt.app().auth_otp_digits, "482");
+            let _ = rt.dispatch(Action::AuthOtpClear).unwrap();
+            assert!(rt.app().auth_otp_digits.is_empty());
+
+            for digit in ['1', '2', '3', '4'] {
+                let _ = rt.dispatch(Action::AuthOtpDigit(digit)).unwrap();
+            }
+            let _ = rt.dispatch(Action::AuthOtpSubmit).unwrap();
+            assert!(rt.app().auth_otp_submitting);
+
+            // Code mismatch keeps OTP entry active and clears digits.
+            let _ = rt
+                .dispatch(Action::BackendQrCodeMismatch { generation })
+                .unwrap();
+            assert!(rt.app().auth_need_otp);
+            assert!(rt.app().auth_otp_digits.is_empty());
+            assert!(!rt.app().auth_otp_submitting);
+
+            // Successful login clears OTP state and switches to Library.
+            let _ = rt
+                .dispatch(Action::BackendLoginSucceeded {
+                    account_label: "Tester (123) [Web]".to_owned(),
+                })
+                .unwrap();
+            assert!(!rt.app().auth_need_otp);
+            assert_eq!(rt.app().screen, Screen::Library);
+            assert_eq!(rt.app().account_label, "Tester (123) [Web]");
+
+            // Explicit Sign Out clears account label cleanly.
+            let _ = rt.dispatch(Action::SignOut).unwrap();
+            assert_eq!(rt.app().account_label, i18n::text("not_signed_in"));
+            rt.backend().assert_du_updates_strictly_binary();
+        }
+    }
+
+    #[test]
+    fn real_elapsed_seconds_tracking_persists_reading_sessions_and_pauses_during_sleep() {
+        let (_dir, mut rt) = make_runtime(DeviceProfile::Scribe, false);
+        let _ = rt.render_frame(RefreshIntent::Auto).unwrap();
+        let _ = rt
+            .dispatch(Action::OpenReaderForBook {
+                book_id: "demo-0".to_owned(),
+                chapter_index: Some(0),
+            })
+            .unwrap();
+
+        let t0 = Instant::now();
+        rt.app_mut()
+            .reader
+            .reset_for_book_at("demo-0", "Demo Book", 3, t0);
+        // Simulate 42s active reading, then 58s paused during sleep, then 20s active reading.
+        assert_eq!(
+            rt.app()
+                .reader
+                .active_reading_elapsed_secs(t0 + Duration::from_secs(42)),
+            42
+        );
+        rt.app_mut()
+            .reader
+            .pause_reading_session(t0 + Duration::from_secs(42));
+        assert_eq!(
+            rt.app()
+                .reader
+                .active_reading_elapsed_secs(t0 + Duration::from_secs(100)),
+            42
+        );
+        rt.app_mut()
+            .reader
+            .resume_reading_session(t0 + Duration::from_secs(100));
+
+        let delta1 = rt
+            .app_mut()
+            .flush_reader_progress_at(t0 + Duration::from_secs(120));
+        assert_eq!(delta1, 62);
+
+        let session_id = rt.app().reader.session_id.clone();
+        let persisted_sessions = rt
+            .app()
+            .store
+            .sessions(0, Utc::now().timestamp() + 86_400)
+            .unwrap();
+        let row = persisted_sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .expect("reading_sessions row must be persisted");
+        assert_eq!(row.book_id, "demo-0");
+        assert_eq!(row.seconds, 62);
+
+        // Second flush after 15 more seconds reports incremental delta = 15 and total = 77.
+        let delta2 = rt
+            .app_mut()
+            .flush_reader_progress_at(t0 + Duration::from_secs(135));
+        assert_eq!(delta2, 15);
+        let persisted_sessions_2 = rt
+            .app()
+            .store
+            .sessions(0, Utc::now().timestamp() + 86_400)
+            .unwrap();
+        let row2 = persisted_sessions_2
+            .iter()
+            .find(|s| s.id == session_id)
+            .expect("updated reading_sessions row");
+        assert_eq!(row2.seconds, 77);
+    }
+
+    #[test]
+    fn batch_auxiliary_sqlite_queries_load_annotations_and_bookmarks_without_n_plus_1() {
+        let (_dir, mut rt) = make_runtime(DeviceProfile::Paperwhite6, false);
+        let now = Utc::now().timestamp();
+        rt.app()
+            .store
+            .upsert_book(&Book {
+                id: "article:skip-me".to_owned(),
+                title: "Article fixture".to_owned(),
+                source: "weread".to_owned(),
+                ..Book::default()
+            })
+            .unwrap();
+
+        for (i, book_id) in ["demo-0", "demo-1", "article:skip-me"].iter().enumerate() {
+            rt.app()
+                .store
+                .save_annotation(&Annotation {
+                    id: format!("batch-ann-{i}"),
+                    book_id: (*book_id).to_owned(),
+                    chapter_index: 0,
+                    start: 1,
+                    end: 12,
+                    quote: format!("Quote {i}"),
+                    note: format!("Thought {i}"),
+                    created_at: now + i as i64,
+                })
+                .unwrap();
+            rt.app()
+                .store
+                .save_bookmark(&Bookmark {
+                    id: format!("batch-bm-{i}"),
+                    book_id: (*book_id).to_owned(),
+                    chapter_index: 0,
+                    char_offset: (i as u32 + 1) * 10,
+                    label: format!("Mark {i}"),
+                    created_at: now + i as i64,
+                })
+                .unwrap();
+        }
+
+        let anns = rt.app().store.list_all_annotations(64).unwrap();
+        assert!(anns.iter().any(|a| a.id == "batch-ann-0"));
+        assert!(anns.iter().any(|a| a.id == "batch-ann-1"));
+        assert!(!anns.iter().any(|a| a.book_id.starts_with("article:")));
+
+        let bms = rt.app().store.list_all_bookmarks(64).unwrap();
+        assert!(bms.iter().any(|b| b.id == "batch-bm-0"));
+        assert!(bms.iter().any(|b| b.id == "batch-bm-1"));
+        assert!(!bms.iter().any(|b| b.book_id.starts_with("article:")));
+
+        rt.app_mut().reload_auxiliary_data();
+        assert!(rt.app().all_notes.iter().any(|n| n.excerpt == "Thought 0"));
+        assert!(rt.app().all_notes.iter().any(|n| n.excerpt == "Mark 1"));
+        assert!(
+            !rt.app()
+                .all_notes
+                .iter()
+                .any(|n| n.book_id.starts_with("article:"))
+        );
+    }
+
+    #[test]
+    fn zero_copy_arc_page_scene_unified_reader_kit_render_and_inline_image_lightbox() {
+        struct DirectUnifiedHost<'a>(&'a ReaderState);
+        impl EinkApp for DirectUnifiedHost<'_> {
+            type Action = ReaderAction;
+            fn update(&mut self, _action: ReaderAction, _ctx: &mut AppContext<ReaderAction>) {}
+            fn view(&self, ui: &mut Ui<'_, ReaderAction>) {
+                render_unified_reader_view(ui, self.0);
+            }
+        }
+
+        for profile in [DeviceProfile::Scribe, DeviceProfile::Paperwhite6] {
+            let (_dir, mut rt) = make_runtime(profile, false);
+            let theme = ThemeMetrics::for_profile(profile, false);
+            let _ = rt.render_frame(RefreshIntent::Auto).unwrap();
+            let _ = rt
+                .dispatch(Action::OpenReaderForBook {
+                    book_id: "demo-0".to_owned(),
+                    chapter_index: Some(0),
+                })
+                .unwrap();
+
+            // Load HTML chapter with an inline illustration and single-pass paginate.
+            let html = "<html><body><h1>Illustrated Chapter</h1><p>Opening paragraph text.</p><img src=\"https://res.weread.qq.com/demo/fig1.jpg\" alt=\"Figure 1\"/><p>Closing paragraph text.</p></body></html>";
+            rt.app_mut()
+                .reader
+                .set_chapter_content(Some(html), "fallback", &theme);
+            let measurer = rt.app().active_measurer();
+            let _ = rt.app_mut().reader.repaginate(&theme, measurer, Some(0));
+            assert_eq!(rt.app().reader.image_anchors.len(), 1);
+            let img_id = rt.app().reader.image_anchors[0].image_id.clone();
+
+            // Attach decoded GrayImageRef as if delivered off-thread by BackendWorker.
+            let mut pixels = vec![220u8; 200 * 140];
+            for y in 0..140u32 {
+                for x in 0..200u32 {
+                    if ((x / 10) + (y / 10)) % 2 == 0 {
+                        pixels[(y * 200 + x) as usize] = 64;
+                    }
+                }
+            }
+            let img = GrayImageRef::from_vec(pixels, 200, 140, 77, SurfaceClass::PhotoRaw);
+            let _ = rt
+                .dispatch(Action::BackendInlineImageReady {
+                    book_id: "demo-0".to_owned(),
+                    chapter_index: 0,
+                    image_id: img_id,
+                    image: img,
+                })
+                .unwrap();
+
+            // Verify true zero-copy `Arc<LaidOutPage>` pointer identity inside `PageScene::Composite`.
+            let current_arc = rt.app().reader.current_page().expect("current page");
+            let scene = rt.app().reader.build_page_scene().expect("composite scene");
+            let PageScene::Composite(comp) = &scene else {
+                panic!("expected PageScene::Composite");
+            };
+            assert!(
+                Arc::ptr_eq(&current_arc, &comp.page),
+                "PageScene::Composite must share zero-copy Arc<LaidOutPage>"
+            );
+            assert_eq!(comp.inline_images.len(), 1);
+
+            // Verify extension slots ("想法", "划线", "统计") are registered.
+            let labels: Vec<&str> = rt
+                .app()
+                .reader
+                .unified
+                .panel
+                .extensions
+                .iter()
+                .map(|s| s.label.as_str())
+                .collect();
+            assert_eq!(labels, vec!["想法", "划线", "统计"]);
+
+            // Render directly via `kindle_reader_kit::render_reader_view`.
+            let direct_backend = match profile {
+                DeviceProfile::Scribe => HeadlessBackend::new_ksc(),
+                _ => HeadlessBackend::new_kpw6(),
+            };
+            let mut direct_rt = EinkRuntime::new(
+                DirectUnifiedHost(&rt.app().reader),
+                direct_backend,
+                theme,
+            );
+            direct_rt.render_frame(RefreshIntent::CleanFlash).unwrap();
+            direct_rt.backend().assert_du_updates_strictly_binary();
+
+            // Open inline image lightbox, zoom in, render, and close.
+            let _ = rt
+                .dispatch(Action::Reader(ReaderAction::OpenInlineImage(0)))
+                .unwrap();
+            assert!(rt.app().reader.unified.lightbox().is_some());
+            assert_eq!(
+                rt.app().reader.unified.lightbox().unwrap().caption.as_deref(),
+                Some("Figure 1")
+            );
+            let _ = rt
+                .dispatch(Action::Reader(ReaderAction::LightboxZoomStep(2)))
+                .unwrap();
+            assert!(rt.app().reader.unified.lightbox().unwrap().is_zoomed());
+            rt.backend().assert_min_touch_targets(rt.arena());
+
+            let _ = rt
+                .dispatch(Action::Reader(ReaderAction::CloseLightbox))
+                .unwrap();
+            assert!(rt.app().reader.unified.lightbox().is_none());
+
+            // Triggering "statistics" extension slot routes cleanly to Statistics tab.
+            let _ = rt
+                .dispatch(Action::Reader(ReaderAction::Extension(
+                    "statistics".to_owned(),
+                )))
+                .unwrap();
+            assert_eq!(rt.app().screen, Screen::Auxiliary);
+            assert_eq!(rt.app().aux_tab, AuxTab::Statistics);
+            rt.backend().assert_du_updates_strictly_binary();
+        }
+    }
+
+    #[test]
+    fn html_chapter_prelayout_and_off_thread_cover_wrg8_cache_roundtrip() {
+        let (dir, mut rt) = make_runtime(DeviceProfile::Scribe, false);
+        let theme = ThemeMetrics::for_profile(DeviceProfile::Scribe, false);
+        let _ = rt.render_frame(RefreshIntent::Auto).unwrap();
+        let _ = rt
+            .dispatch(Action::OpenReaderForBook {
+                book_id: "demo-0".to_owned(),
+                chapter_index: Some(0),
+            })
+            .unwrap();
+
+        // Feed a pre-parsed HTML chapter into ChapterPrelayoutWorker via BackendNeighborParsed.
+        let html = "<html><body><h2>Chapter Two</h2><p>HTML neighbor text pre-laid out off UI thread.</p></body></html>";
+        let parsed = reader_view::parse_chapter_content_with_colors(
+            Some(html),
+            "fallback",
+            theme.palette.secondary,
+            theme.palette.pale,
+            theme.palette.muted,
+        );
+        let _ = rt
+            .dispatch(Action::BackendNeighborParsed {
+                book_id: "demo-0".to_owned(),
+                chapter_index: 1,
+                content: parsed,
+            })
+            .unwrap();
+
+        // Wait briefly for the prelayout worker thread to finish paginating chapter 1.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while rt.app().reader.take_prelaid_chapter(1, &theme).is_none() {
+            if Instant::now() >= deadline {
+                panic!("HTML neighbor chapter was not pre-laid out in time");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Off-thread cover WRG8 encode + disk reload roundtrip.
+        let img = image::GrayImage::from_fn(320, 480, |x, y| {
+            image::Luma([((x + y) % 256) as u8])
+        });
+        let mut png_bytes = Vec::new();
+        {
+            use image::ImageEncoder;
+            image::codecs::png::PngEncoder::new(&mut png_bytes)
+                .write_image(img.as_raw(), 320, 480, image::ExtendedColorType::L8)
+                .unwrap();
+        }
+        let covers_dir = dir.path().join("covers");
+        let prepared =
+            covers::prepare_and_cache_cover_off_thread(&covers_dir, "book-wrg8", &png_bytes, 10)
+                .expect("off-thread WRG8 cover preparation");
+        assert!(prepared.width <= covers::COVER_TARGET_W);
+        assert!(prepared.height <= covers::COVER_TARGET_H);
+
+        let reloaded =
+            covers::load_cached_cover_off_thread(&covers_dir, "book-wrg8", "", 11)
+                .expect("reload cached WRG8 cover off-thread");
+        assert_eq!(reloaded.width, prepared.width);
+        assert_eq!(reloaded.height, prepared.height);
     }
 }

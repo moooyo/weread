@@ -3628,6 +3628,35 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// Fetch up to `max_rows` book annotations across all books in a single
+    /// bounded SQL query (eliminates N+1 per-book queries in auxiliary screens).
+    pub fn list_all_annotations(&self, max_rows: usize) -> Result<Vec<Annotation>> {
+        let limit = max_rows.min(1024) as i64;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut statement = self.connection.prepare(
+            "SELECT id, book_id, chapter_index, start_offset, end_offset, quote, note, created_at
+             FROM annotations
+             WHERE book_id NOT LIKE 'article:%'
+             ORDER BY created_at DESC, book_id, chapter_index, start_offset
+             LIMIT ?1",
+        )?;
+        let rows = statement.query_map([limit], |row| {
+            Ok(Annotation {
+                id: row.get(0)?,
+                book_id: row.get(1)?,
+                chapter_index: row.get(2)?,
+                start: row.get(3)?,
+                end: row.get(4)?,
+                quote: row.get(5)?,
+                note: row.get(6)?,
+                created_at: row.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub fn annotation_count(&self, book_id: &str) -> Result<u64> {
         annotation_input_id(book_id, 4096)?;
         annotation_count_on(&self.connection, book_id, None, None, None)
@@ -4441,6 +4470,33 @@ impl Store {
                 char_offset: row.get("char_offset")?,
                 label: row.get("label")?,
                 created_at: row.get("created_at")?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Fetch up to `max_rows` bookmarks across all books in a single bounded
+    /// SQL query (eliminates N+1 per-book queries in auxiliary screens).
+    pub fn list_all_bookmarks(&self, max_rows: usize) -> Result<Vec<Bookmark>> {
+        let limit = max_rows.min(1024) as i64;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut statement = self.connection.prepare(
+            "SELECT id, book_id, chapter_index, char_offset, label, created_at
+             FROM bookmarks
+             WHERE book_id NOT LIKE 'article:%'
+             ORDER BY created_at DESC, book_id, chapter_index, char_offset
+             LIMIT ?1",
+        )?;
+        let rows = statement.query_map([limit], |row| {
+            Ok(Bookmark {
+                id: row.get(0)?,
+                book_id: row.get(1)?,
+                chapter_index: row.get(2)?,
+                char_offset: row.get(3)?,
+                label: row.get(4)?,
+                created_at: row.get(5)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)

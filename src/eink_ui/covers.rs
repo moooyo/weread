@@ -1,4 +1,5 @@
-//! Byte-bounded LRU cover image cache and crisp monochrome QR code generator
+//! Byte-bounded LRU cover image cache, off-UI-thread `kindle-imaging` / `WRG8`
+//! cover & inline-image decoders, and crisp monochrome QR code generator
 //! producing `kindle_eink_ui::GrayImageRef` handles for O(1) tile-hashed
 //! rendering.
 
@@ -8,11 +9,16 @@ use std::sync::Arc;
 
 use kindle_eink_ui::{GrayImageRef, SurfaceClass, render_qr_image_gray8};
 use kindle_hw::weighted_lru::{OversizePolicy, WeightedLru};
+use kindle_imaging::{
+    SourceRect, decode_jpeg_direct_luma, decode_webp_direct_luma, resize_gray_triangle_q15,
+};
 use qrcode::{Color, QrCode};
 
 use crate::cache::{FileCache, decode_gray8_raw};
 
-const MAX_COVER_DIM: u32 = 1024;
+pub const MAX_COVER_DIM: u32 = 1024;
+pub const COVER_TARGET_W: u32 = 240;
+pub const COVER_TARGET_H: u32 = 340;
 const MAX_COVER_FILE_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_COVER_LRU_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_COVER_LRU_ENTRIES: usize = 64;
@@ -27,29 +33,196 @@ fn cover_entry_weight(image: &Option<GrayImageRef>) -> usize {
     }
 }
 
-/// Byte-bounded in-memory cover `GrayImageRef` cache backed by `weread`'s `FileCache`.
+/// Decode raw image bytes (WRG8, JPEG, WebP, PNG, or GIF) directly into an
+/// E-ink `GrayImageRef` bounded to `max_w x max_h` via `kindle-imaging`.
+///
+/// Always call this off the UI thread (e.g. inside `BackendWorker`'s blocking pool).
+pub fn decode_gray_image_off_thread(
+    bytes: &[u8],
+    max_w: u32,
+    max_h: u32,
+    generation: u64,
+) -> Option<GrayImageRef> {
+    if bytes.is_empty() || bytes.len() > MAX_COVER_FILE_BYTES || max_w == 0 || max_h == 0 {
+        return None;
+    }
+
+    // Fast path: pre-decoded WRG8 8bpp raw grayscale payload.
+    if let Some((w, h, pixels)) = decode_gray8_raw(bytes, (MAX_COVER_DIM, MAX_COVER_DIM)) {
+        if w <= max_w && h <= max_h {
+            return Some(GrayImageRef::new(
+                Arc::from(pixels),
+                w,
+                h,
+                generation,
+                SurfaceClass::PhotoRaw,
+            ));
+        }
+        return resize_and_wrap_gray(pixels, w, h, max_w, max_h, generation);
+    }
+
+    // Fast direct-luma decoders in kindle-imaging (avoids full RGB expansion).
+    const MAX_DECODE_DIM: usize = 8192;
+    const MAX_DECODE_BYTES: usize = 64 * 1024 * 1024;
+    let (raw_pixels, w, h) = if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        match decode_jpeg_direct_luma(bytes, MAX_DECODE_DIM, MAX_DECODE_DIM, MAX_DECODE_BYTES) {
+            Ok(Some((w, h, pixels))) => (pixels, w, h),
+            _ => decode_via_image_crate(bytes)?,
+        }
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        match decode_webp_direct_luma(bytes, MAX_DECODE_DIM, MAX_DECODE_DIM, MAX_DECODE_BYTES) {
+            Ok(Some((w, h, pixels))) => (pixels, w, h),
+            _ => decode_via_image_crate(bytes)?,
+        }
+    } else {
+        decode_via_image_crate(bytes)?
+    };
+
+    if w == 0 || h == 0 || w > 8192 || h > 8192 {
+        return None;
+    }
+
+    if w <= max_w && h <= max_h {
+        return Some(GrayImageRef::from_vec(
+            raw_pixels,
+            w,
+            h,
+            generation,
+            SurfaceClass::PhotoRaw,
+        ));
+    }
+
+    resize_and_wrap_gray(&raw_pixels, w, h, max_w, max_h, generation)
+}
+
+fn decode_via_image_crate(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    let dyn_img = image::load_from_memory(bytes).ok()?;
+    let luma = dyn_img.to_luma8();
+    let (w, h) = luma.dimensions();
+    Some((luma.into_raw(), w, h))
+}
+
+fn resize_and_wrap_gray(
+    pixels: &[u8],
+    src_w: u32,
+    src_h: u32,
+    max_w: u32,
+    max_h: u32,
+    generation: u64,
+) -> Option<GrayImageRef> {
+    let sw = u64::from(src_w.max(1));
+    let sh = u64::from(src_h.max(1));
+    let mw = u64::from(max_w);
+    let mh = u64::from(max_h);
+    let (out_w, out_h) = if sw * mh >= sh * mw {
+        let h = ((sh * mw + sw / 2) / sw).clamp(1, mh) as u32;
+        (max_w, h)
+    } else {
+        let w = ((sw * mh + sh / 2) / sh).clamp(1, mw) as u32;
+        (w, max_h)
+    };
+    let resized = resize_gray_triangle_q15(
+        pixels,
+        src_w,
+        src_h,
+        SourceRect::full(src_w, src_h),
+        out_w,
+        out_h,
+    )
+    .ok()?;
+    Some(GrayImageRef::from_vec(
+        resized,
+        out_w,
+        out_h,
+        generation,
+        SurfaceClass::PhotoRaw,
+    ))
+}
+
+/// Persist a downloaded cover as a pre-decoded `WRG8` thumbnail inside
+/// `FileCache` and return the display-ready `GrayImageRef` completely off the UI thread.
+pub fn prepare_and_cache_cover_off_thread(
+    cache_dir: &Path,
+    book_id: &str,
+    bytes: &[u8],
+    generation: u64,
+) -> Option<GrayImageRef> {
+    if bytes.is_empty() || bytes.len() > MAX_COVER_FILE_BYTES {
+        return None;
+    }
+    if let Ok(cache) = FileCache::open_deferred_maintenance(cache_dir, 64 * 1024 * 1024) {
+        let key = format!("cover-gray8:{book_id}");
+        if let Ok(path) = cache.put_cover_gray8(&key, bytes, COVER_TARGET_W, COVER_TARGET_H)
+            && let Ok(wrg8_bytes) = fs::read(&path)
+            && let Some(img) =
+                decode_gray_image_off_thread(&wrg8_bytes, COVER_TARGET_W, COVER_TARGET_H, generation)
+        {
+            return Some(img);
+        }
+    }
+    decode_gray_image_off_thread(bytes, COVER_TARGET_W, COVER_TARGET_H, generation)
+}
+
+/// Probe `FileCache` (or a local filesystem cover path) and decode the cover
+/// completely off the UI thread.
+pub fn load_cached_cover_off_thread(
+    cache_dir: &Path,
+    book_id: &str,
+    cover_url: &str,
+    generation: u64,
+) -> Option<GrayImageRef> {
+    if let Ok(cache) = FileCache::open_deferred_maintenance(cache_dir, 64 * 1024 * 1024) {
+        for key in [
+            format!("cover-gray8:{book_id}"),
+            format!("cover:{book_id}"),
+            cover_url.to_owned(),
+        ] {
+            if key.is_empty() {
+                continue;
+            }
+            if let Ok(Some(path)) = cache.get(&key)
+                && let Ok(meta) = fs::metadata(&path)
+                && meta.len() > 0
+                && (meta.len() as usize) <= MAX_COVER_FILE_BYTES
+                && let Ok(bytes) = fs::read(&path)
+                && let Some(img) = decode_gray_image_off_thread(
+                    &bytes,
+                    COVER_TARGET_W,
+                    COVER_TARGET_H,
+                    generation,
+                )
+            {
+                return Some(img);
+            }
+        }
+    }
+    if !cover_url.is_empty() && !cover_url.starts_with("http") {
+        let local_path = Path::new(cover_url);
+        if local_path.is_file()
+            && let Ok(meta) = fs::metadata(local_path)
+            && meta.len() > 0
+            && (meta.len() as usize) <= MAX_COVER_FILE_BYTES
+            && let Ok(bytes) = fs::read(local_path)
+        {
+            return decode_gray_image_off_thread(&bytes, COVER_TARGET_W, COVER_TARGET_H, generation);
+        }
+    }
+    None
+}
+
+/// Byte-bounded in-memory cover `GrayImageRef` cache owned by the UI thread.
+///
+/// Disk I/O, JPEG/PNG/WebP decoding, resizing, and `WRG8` encoding are executed
+/// off-thread by [`super::backend_worker::BackendWorker`] so the UI thread only
+/// performs O(1) memory inserts and lookups.
 pub struct CoverCache {
-    file_cache: Option<FileCache>,
     loaded: WeightedLru<String, Option<GrayImageRef>>,
-    next_generation: u64,
 }
 
 impl CoverCache {
-    pub fn open(data_dir: &Path) -> Self {
-        let cache_dir = data_dir.join("covers");
-        let file_cache = FileCache::open_deferred_maintenance(&cache_dir, 64 * 1024 * 1024).ok();
-        Self {
-            file_cache,
-            loaded: WeightedLru::new(DEFAULT_COVER_LRU_BYTES, Some(DEFAULT_COVER_LRU_ENTRIES)),
-            next_generation: 1,
-        }
-    }
-
     pub fn empty() -> Self {
         Self {
-            file_cache: None,
             loaded: WeightedLru::new(DEFAULT_COVER_LRU_BYTES, Some(DEFAULT_COVER_LRU_ENTRIES)),
-            next_generation: 1,
         }
     }
 
@@ -84,26 +257,8 @@ impl CoverCache {
         self.loaded.peek(&key).is_some()
     }
 
-    /// Ensure the cover for `(book_id, cover_url)` is decoded from disk if present
-    /// in `FileCache` or as a local file path, returning the cached `GrayImageRef`.
-    pub fn load_or_get(&mut self, book_id: &str, cover_url: &str) -> Option<GrayImageRef> {
-        let key = book_id.to_owned();
-        if let Some(existing) = self.loaded.get(&key) {
-            return existing.clone();
-        }
-        let decoded = self.try_load_from_disk(book_id, cover_url);
-        let weight = cover_entry_weight(&decoded);
-        let _ = self.loaded.insert(
-            key,
-            decoded.clone(),
-            weight,
-            OversizePolicy::RemoveExisting,
-        );
-        decoded
-    }
-
-    /// Insert an already-prepared cover `GrayImageRef` (useful for tests or
-    /// local imports).
+    /// Insert an already-prepared cover `GrayImageRef` received from the
+    /// background worker (O(1), zero decoding on the UI thread).
     pub fn insert(&mut self, book_id: impl Into<String>, image: GrayImageRef) {
         let val = Some(image);
         let weight = cover_entry_weight(&val);
@@ -112,96 +267,13 @@ impl CoverCache {
             .insert(book_id.into(), val, weight, OversizePolicy::RemoveExisting);
     }
 
-    /// Decode and cache raw image bytes fetched asynchronously from the network,
-    /// persisting a pre-decoded 8bpp thumbnail into `FileCache` when available.
-    pub fn store_downloaded_bytes(&mut self, book_id: &str, bytes: &[u8]) -> Option<GrayImageRef> {
-        if bytes.is_empty() || bytes.len() > MAX_COVER_FILE_BYTES {
-            return None;
-        }
-        if let Some(cache) = &self.file_cache {
-            let key = format!("cover-gray8:{book_id}");
-            if let Ok(path) = cache.put_cover_gray8(&key, bytes, 240, 340)
-                && let Some(img) = self.decode_cover_file(&path)
-            {
-                self.insert(book_id.to_owned(), img.clone());
-                return Some(img);
-            }
-        }
-        let decoded = self.decode_cover_bytes(bytes)?;
-        self.insert(book_id.to_owned(), decoded.clone());
-        Some(decoded)
-    }
-
-    fn try_load_from_disk(&mut self, book_id: &str, cover_url: &str) -> Option<GrayImageRef> {
-        let mut candidate_paths = Vec::new();
-        if let Some(cache) = &self.file_cache {
-            for key in [
-                format!("cover-gray8:{book_id}"),
-                format!("cover:{book_id}"),
-                cover_url.to_owned(),
-            ] {
-                if key.is_empty() {
-                    continue;
-                }
-                if let Ok(Some(path)) = cache.get(&key) {
-                    candidate_paths.push(path);
-                }
-            }
-        }
-        for path in candidate_paths {
-            if let Some(img) = self.decode_cover_file(&path) {
-                return Some(img);
-            }
-        }
-        if !cover_url.is_empty() && !cover_url.starts_with("http") {
-            let local_path = Path::new(cover_url);
-            if local_path.is_file() {
-                return self.decode_cover_file(local_path);
-            }
-        }
-        None
-    }
-
-    fn decode_cover_file(&mut self, path: &Path) -> Option<GrayImageRef> {
-        let meta = fs::metadata(path).ok()?;
-        if meta.len() == 0 || meta.len() as usize > MAX_COVER_FILE_BYTES {
-            return None;
-        }
-        let bytes = fs::read(path).ok()?;
-        self.decode_cover_bytes(&bytes)
-    }
-
-    fn decode_cover_bytes(&mut self, bytes: &[u8]) -> Option<GrayImageRef> {
-        if let Some((w, h, pixels)) = decode_gray8_raw(bytes, (MAX_COVER_DIM, MAX_COVER_DIM)) {
-            let generation = self.bump_generation();
-            return Some(GrayImageRef::new(
-                Arc::from(pixels),
-                w,
-                h,
-                generation,
-                SurfaceClass::PhotoRaw,
-            ));
-        }
-        let dyn_img = image::load_from_memory(bytes).ok()?;
-        let luma = dyn_img.to_luma8();
-        let (w, h) = luma.dimensions();
-        if w == 0 || h == 0 || w > MAX_COVER_DIM || h > MAX_COVER_DIM {
-            return None;
-        }
-        let generation = self.bump_generation();
-        Some(GrayImageRef::from_vec(
-            luma.into_raw(),
-            w,
-            h,
-            generation,
-            SurfaceClass::PhotoRaw,
-        ))
-    }
-
-    fn bump_generation(&mut self) -> u64 {
-        let generation = self.next_generation;
-        self.next_generation = self.next_generation.saturating_add(1);
-        generation
+    /// Record a negative lookup result so absent covers are not re-probed every frame.
+    pub fn mark_missing(&mut self, book_id: impl Into<String>) {
+        let val: Option<GrayImageRef> = None;
+        let weight = cover_entry_weight(&val);
+        let _ = self
+            .loaded
+            .insert(book_id.into(), val, weight, OversizePolicy::RemoveExisting);
     }
 }
 
