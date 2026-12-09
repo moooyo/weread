@@ -398,89 +398,18 @@ fn run_bench_with_backend<B: DisplayBackend>(
 }
 
 #[cfg(target_os = "linux")]
-fn rasterize_saved_strokes(
-    surface: &mut kindle_eink_ui::PhysicalSurface<'_>,
-    strokes: &[kindle_eink_ui::StylusStroke],
-    damage_rects: &[kindle_hw::refresh::PhysicalRect],
-) -> Option<kindle_hw::refresh::PhysicalRect> {
-    use kindle_eink_ui::align_rect_4px;
-    use kindle_hw::refresh::PhysicalRect;
-
-    if strokes.is_empty() || damage_rects.is_empty() {
-        return None;
-    }
-    let w = surface.width();
-    let h = surface.height();
-    let mut union: Option<PhysicalRect> = None;
-
-    for stroke in strokes {
-        let Some(bounds) = stroke.bounds() else {
-            continue;
-        };
-        let hits = damage_rects.iter().any(|r| {
-            let ax1 = i64::from(bounds.x) + i64::from(bounds.width);
-            let ay1 = i64::from(bounds.y) + i64::from(bounds.height);
-            let bx1 = i64::from(r.x) + i64::from(r.width);
-            let by1 = i64::from(r.y) + i64::from(r.height);
-            i64::from(bounds.x) < bx1
-                && i64::from(r.x) < ax1
-                && i64::from(bounds.y) < by1
-                && i64::from(r.y) < ay1
-        });
-        if !hits {
-            continue;
-        }
-        let min_d = f32::from(stroke.min_width_q2) * 0.25;
-        let max_d = f32::from(stroke.max_width_q2).max(f32::from(stroke.min_width_q2)) * 0.25;
-        let luma = stroke.ink_luma;
-        for pair in stroke.points.windows(2) {
-            let (p0, p1) = (pair[0], pair[1]);
-            let dx = (p1.x - p0.x) as f32;
-            let dy = (p1.y - p0.y) as f32;
-            let steps = dx.hypot(dy).ceil().max(1.0) as i32;
-            let t_p = if stroke.max_pressure == 0 {
-                0.5
-            } else {
-                (f32::from(p1.pressure) / f32::from(stroke.max_pressure)).clamp(0.0, 1.0)
-            };
-            let radius = (((min_d + (max_d - min_d) * t_p) * 0.5).ceil() as i32).max(1);
-            for s in 0..=steps {
-                let frac = (s as f32) / (steps as f32);
-                let cx = p0.x + (dx * frac).round() as i32;
-                let cy = p0.y + (dy * frac).round() as i32;
-                for oy in -radius..=radius {
-                    for ox in -radius..=radius {
-                        if ox * ox + oy * oy <= radius * radius {
-                            surface.put_luma(cx + ox, cy + oy, luma);
-                        }
-                    }
-                }
-            }
-        }
-        let aligned = align_rect_4px(bounds, w, h);
-        if aligned.width > 0 && aligned.height > 0 {
-            union = Some(match union {
-                Some(prev) => prev.union(aligned),
-                None => aligned,
-            });
-        }
-    }
-    union
-}
-
-#[cfg(target_os = "linux")]
 fn run_kindle_mode(t0: Instant, args: &CliArgs, config: EinkAppConfig) -> Result<()> {
-    use std::sync::Arc;
     use std::time::Duration;
 
     use kindle_book_kit::AnnotationPageKey;
-    use kindle_eink_ui::{
-        DamageRegion, EventLoopCore, FrontlightControl, InkFastPathConfig, KindleRunConfig,
-        SurfaceClass, SysfsFrontlightBackend, open_hardware_with_supervisor,
-        run_kindle_event_loop_with_stylus,
+    use kindle_eink_ui::app_runner::{
+        discover_hardware_frontlight, resolve_frontlight_capabilities,
     };
-    use kindle_hw::frontlight::LightCapabilities;
-    use kindle_hw::refresh::RefreshWaveform;
+    use kindle_eink_ui::stylus::replay_saved_strokes;
+    use kindle_eink_ui::{
+        EventLoopCore, FrontlightControl, InkFastPathConfig, KindleRunConfig,
+        open_hardware_with_supervisor, run_kindle_event_loop_with_stylus,
+    };
 
     let run_cfg = KindleRunConfig::default();
     let mut hw =
@@ -502,14 +431,9 @@ fn run_kindle_mode(t0: Instant, args: &CliArgs, config: EinkAppConfig) -> Result
         return run_bench_with_backend(t0, "kindle", &args.screen, rt, bench_path);
     }
 
-    let frontlight_ctrl = match SysfsFrontlightBackend::discover() {
-        Some(sysfs_backend) => {
-            let caps = sysfs_backend.capabilities();
-            FrontlightControl::with_worker(caps, Arc::new(sysfs_backend))
-                .unwrap_or_else(|_| FrontlightControl::new(caps))
-        }
-        None => FrontlightControl::new(LightCapabilities::from_profile(detected_profile.id())),
-    };
+    let frontlight_ctrl = discover_hardware_frontlight(detected_profile).unwrap_or_else(|| {
+        FrontlightControl::new(resolve_frontlight_capabilities(detected_profile))
+    });
 
     let mut last_ink_key: Option<AnnotationPageKey> = None;
 
@@ -550,18 +474,12 @@ fn run_kindle_mode(t0: Instant, args: &CliArgs, config: EinkAppConfig) -> Result
                 let damage_rects = plan.active_rects();
                 let saved_strokes = runtime.app().reader.ink_store.strokes(key).to_vec();
                 if !saved_strokes.is_empty() {
-                    let saved_rect = {
+                    let paper_luma = runtime.theme().palette.paper.luma();
+                    let saved_region = {
                         let mut surface = runtime.backend_mut().surface_mut();
-                        rasterize_saved_strokes(&mut surface, &saved_strokes, damage_rects)
+                        replay_saved_strokes(&mut surface, &saved_strokes, paper_luma)
                     };
-                    if let Some(rect) = saved_rect {
-                        let region = DamageRegion {
-                            rect,
-                            class: SurfaceClass::UiGray,
-                            waveform: RefreshWaveform::Gl16,
-                            flashing: false,
-                            animation: None,
-                        };
+                    if let Some(region) = saved_region {
                         runtime.backend_mut().present_direct_region(&region)?;
                     }
                 }

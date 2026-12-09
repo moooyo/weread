@@ -12,17 +12,17 @@ pub mod screens;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use anyhow::Result;
 use chrono::Utc;
 use kindle_book_kit::{FontChoice, PageTurnOutcome, PrelayoutPriority, ReaderGestureAction};
+use kindle_eink_ui::app_runner::{load_shared_pinyin_dictionary, resolve_frontlight_capabilities};
 use kindle_eink_ui::{
     AdmissionPolicy, AppContext, AppProxy, EinkApp, FontFamily, FrontlightControl, Gesture,
     GrayImageRef, KeyboardAction, KeyboardOutcome, RefreshIntent, TextInputState, ThemeMetrics, Ui,
 };
-use kindle_hw::frontlight::LightCapabilities;
 use kindle_hw::profile::DeviceProfile;
 use kindle_hw::refresh::SwipeDirection;
 use kindle_hw::refresh_policy::{RefreshPolicyConfig, RefreshPreset};
@@ -427,7 +427,7 @@ impl WereadEinkApp {
         preferences::sync_startup_dark_mode_hint(&config.data_dir, preferences.dark_mode);
 
         let theme = ThemeMetrics::for_profile(config.profile, preferences.dark_mode);
-        let caps = LightCapabilities::from_profile(config.profile.id());
+        let caps = resolve_frontlight_capabilities(config.profile);
         let mut frontlight = FrontlightControl::new(caps);
         if caps.brightness {
             frontlight.set_brightness(10);
@@ -559,7 +559,8 @@ impl WereadEinkApp {
     }
 
     pub fn dictionary(&self) -> &'static Dictionary {
-        Dictionary::shared_global(Some(&self.data_dir))
+        static SHARED_DICT: OnceLock<Dictionary> = OnceLock::new();
+        SHARED_DICT.get_or_init(|| load_shared_pinyin_dictionary(Some(&self.data_dir)))
     }
 
     pub fn refresh_policy_config(&self) -> RefreshPolicyConfig {
