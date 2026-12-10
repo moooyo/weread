@@ -2,11 +2,16 @@
 //! Auth/QR Login, Auxiliary (Notes / Statistics / Settings & Local Import), and
 //! Sleep Cover, localized via `crate::i18n`.
 
+use kindle_app_shell::{
+    QrActionButton, QrActionCardModel, ShellHeader, ShellNavTab, SleepCoverModel,
+    render_qr_action_card, render_shell_bottom_nav, render_shell_frame, render_sleep_cover,
+    render_toast_overlay as render_shell_toast_overlay,
+};
 use kindle_eink_ui::{
     Align, BoxStyle, Edges, GrayImageRef, IconId, ImageFit, Justify, LayoutStyle, PopoverItem,
-    PressStyle, Size, TextAlign, TextStyle, ThemeMetrics, Ui, action_button, bottom_nav,
-    cover_card, empty_state, filter_chip, page_bar, page_header, popover_menu, sleep_screen,
-    tab_strip, text_input, toast, toggle_row, touch_keyboard,
+    PressStyle, Size, TextAlign, TextStyle, ThemeMetrics, Ui, action_button, cover_card,
+    empty_state, filter_chip, page_bar, page_header, popover_menu, tab_strip, text_input,
+    toggle_row, touch_keyboard,
 };
 
 use crate::i18n;
@@ -43,28 +48,29 @@ fn render_bottom_nav(ui: &mut Ui<'_, Action>, active: NavTab) {
     let lbl_store = i18n::text("store");
     let lbl_notes = i18n::text("notes");
     let lbl_profile = i18n::text("settings");
-    bottom_nav(
-        ui,
-        &[
-            (IconId::Book, lbl_lib.as_str(), Action::SelectNavTab(NavTab::Library)),
-            (
-                IconId::Search,
-                lbl_store.as_str(),
-                Action::SelectNavTab(NavTab::Bookstore),
-            ),
-            (
-                IconId::Bookmark,
-                lbl_notes.as_str(),
-                Action::SelectNavTab(NavTab::Notes),
-            ),
-            (
-                IconId::Settings,
-                lbl_profile.as_str(),
-                Action::SelectNavTab(NavTab::Profile),
-            ),
-        ],
-        idx,
-    );
+    let tabs = [
+        ShellNavTab {
+            icon: IconId::Book,
+            label: lbl_lib.as_str(),
+            action: Action::SelectNavTab(NavTab::Library),
+        },
+        ShellNavTab {
+            icon: IconId::Search,
+            label: lbl_store.as_str(),
+            action: Action::SelectNavTab(NavTab::Bookstore),
+        },
+        ShellNavTab {
+            icon: IconId::Bookmark,
+            label: lbl_notes.as_str(),
+            action: Action::SelectNavTab(NavTab::Notes),
+        },
+        ShellNavTab {
+            icon: IconId::Settings,
+            label: lbl_profile.as_str(),
+            action: Action::SelectNavTab(NavTab::Profile),
+        },
+    ];
+    render_shell_bottom_nav(ui, &tabs, idx);
 }
 
 /// 1. Library / Bookshelf screen (KSC 4-col / KPW6 3-col cover grid).
@@ -733,15 +739,6 @@ pub fn render_detail_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
 /// 4. Auth / QR Login screen using real `LoginFlow`, 4-digit OTP keypad, and
 /// `render_qr_image_gray8`.
 pub fn render_auth_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
-    let t = *ui.theme();
-    let compact_landscape = !t.scribe && t.landscape;
-    let qr_box_side = if t.scribe {
-        if t.landscape { 260 } else { 340 }
-    } else if t.landscape {
-        180
-    } else {
-        250
-    };
     let title = i18n::text("login_title");
     let scan_lbl = if app.auth_need_otp {
         i18n::text("login_code_hint")
@@ -753,122 +750,71 @@ pub fn render_auth_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
     let submit_lbl = i18n::text("login_submit");
     let logout_lbl = i18n::text("logout");
 
-    ui.zstack(LayoutStyle::fill(), |ui| {
-        ui.panel(LayoutStyle::fill(), BoxStyle::solid(t.palette.paper), |ui| {
-            page_header(
-                ui,
-                &title,
-                Some((IconId::Back, Action::BackToLibrary)),
-                Some((IconId::Refresh, Action::RefreshQrCode)),
-            );
-
-            ui.vstack(
-                LayoutStyle::fill()
-                    .with_padding(if compact_landscape {
-                        Edges::vh(t.gap_sm, t.margin)
-                    } else {
-                        Edges::all(t.margin)
-                    })
-                    .with_align(Align::Center)
-                    .with_justify(Justify::Center)
-                    .with_gap(if compact_landscape { t.gap_sm } else { t.gap_md }),
-                |ui| {
-                    ui.text(
-                        &scan_lbl,
-                        TextStyle::new(t.heading_size, t.palette.ink)
-                            .with_bold(true)
-                            .with_align(TextAlign::Center),
-                    );
-
-                    if app.auth_need_otp {
-                        render_otp_entry_widget(ui, app);
-                    } else {
-                        ui.panel(
-                            LayoutStyle::fixed(qr_box_side, qr_box_side)
-                                .with_padding(Edges::all(t.gap_sm))
-                                .with_align(Align::Center)
-                                .with_justify(Justify::Center),
-                            BoxStyle::bordered(
-                                Some(kindle_eink_ui::Gray::WHITE),
-                                t.palette.ink,
-                                t.popup_border,
-                            ),
-                            |ui| {
-                                if let Some(qr) = app.auth_qr_image.clone() {
-                                    ui.image(qr, ImageFit::Contain, LayoutStyle::fill());
-                                } else {
-                                    ui.icon(IconId::Lock, 64, t.palette.muted, false);
-                                }
-                            },
-                        );
-                    }
-
-                    ui.text_with_layout(
-                        &app.auth_status,
-                        TextStyle::new(t.body_size, t.palette.secondary)
-                            .with_align(TextAlign::Center)
-                            .with_max_lines(2),
-                        LayoutStyle::fill_width(),
-                    );
-
-                    if !app.account_label.is_empty() {
-                        ui.text(
-                            &app.account_label,
-                            TextStyle::new(t.caption_size, t.palette.muted)
-                                .with_align(TextAlign::Center),
-                        );
-                    }
-
-                    ui.hstack(
-                        LayoutStyle::default()
-                            .with_align(Align::Center)
-                            .with_gap(t.gap_md),
-                        |ui| {
-                            if app.auth_need_otp {
-                                action_button(
-                                    ui,
-                                    &submit_lbl,
-                                    Some(IconId::Check),
-                                    true,
-                                    app.auth_otp_digits.len() == 4 && !app.auth_otp_submitting,
-                                    Some(Action::AuthOtpSubmit),
-                                );
-                            }
-                            action_button(
-                                ui,
-                                &refresh_lbl,
-                                Some(IconId::Refresh),
-                                false,
-                                true,
-                                Some(Action::RefreshQrCode),
-                            );
-                            if app.backend.is_authenticated() {
-                                action_button(
-                                    ui,
-                                    &logout_lbl,
-                                    Some(IconId::Close),
-                                    false,
-                                    true,
-                                    Some(Action::SignOut),
-                                );
-                            } else {
-                                action_button(
-                                    ui,
-                                    &demo_lbl,
-                                    Some(IconId::Book),
-                                    !app.auth_need_otp,
-                                    true,
-                                    Some(Action::EnableOfflineDemo),
-                                );
-                            }
-                        },
-                    );
-                },
-            );
+    let mut buttons = Vec::with_capacity(3);
+    if app.auth_need_otp {
+        buttons.push(QrActionButton {
+            label: submit_lbl.as_str(),
+            icon: Some(IconId::Check),
+            primary: true,
+            enabled: app.auth_otp_digits.len() == 4 && !app.auth_otp_submitting,
+            action: Some(Action::AuthOtpSubmit),
         });
-
-        render_toast_overlay(ui, app.toast.as_deref());
+    }
+    buttons.push(QrActionButton {
+        label: refresh_lbl.as_str(),
+        icon: Some(IconId::Refresh),
+        primary: false,
+        enabled: true,
+        action: Some(Action::RefreshQrCode),
     });
+    if app.backend.is_authenticated() {
+        buttons.push(QrActionButton {
+            label: logout_lbl.as_str(),
+            icon: Some(IconId::Close),
+            primary: false,
+            enabled: true,
+            action: Some(Action::SignOut),
+        });
+    } else {
+        buttons.push(QrActionButton {
+            label: demo_lbl.as_str(),
+            icon: Some(IconId::Book),
+            primary: !app.auth_need_otp,
+            enabled: true,
+            action: Some(Action::EnableOfflineDemo),
+        });
+    }
+
+    render_shell_frame(
+        ui,
+        Some(ShellHeader {
+            title: title.as_str(),
+            left: Some((IconId::Back, Action::BackToLibrary)),
+            right: Some((IconId::Refresh, Action::RefreshQrCode)),
+        }),
+        None,
+        None,
+        app.toast.as_deref(),
+        |ui| {
+            let model = QrActionCardModel {
+                heading: scan_lbl.as_str(),
+                qr_image: app.auth_qr_image.clone(),
+                placeholder_icon: IconId::Lock,
+                status: app.auth_status.as_str(),
+                substatus: (!app.account_label.is_empty()).then_some(app.account_label.as_str()),
+                compact_inline: false,
+                buttons: &buttons,
+            };
+            if app.auth_need_otp {
+                let mut otp_slot = |ui: &mut Ui<'_, Action>| {
+                    render_otp_entry_widget(ui, app);
+                };
+                render_qr_action_card(ui, model, Some(&mut otp_slot));
+            } else {
+                render_qr_action_card(ui, model, None);
+            }
+        },
+    );
 }
 
 fn render_otp_entry_widget(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
@@ -1514,23 +1460,18 @@ pub fn render_sleep_cover_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
             )
         };
 
-    sleep_screen(ui, &title, Some(&subtitle), cover);
+    render_sleep_cover(
+        ui,
+        SleepCoverModel {
+            title: &title,
+            subtitle: Some(&subtitle),
+            cover,
+        },
+    );
 }
 
 fn render_toast_overlay(ui: &mut Ui<'_, Action>, msg: Option<&str>) {
-    let Some(message) = msg else {
-        return;
-    };
-    let t = *ui.theme();
-    ui.vstack(
-        LayoutStyle::fill()
-            .with_align(Align::Center)
-            .with_justify(Justify::End)
-            .with_padding(Edges::new(0, 0, t.bottom_nav_height + 24, 0)),
-        |ui| {
-            toast(ui, message);
-        },
-    );
+    render_shell_toast_overlay(ui, msg, true);
 }
 
 fn clamp_chip_label(text: &str, max_chars: usize) -> String {

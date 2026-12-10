@@ -27,6 +27,7 @@ chrono = { version = "0.4", features = ["serde"] }
 flate2 = "1"
 hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+kindle-app-shell = { path = "third_party/kindle-dev-kit/crates/kindle-app-shell" }
 kindle-bench = { path = "third_party/kindle-dev-kit/crates/kindle-bench" }
 kindle-book-kit = { path = "third_party/kindle-dev-kit/crates/kindle-book-kit" }
 kindle-diag = { path = "third_party/kindle-dev-kit/crates/kindle-diag", features = ["log-bridge"] }
