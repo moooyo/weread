@@ -3,15 +3,16 @@
 //! Sleep Cover, localized via `crate::i18n`.
 
 use kindle_app_shell::{
-    QrActionButton, QrActionCardModel, ShellHeader, ShellNavTab, SleepCoverModel,
-    render_qr_action_card, render_shell_bottom_nav, render_shell_frame, render_sleep_cover,
-    render_toast_overlay as render_shell_toast_overlay,
+    PopoverOverlayModel, QrActionButton, QrActionCardModel, SettingsRow, SettingsSection,
+    ShelfCardItem, ShellHeader, ShellNavTab, SleepCoverModel, clamp_chip_label,
+    render_cover_grid, render_popover_overlay, render_qr_action_card, render_settings_sections,
+    render_shell_bottom_nav, render_shell_frame, render_sleep_cover,
+    render_toast_overlay as render_shell_toast_overlay, shelf_grid_dims,
 };
 use kindle_eink_ui::{
     Align, BoxStyle, Edges, GrayImageRef, IconId, ImageFit, Justify, LayoutStyle, PopoverItem,
-    PressStyle, Size, TextAlign, TextStyle, ThemeMetrics, Ui, action_button, cover_card,
-    empty_state, filter_chip, page_bar, page_header, popover_menu, tab_strip, text_input,
-    toggle_row, touch_keyboard,
+    PressStyle, Size, TextAlign, TextStyle, ThemeMetrics, Ui, action_button, empty_state,
+    filter_chip, page_bar, page_header, tab_strip, text_input, touch_keyboard,
 };
 
 use crate::i18n;
@@ -21,13 +22,7 @@ use super::{Action, AuxTab, LibraryFilter, LibrarySort, NavTab, WereadEinkApp};
 /// Responsive `(columns, rows_per_page)` for the Library cover grid across
 /// portrait and landscape orientations on KSC and KPW6.
 pub const fn library_grid_dims(t: &ThemeMetrics) -> (u16, usize) {
-    if t.landscape {
-        (4, 1)
-    } else if t.scribe {
-        (4, 2)
-    } else {
-        (3, 2)
-    }
+    shelf_grid_dims(t)
 }
 
 /// Number of books shown per Library page for `t`.
@@ -154,29 +149,23 @@ pub fn render_library_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                             Some((cta_label.as_str(), Action::SelectNavTab(NavTab::Bookstore))),
                         );
                     } else {
-                        ui.grid(
-                            cols,
-                            LayoutStyle::fill_width().with_gap(t.gap_md),
-                            |ui| {
-                                for book in &filtered[start..end] {
-                                    let cover = app.covers.get_loaded(&book.id);
-                                    let progress = format_book_progress(book.progress, book.finished);
-                                    let author = if book.author.is_empty() {
-                                        None
-                                    } else {
-                                        Some(book.author.as_str())
-                                    };
-                                    cover_card(
-                                        ui,
-                                        &book.title,
-                                        author,
-                                        cover,
-                                        Some(&progress),
-                                        Action::OpenBookDetail(book.id.clone()),
-                                    );
-                                }
-                            },
-                        );
+                        let visible = &filtered[start..end];
+                        let progresses: Vec<String> = visible
+                            .iter()
+                            .map(|book| format_book_progress(book.progress, book.finished))
+                            .collect();
+                        let cards: Vec<ShelfCardItem<'_, Action>> = visible
+                            .iter()
+                            .zip(progresses.iter())
+                            .map(|(book, progress)| ShelfCardItem {
+                                title: &book.title,
+                                subtitle: (!book.author.is_empty()).then_some(book.author.as_str()),
+                                meta: Some(progress.as_str()),
+                                cover: app.covers.get_loaded(&book.id),
+                                action: Action::OpenBookDetail(book.id.clone()),
+                            })
+                            .collect();
+                        render_cover_grid(ui, cols, &cards);
                     }
                 },
             );
@@ -201,37 +190,25 @@ pub fn render_library_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
             let s_sync = i18n::text("sync");
             let s_auth = i18n::text("login_title");
             let s_sleep = i18n::text("sleep_cover_preview");
-
-            ui.modal_barrier(
-                LayoutStyle::fill()
-                    .with_padding(Edges::new(t.header_height + 6, t.margin, 0, t.margin))
-                    .with_align(Align::Start),
-                BoxStyle::default(),
-                Some(Action::ToggleSortPopover),
-                |ui| {
-                    popover_menu(
-                        ui,
-                        Some(&pop_title),
-                        &[
-                            PopoverItem::new(
-                                &s_recent,
-                                Action::SetLibrarySort(LibrarySort::Recent),
-                            )
-                            .with_checked(app.library_sort == LibrarySort::Recent),
-                            PopoverItem::new(&s_title, Action::SetLibrarySort(LibrarySort::Title))
-                                .with_checked(app.library_sort == LibrarySort::Title),
-                            PopoverItem::new(
-                                &s_progress,
-                                Action::SetLibrarySort(LibrarySort::Progress),
-                            )
-                            .with_checked(app.library_sort == LibrarySort::Progress),
-                            PopoverItem::new(&s_sync, Action::SyncBookshelf)
-                                .with_icon(IconId::Refresh),
-                            PopoverItem::new(&s_auth, Action::OpenAuth).with_icon(IconId::Lock),
-                            PopoverItem::new(&s_sleep, Action::EnterSleepCover)
-                                .with_icon(IconId::Power),
-                        ],
-                    );
+            let items = [
+                PopoverItem::new(&s_recent, Action::SetLibrarySort(LibrarySort::Recent))
+                    .with_checked(app.library_sort == LibrarySort::Recent),
+                PopoverItem::new(&s_title, Action::SetLibrarySort(LibrarySort::Title))
+                    .with_checked(app.library_sort == LibrarySort::Title),
+                PopoverItem::new(&s_progress, Action::SetLibrarySort(LibrarySort::Progress))
+                    .with_checked(app.library_sort == LibrarySort::Progress),
+                PopoverItem::new(&s_sync, Action::SyncBookshelf).with_icon(IconId::Refresh),
+                PopoverItem::new(&s_auth, Action::OpenAuth).with_icon(IconId::Lock),
+                PopoverItem::new(&s_sleep, Action::EnterSleepCover).with_icon(IconId::Power),
+            ];
+            render_popover_overlay(
+                ui,
+                PopoverOverlayModel {
+                    title: Some(&pop_title),
+                    items: &items,
+                    on_dismiss: Action::ToggleSortPopover,
+                    anchor_top: Some(t.header_height + 6),
+                    anchor_right: Some(t.margin),
                 },
             );
         }
@@ -1326,33 +1303,38 @@ fn render_settings_tab(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                 },
             );
 
-            toggle_row(
+            let setting_rows = [
+                SettingsRow::Toggle {
+                    label: &dark_lbl,
+                    description: (!compact_landscape).then_some(dark_hint.as_str()),
+                    checked: app.preferences.dark_mode,
+                    on_toggle: Action::ToggleDarkMode,
+                },
+                SettingsRow::Toggle {
+                    label: &sleep_lbl,
+                    description: (!compact_landscape).then_some(sleep_hint.as_str()),
+                    checked: app.preferences.sleep_cover,
+                    on_toggle: Action::TogglePreference("sleep_cover"),
+                },
+                SettingsRow::Toggle {
+                    label: &flash_lbl,
+                    description: (!compact_landscape).then_some(flash_hint.as_str()),
+                    checked: app.preferences.flash_on_navigation,
+                    on_toggle: Action::TogglePreference("flash_on_navigation"),
+                },
+                SettingsRow::Toggle {
+                    label: &awake_lbl,
+                    description: (!compact_landscape).then_some(awake_hint.as_str()),
+                    checked: app.preferences.keep_awake,
+                    on_toggle: Action::TogglePreference("keep_awake"),
+                },
+            ];
+            render_settings_sections(
                 ui,
-                &dark_lbl,
-                (!compact_landscape).then_some(dark_hint.as_str()),
-                app.preferences.dark_mode,
-                Action::ToggleDarkMode,
-            );
-            toggle_row(
-                ui,
-                &sleep_lbl,
-                (!compact_landscape).then_some(sleep_hint.as_str()),
-                app.preferences.sleep_cover,
-                Action::TogglePreference("sleep_cover"),
-            );
-            toggle_row(
-                ui,
-                &flash_lbl,
-                (!compact_landscape).then_some(flash_hint.as_str()),
-                app.preferences.flash_on_navigation,
-                Action::TogglePreference("flash_on_navigation"),
-            );
-            toggle_row(
-                ui,
-                &awake_lbl,
-                (!compact_landscape).then_some(awake_hint.as_str()),
-                app.preferences.keep_awake,
-                Action::TogglePreference("keep_awake"),
+                &[SettingsSection {
+                    title: None,
+                    rows: &setting_rows,
+                }],
             );
 
             // Local EPUB / TXT import controls.
@@ -1472,16 +1454,6 @@ pub fn render_sleep_cover_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
 
 fn render_toast_overlay(ui: &mut Ui<'_, Action>, msg: Option<&str>) {
     render_shell_toast_overlay(ui, msg, true);
-}
-
-fn clamp_chip_label(text: &str, max_chars: usize) -> String {
-    let mut chars = text.chars();
-    let kept: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{kept}…")
-    } else {
-        kept
-    }
 }
 
 fn recent_query_chip(ui: &mut Ui<'_, Action>, label: &str, on_tap: Action) {
