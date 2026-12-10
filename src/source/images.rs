@@ -965,20 +965,22 @@ fn image_asset(bytes: Vec<u8>, source_names: Vec<String>) -> Result<Option<Image
     let Some((extension, media_type)) = format else {
         return Ok(None);
     };
-    let mut reader = image::ImageReader::new(Cursor::new(&bytes))
-        .with_guessed_format()
-        .map_err(|_| SourceError::InvalidResponse("image_format"))?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_EDGE);
-    limits.max_image_height = Some(MAX_IMAGE_EDGE);
-    limits.max_alloc = Some(64 * 1024 * 1024);
-    reader.limits(limits);
-    // This network stage inspects headers only. Full decoding and grayscale work
-    // run once in book_assets::prepare_downloaded on a blocking worker.
-    let (width, height) = reader.into_dimensions().map_err(|error| match error {
-        image::ImageError::Limits(_) => SourceError::ResponseTooLarge,
-        _ => SourceError::InvalidResponse("image_header"),
-    })?;
+    let limits = kindle_imaging::integrity::IntegrityLimits {
+        max_encoded_bytes: bytes.len().max(1),
+        max_source_pixels: MAX_IMAGE_PIXELS,
+        max_decode_allocation: 64 * 1024 * 1024,
+        ..Default::default()
+    };
+    // This network stage inspects headers only via zero-dependency `kindle-imaging`.
+    let info = kindle_imaging::integrity::inspect_image_container(&bytes, limits).map_err(
+        |error| match error.kind {
+            kindle_imaging::integrity::IntegrityErrorKind::ResourceLimit => {
+                SourceError::ResponseTooLarge
+            }
+            _ => SourceError::InvalidResponse("image_header"),
+        },
+    )?;
+    let (width, height) = (info.width, info.height);
     if width == 0
         || height == 0
         || width > MAX_IMAGE_EDGE

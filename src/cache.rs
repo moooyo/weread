@@ -3,14 +3,13 @@
 //! rename writes, and bounded LRU eviction).
 
 use std::fs;
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
-use image::Limits;
+use anyhow::{Context, Result, bail, ensure};
 use kindle_hw::disk_cache::{DiskCache, DiskCacheConfig, MaintenanceRequest};
 use kindle_imaging::{
-    SourceRect, decode_jpeg_direct_luma, decode_webp_direct_luma, resize_gray_triangle_q15,
+    ImageAdmissionLimits, SourceRect, decode_jpeg_direct_luma, decode_png_any_luma_with_cancel,
+    decode_webp_direct_luma, resize_gray_triangle_q15,
 };
 use sha2::{Digest, Sha256};
 
@@ -20,11 +19,42 @@ const MAX_COVER_INPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_COVER_DECODE_DIM: u32 = 4096;
 const MAX_COVER_DECODE_ALLOC: u64 = 24 * 1024 * 1024;
 
+/// Owned 8-bit grayscale frame produced without pulling in the `image` crate.
+pub(crate) struct GrayFrame {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+}
+
+impl GrayFrame {
+    pub(crate) fn from_raw(width: u32, height: u32, pixels: Vec<u8>) -> Option<Self> {
+        let expected = (width as usize).checked_mul(height as usize)?;
+        (pixels.len() == expected).then_some(Self {
+            width,
+            height,
+            pixels,
+        })
+    }
+
+    pub(crate) const fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn as_raw(&self) -> &Vec<u8> {
+        &self.pixels
+    }
+
+    pub(crate) fn into_raw(self) -> Vec<u8> {
+        self.pixels
+    }
+}
+
 /// A checked raw 8bpp grayscale thumbnail (`WRG8` header + row-major L8 pixels),
 /// prepared without cache access for zero-decompression shelf loading.
 pub struct PreparedGray8 {
     encoded: Vec<u8>,
-    grayscale: image::GrayImage,
+    grayscale: GrayFrame,
 }
 
 impl std::fmt::Debug for PreparedGray8 {
@@ -38,7 +68,7 @@ impl std::fmt::Debug for PreparedGray8 {
 }
 
 impl PreparedGray8 {
-    pub(crate) fn into_gray(self) -> image::GrayImage {
+    pub(crate) fn into_gray(self) -> GrayFrame {
         self.grayscale
     }
 }
@@ -125,19 +155,22 @@ fn decode_to_gray8_bounded(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
         return Ok((w, h, pixels));
     }
 
-    // Bounded fallback for PNG / GIF / BMP via `image::ImageReader` with explicit Limits.
-    let mut reader = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .context("identify cover image format")?;
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_COVER_DECODE_DIM);
-    limits.max_image_height = Some(MAX_COVER_DECODE_DIM);
-    limits.max_alloc = Some(MAX_COVER_DECODE_ALLOC);
-    reader.limits(limits);
-    let decoded = reader.decode().context("decode cover image")?.into_luma8();
-    let (w, h) = decoded.dimensions();
-    ensure!(w > 0 && h > 0, "cover image has zero dimensions");
-    Ok((w, h, decoded.into_raw()))
+    // Fast path 3: direct/expanded PNG-to-Gray8 via `kindle-imaging` (`png-luma`).
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let limits = ImageAdmissionLimits {
+            max_encoded_bytes: MAX_COVER_INPUT_BYTES,
+            max_width: MAX_COVER_DECODE_DIM,
+            max_height: MAX_COVER_DECODE_DIM,
+            max_pixels: MAX_COVER_DECODE_ALLOC,
+            max_decoded_bytes: MAX_COVER_DECODE_ALLOC as usize,
+        };
+        let (w, h, pixels) = decode_png_any_luma_with_cancel(bytes, limits, None, || false)
+            .context("decode PNG cover image")?;
+        ensure!(w > 0 && h > 0, "cover image has zero dimensions");
+        return Ok((w, h, pixels));
+    }
+
+    bail!("unsupported cover image format")
 }
 
 fn cache_filename(key: &str) -> String {
@@ -198,7 +231,7 @@ impl FileCache {
             .context("resize cover thumbnail")?
         };
         let encoded = encode_wrg8(out_w, out_h, &final_pixels);
-        let grayscale = image::GrayImage::from_raw(out_w, out_h, final_pixels)
+        let grayscale = GrayFrame::from_raw(out_w, out_h, final_pixels)
             .context("construct cover grayscale image")?;
         Ok(PreparedGray8 { encoded, grayscale })
     }

@@ -14,7 +14,8 @@ use kindle_imaging::decode_scheduler::{
     check_decode_cancelled, decode_permit, with_background_decode,
 };
 use kindle_imaging::{
-    SourceRect, decode_jpeg_direct_luma, decode_webp_direct_luma, resize_gray_triangle_q15,
+    ImageAdmissionLimits, SourceRect, decode_jpeg_direct_luma, decode_png_any_luma_with_cancel,
+    decode_webp_direct_luma, resize_gray_triangle_q15,
 };
 use qrcode::{Color, QrCode};
 
@@ -73,17 +74,29 @@ pub fn decode_gray_image_off_thread(
     const MAX_DECODE_DIM: usize = 8192;
     const MAX_DECODE_BYTES: usize = 64 * 1024 * 1024;
     let (raw_pixels, w, h) = if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
-        match decode_jpeg_direct_luma(bytes, MAX_DECODE_DIM, MAX_DECODE_DIM, MAX_DECODE_BYTES) {
-            Ok(Some((w, h, pixels))) => (pixels, w, h),
-            _ => decode_via_image_crate(bytes)?,
-        }
+        let (w, h, pixels) =
+            decode_jpeg_direct_luma(bytes, MAX_DECODE_DIM, MAX_DECODE_DIM, MAX_DECODE_BYTES)
+                .ok()??;
+        (pixels, w, h)
     } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        match decode_webp_direct_luma(bytes, MAX_DECODE_DIM, MAX_DECODE_DIM, MAX_DECODE_BYTES) {
-            Ok(Some((w, h, pixels))) => (pixels, w, h),
-            _ => decode_via_image_crate(bytes)?,
-        }
+        let (w, h, pixels) =
+            decode_webp_direct_luma(bytes, MAX_DECODE_DIM, MAX_DECODE_DIM, MAX_DECODE_BYTES)
+                .ok()??;
+        (pixels, w, h)
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let limits = ImageAdmissionLimits {
+            max_encoded_bytes: MAX_COVER_FILE_BYTES,
+            max_width: MAX_DECODE_DIM as u32,
+            max_height: MAX_DECODE_DIM as u32,
+            max_pixels: MAX_DECODE_BYTES as u64,
+            max_decoded_bytes: MAX_DECODE_BYTES,
+        };
+        let (w, h, pixels) =
+            decode_png_any_luma_with_cancel(bytes, limits, None, || check_decode_cancelled().is_err())
+                .ok()?;
+        (pixels, w, h)
     } else {
-        decode_via_image_crate(bytes)?
+        return None;
     };
 
     if w == 0 || h == 0 || w > 8192 || h > 8192 {
@@ -101,13 +114,6 @@ pub fn decode_gray_image_off_thread(
     }
 
     resize_and_wrap_gray(&raw_pixels, w, h, max_w, max_h, generation)
-}
-
-fn decode_via_image_crate(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
-    let dyn_img = image::load_from_memory(bytes).ok()?;
-    let luma = dyn_img.to_luma8();
-    let (w, h) = luma.dimensions();
-    Some((luma.into_raw(), w, h))
 }
 
 fn resize_and_wrap_gray(
