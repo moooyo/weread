@@ -9,6 +9,10 @@ use std::sync::Arc;
 
 use kindle_eink_ui::{GrayImageRef, SurfaceClass, render_qr_image_gray8};
 use kindle_hw::weighted_lru::{OversizePolicy, WeightedLru};
+use kindle_hw::{MemoryDomain, MemoryGovernor};
+use kindle_imaging::decode_scheduler::{
+    check_decode_cancelled, decode_permit, with_background_decode,
+};
 use kindle_imaging::{
     SourceRect, decode_jpeg_direct_luma, decode_webp_direct_luma, resize_gray_triangle_q15,
 };
@@ -46,6 +50,10 @@ pub fn decode_gray_image_off_thread(
     if bytes.is_empty() || bytes.len() > MAX_COVER_FILE_BYTES || max_w == 0 || max_h == 0 {
         return None;
     }
+    if check_decode_cancelled().is_err() {
+        return None;
+    }
+    let _permit = decode_permit().ok()?;
 
     // Fast path: pre-decoded WRG8 8bpp raw grayscale payload.
     if let Some((w, h, pixels)) = decode_gray8_raw(bytes, (MAX_COVER_DIM, MAX_COVER_DIM)) {
@@ -193,11 +201,16 @@ pub fn load_cached_cover_off_thread(
                 && meta.len() > 0
                 && (meta.len() as usize) <= MAX_COVER_FILE_BYTES
                 && let Ok(bytes) = fs::read(&path)
-                && let Some(img) = decode_gray_image_off_thread(
-                    &bytes,
-                    COVER_TARGET_W,
-                    COVER_TARGET_H,
-                    generation,
+                && let Ok(Some(img)) = with_background_decode::<_, kindle_imaging::decode_scheduler::DecodeCancelled>(
+                    None,
+                    || {
+                        Ok(decode_gray_image_off_thread(
+                            &bytes,
+                            COVER_TARGET_W,
+                            COVER_TARGET_H,
+                            generation,
+                        ))
+                    },
                 )
             {
                 return Some(img);
@@ -212,7 +225,19 @@ pub fn load_cached_cover_off_thread(
             && (meta.len() as usize) <= MAX_COVER_FILE_BYTES
             && let Ok(bytes) = fs::read(local_path)
         {
-            return decode_gray_image_off_thread(&bytes, COVER_TARGET_W, COVER_TARGET_H, generation);
+            return with_background_decode::<_, kindle_imaging::decode_scheduler::DecodeCancelled>(
+                None,
+                || {
+                    Ok(decode_gray_image_off_thread(
+                        &bytes,
+                        COVER_TARGET_W,
+                        COVER_TARGET_H,
+                        generation,
+                    ))
+                },
+            )
+            .ok()
+            .flatten();
         }
     }
     None
@@ -229,8 +254,23 @@ pub struct CoverCache {
 
 impl CoverCache {
     pub fn empty() -> Self {
+        Self::for_device(false)
+    }
+
+    /// Construct a device-governed cover cache sized from [`MemoryGovernor`]'s
+    /// `CoverCache` domain cap (16 MiB on 512 MiB KPW6, 32 MiB on 1 GiB Scribe).
+    pub fn for_device(is_scribe: bool) -> Self {
+        let governor = MemoryGovernor::for_device(is_scribe);
+        let max_bytes = governor
+            .domain_cap_bytes(MemoryDomain::CoverCache)
+            .max(DEFAULT_COVER_LRU_BYTES);
+        let max_entries = if is_scribe {
+            DEFAULT_COVER_LRU_ENTRIES * 2
+        } else {
+            DEFAULT_COVER_LRU_ENTRIES
+        };
         Self {
-            loaded: WeightedLru::new(DEFAULT_COVER_LRU_BYTES, Some(DEFAULT_COVER_LRU_ENTRIES)),
+            loaded: WeightedLru::new(max_bytes, Some(max_entries)),
         }
     }
 

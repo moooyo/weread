@@ -438,7 +438,14 @@ impl WereadEinkApp {
 
         // Defer CoverCache::open (second SQLite DB) and cover image decoding
         // until after Frame #1 paints so cold/warm startup skips cover I/O.
-        let covers = CoverCache::empty();
+        let is_scribe = matches!(
+            config.profile,
+            DeviceProfile::Scribe
+                | DeviceProfile::Scribe2
+                | DeviceProfile::Scribe3
+                | DeviceProfile::Scribe3NoFrontlight
+        );
+        let covers = CoverCache::for_device(is_scribe);
         let persisted_session = if config.demo {
             None
         } else {

@@ -7,6 +7,7 @@ use std::io::{Cursor, Read};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
+use kindle_hw::archive_guard::{ArchiveBudget, ArchiveBudgetTracker, validate_archive_member_name};
 use kindle_local_import::{
     EpubReadingDirection, TxtChapterSpan, decode_txt_bytes, index_txt_chapters,
     parse_epub_container_opf_path, parse_epub_ncx_toc, parse_epub_opf_spine,
@@ -125,15 +126,19 @@ fn import_epub(bytes: &[u8], id: &str, fallback_title: &str) -> Result<ImportedB
         "encrypted EPUB files are unsupported"
     );
 
-    let mut total_read = 0u64;
-    let container_xml = read_zip_text(&mut archive, "META-INF/container.xml", &mut total_read)?;
+    let mut tracker = ArchiveBudgetTracker::new(ArchiveBudget {
+        max_entries: MAX_ENTRIES,
+        max_entry_bytes: MAX_ENTRY_BYTES,
+        max_total_bytes: MAX_BOOK_BYTES,
+    });
+    let container_xml = read_zip_text(&mut archive, "META-INF/container.xml", &mut tracker)?;
     let opf_path =
         parse_epub_container_opf_path(&container_xml).context("parse EPUB container.xml")?;
-    let opf_xml = read_zip_text(&mut archive, &opf_path, &mut total_read)?;
+    let opf_xml = read_zip_text(&mut archive, &opf_path, &mut tracker)?;
     let spine = parse_epub_opf_spine(&opf_path, &opf_xml).context("parse EPUB OPF spine")?;
 
     // Optional NCX titles keyed by archive-relative path (without fragment).
-    let ncx_titles = load_ncx_titles(&mut archive, &mut total_read);
+    let ncx_titles = load_ncx_titles(&mut archive, &mut tracker);
 
     let book_title = spine
         .title
@@ -154,7 +159,7 @@ fn import_epub(bytes: &[u8], id: &str, fallback_title: &str) -> Result<ImportedB
         if !seen_paths.insert(path.as_str()) {
             continue;
         }
-        let Ok(xhtml) = read_zip_text(&mut archive, path, &mut total_read) else {
+        let Ok(xhtml) = read_zip_text(&mut archive, path, &mut tracker) else {
             continue;
         };
         let (heading, body) = extract_xhtml_text(&xhtml);
@@ -188,16 +193,17 @@ fn import_epub(bytes: &[u8], id: &str, fallback_title: &str) -> Result<ImportedB
 fn read_zip_text(
     archive: &mut ZipArchive<Cursor<&[u8]>>,
     name: &str,
-    total_read: &mut u64,
+    tracker: &mut ArchiveBudgetTracker,
 ) -> Result<String> {
+    validate_archive_member_name(name, 512)
+        .map_err(|err| anyhow::anyhow!("invalid EPUB entry name {name:?}: {err}"))?;
     let entry = archive
         .by_name(name)
         .with_context(|| format!("missing or encrypted EPUB entry: {name}"))?;
     ensure!(!entry.is_dir(), "EPUB reading entry is a directory");
-    ensure!(
-        entry.size() <= MAX_ENTRY_BYTES,
-        "EPUB entry exceeds the 8 MiB limit"
-    );
+    tracker
+        .admit_entry(entry.size())
+        .map_err(|err| anyhow::anyhow!("EPUB archive budget exceeded on {name:?}: {err}"))?;
     let mut raw = Vec::new();
     entry
         .take(MAX_ENTRY_BYTES + 1)
@@ -207,20 +213,16 @@ fn read_zip_text(
         raw.len() as u64 <= MAX_ENTRY_BYTES,
         "EPUB entry exceeds the 8 MiB limit"
     );
-    *total_read = total_read
-        .checked_add(raw.len() as u64)
-        .context("EPUB decoded size overflow")?;
-    ensure!(
-        *total_read <= MAX_BOOK_BYTES,
-        "EPUB exceeds the 32 MiB uncompressed book limit"
-    );
+    tracker
+        .record_read_bytes(raw.len() as u64)
+        .map_err(|err| anyhow::anyhow!("EPUB archive budget exceeded on {name:?}: {err}"))?;
     let text = decode_txt_bytes(&raw).with_context(|| format!("decode EPUB text: {name}"))?;
     Ok(text)
 }
 
 fn load_ncx_titles(
     archive: &mut ZipArchive<Cursor<&[u8]>>,
-    total_read: &mut u64,
+    tracker: &mut ArchiveBudgetTracker,
 ) -> HashMap<String, String> {
     let mut ncx_path = None;
     for i in 0..archive.len() {
@@ -235,7 +237,7 @@ fn load_ncx_titles(
     let Some(path) = ncx_path else {
         return HashMap::new();
     };
-    let Ok(xml) = read_zip_text(archive, &path, total_read) else {
+    let Ok(xml) = read_zip_text(archive, &path, tracker) else {
         return HashMap::new();
     };
     let Ok(entries) = parse_epub_ncx_toc(&path, &xml) else {
