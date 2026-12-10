@@ -1404,6 +1404,39 @@ impl WereadEinkApp {
             lb.caption = Some(caption);
         }
 
+        let delta = res.display_delta;
+        if delta.full_refresh_requested {
+            self.reader.chrome_visible = false;
+            self.reader.sub_panel = ReaderSubPanel::None;
+            self.reader.sync_unified_controller();
+            ctx.request_refresh(RefreshIntent::CleanFlash);
+            return;
+        }
+        if delta.dark_mode.is_some() {
+            ctx.dispatch(Action::ToggleDarkMode);
+            return;
+        }
+        if let (Some(b), Some(w)) = (delta.frontlight_brightness, delta.frontlight_warmth) {
+            ctx.dispatch(Action::ApplyFrontlightPreset(b, w));
+            return;
+        }
+        if let Some(b) = delta.frontlight_brightness {
+            ctx.dispatch(Action::SetBrightness(b));
+            return;
+        }
+        if let Some(w) = delta.frontlight_warmth {
+            ctx.dispatch(Action::SetWarmth(w));
+            return;
+        }
+        if let Some(preset) = delta.refresh_preset {
+            ctx.dispatch(Action::SetRefreshPreset(preset));
+            return;
+        }
+        if let Some(every) = delta.full_refresh_every {
+            ctx.dispatch(Action::SetFullRefreshCadence(every));
+            return;
+        }
+
         match reader_action {
             ReaderAction::SelectTab(ReaderPanelTab::Bookmarks) => {
                 if self.reader.sub_panel == ReaderSubPanel::Notes {
@@ -1434,37 +1467,6 @@ impl WereadEinkApp {
             ReaderAction::ToggleBookmark => {
                 self.toggle_current_bookmark();
                 ctx.request_refresh(res.refresh_intent);
-                return;
-            }
-            ReaderAction::ToggleDarkMode => {
-                ctx.dispatch(Action::ToggleDarkMode);
-                return;
-            }
-            ReaderAction::SetFrontlightBrightness(level) => {
-                ctx.dispatch(Action::SetBrightness(level));
-                return;
-            }
-            ReaderAction::SetFrontlightWarmth(level) => {
-                ctx.dispatch(Action::SetWarmth(level));
-                return;
-            }
-            ReaderAction::SetFrontlightPreset(b, w) => {
-                ctx.dispatch(Action::ApplyFrontlightPreset(b, w));
-                return;
-            }
-            ReaderAction::SetRefreshPreset(preset) => {
-                ctx.dispatch(Action::SetRefreshPreset(preset));
-                return;
-            }
-            ReaderAction::SetFullRefreshEvery(n) => {
-                ctx.dispatch(Action::SetFullRefreshCadence(n));
-                return;
-            }
-            ReaderAction::TriggerFullRefresh => {
-                self.reader.chrome_visible = false;
-                self.reader.sub_panel = ReaderSubPanel::None;
-                self.reader.sync_unified_controller();
-                ctx.request_refresh(RefreshIntent::CleanFlash);
                 return;
             }
             ReaderAction::SetFontChoice(choice) => {
