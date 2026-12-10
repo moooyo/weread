@@ -17,7 +17,7 @@ use chrono::Utc;
 use kindle_book_kit::{
     AnnotationPageKey, BookReaderController, ChapterPrelayoutWorker, FlushReason, FontChoice,
     InkAnnotationStore, PageTurnOutcome, PrelayoutKey, ProgressFlushPolicy, ReaderMargins,
-    ReaderTypographyPrefs, page_anchor_hash,
+    ReaderTypographyPrefs,
 };
 use kindle_eink_ui::{
     Align, BoxStyle, Edges, FontFamily, Gray, GrayImageRef, IconId, ImageFit, InlineImageSlot,
@@ -27,9 +27,10 @@ use kindle_eink_ui::{
 use kindle_hw::profile::DeviceProfile;
 use kindle_hw::refresh::SwipeDirection;
 use kindle_reader_kit::{
-    CompositePageScene, ControlProfile, PageScene, ReaderAction, ReaderController,
-    ReaderExtensionSlot, ReaderPanelTab, SlotPlacement, TextControlState, TocItem,
-    render_reader_view, render_reader_view_mapped,
+    ArcGlyphMeasurer, ControlProfile, PageScene, ReaderAction, ReaderController,
+    ReaderExtensionSlot, ReaderPanelTab, SlotPlacement, TextControlState, TextPrelayoutCache,
+    TocItem, build_annotation_page_key, build_text_page_scene, compute_page_anchor_hash,
+    is_toc_tab_active, render_reader_view, render_reader_view_mapped, save_ink_if_dirty,
 };
 use kindle_text_layout::{
     BlockBoxSpec, GlyphMeasurer, LaidOutPage, LayoutConfig, PlacedBlockBox, RichBlock, SpanStyle,
@@ -76,22 +77,6 @@ impl ReaderSubPanel {
             ReaderPanelTab::ModeSettings => Self::Typography,
             ReaderPanelTab::Extensions => Self::Extensions,
         }
-    }
-}
-
-/// Bridge adapting `Arc<dyn GlyphMeasurer + Send + Sync>` to `GlyphMeasurer`.
-#[derive(Clone)]
-pub struct ArcMeasurer(pub Arc<dyn GlyphMeasurer + Send + Sync>);
-
-impl GlyphMeasurer for ArcMeasurer {
-    #[inline]
-    fn advance(&self, ch: char, font_size: f32) -> f32 {
-        self.0.advance(ch, font_size)
-    }
-
-    #[inline]
-    fn kerning(&self, left: char, right: char, font_size: f32) -> f32 {
-        self.0.kerning(left, right, font_size)
     }
 }
 
@@ -322,8 +307,7 @@ pub struct ReaderState {
     pub unified: ReaderController,
     pub controller: BookReaderController,
     pub typography: ReaderTypographyPrefs,
-    pub prelayout: Option<ChapterPrelayoutWorker>,
-    pub prelayout_family: Option<FontFamily>,
+    pub prelayout: TextPrelayoutCache,
     pub preparsed_neighbors: HashMap<u32, ParsedChapterContent>,
     pub ink_store: InkAnnotationStore,
     pub ink_path: PathBuf,
@@ -418,8 +402,7 @@ impl ReaderState {
             unified,
             controller: BookReaderController::new("", 0, ProgressFlushPolicy::default()),
             typography,
-            prelayout: None,
-            prelayout_family: None,
+            prelayout: TextPrelayoutCache::new(3),
             preparsed_neighbors: HashMap::new(),
             ink_store,
             ink_path,
@@ -530,16 +513,7 @@ impl ReaderState {
         let Some(page) = self.current_page() else {
             return 0;
         };
-        let start = page.byte_start.min(self.source.len());
-        let end = page.byte_end.min(self.source.len()).max(start);
-        if start < end
-            && self.source.is_char_boundary(start)
-            && self.source.is_char_boundary(end)
-        {
-            page_anchor_hash(&self.source[start..end])
-        } else {
-            start as u64
-        }
+        compute_page_anchor_hash(&self.source, &page)
     }
 
     /// Lightweight per-page-turn sync into `ReaderController` avoiding chapter-title
@@ -587,22 +561,12 @@ impl ReaderState {
         measurer: Arc<dyn GlyphMeasurer + Send + Sync>,
     ) -> &ChapterPrelayoutWorker {
         self.last_measurer = Some(Arc::clone(&measurer));
-        let needs_spawn =
-            self.prelayout.is_none() || self.prelayout_family != Some(self.font_family);
-        if needs_spawn {
-            let worker = ChapterPrelayoutWorker::new(Arc::new(ArcMeasurer(measurer)), 3);
-            self.prelayout = Some(worker);
-            self.prelayout_family = Some(self.font_family);
-        }
-        self.prelayout.as_ref().expect("prelayout worker spawned")
+        self.prelayout.ensure_worker(self.font_family, measurer)
     }
 
     /// Drop any pre-laid-out chapters (e.g. after typography changes or before honest benchmarks).
     pub fn clear_prelayout_cache(&self) {
-        if let Some(worker) = &self.prelayout {
-            worker.cancel_pending();
-            worker.clear_ready();
-        }
+        self.prelayout.clear();
     }
 
     /// Reset controller and start a fresh reading session timer for a book.
@@ -815,7 +779,7 @@ impl ReaderState {
         self.last_viewport = (theme.logical_width, theme.logical_height);
         self.last_measurer = Some(Arc::clone(&measurer));
 
-        let adapter = ArcMeasurer(measurer);
+        let adapter = ArcGlyphMeasurer(measurer);
         let block_specs = self.build_block_box_specs(&config);
         let doc = if block_specs.is_empty() {
             paginate(&self.source, &config, &adapter)
@@ -890,12 +854,8 @@ impl ReaderState {
         chapter_index: u32,
         theme: &ThemeMetrics,
     ) -> Option<kindle_book_kit::PrelayoutChapter> {
-        let worker = self.prelayout.as_ref()?;
-        let key = PrelayoutKey {
-            chapter_index: chapter_index as usize,
-            layout_fingerprint: self.layout_fingerprint(theme),
-        };
-        worker.take_ready(key)
+        self.prelayout
+            .take_ready(chapter_index as usize, self.layout_fingerprint(theme))
     }
 
     #[inline]
@@ -957,32 +917,13 @@ impl ReaderState {
     /// Compute the deterministic [`AnnotationPageKey`] for the active reader
     /// page so Scribe Wacom EMR ink strokes bind stably to `(book, chapter, text)`.
     pub fn current_annotation_key(&self) -> Option<AnnotationPageKey> {
-        if self.book_id.is_empty() {
-            return None;
-        }
         let page = self.current_page()?;
-        let start = page.byte_start.min(self.source.len());
-        let end = page.byte_end.min(self.source.len()).max(start);
-        let anchor = if start < end
-            && self.source.is_char_boundary(start)
-            && self.source.is_char_boundary(end)
-        {
-            page_anchor_hash(&self.source[start..end])
-        } else {
-            start as u64
-        };
-        Some(AnnotationPageKey::new(
-            self.book_id.clone(),
-            self.chapter_index as usize,
-            anchor,
-        ))
+        build_annotation_page_key(&self.book_id, self.chapter_index as usize, &self.source, &page)
     }
 
     /// Persist dirty EMR ink annotations atomically to `<data_dir>/ink-annotations.kink`.
     pub fn save_ink_if_dirty(&mut self) {
-        if self.ink_store.is_dirty() {
-            let _ = self.ink_store.save_atomic(&self.ink_path, false);
-        }
+        let _ = save_ink_if_dirty(&mut self.ink_store, &self.ink_path, false);
     }
 
     /// Build a zero-copy `PageScene::Composite` carrying `Arc<LaidOutPage>`,
@@ -990,15 +931,14 @@ impl ReaderState {
     pub fn build_page_scene(&self) -> Option<PageScene> {
         let page = self.current_page()?;
         let inline_images = self.inline_images_for_current_page();
-        let comp = CompositePageScene::new(
+        Some(build_text_page_scene(
             page,
             Arc::clone(&self.source),
             self.layout_config,
             self.font_family,
-        )
-        .with_spans(Arc::clone(&self.rich_spans))
-        .with_inline_images(inline_images);
-        Some(PageScene::Composite(comp))
+            Some(Arc::clone(&self.rich_spans)),
+            Some(inline_images),
+        ))
     }
 
     /// Build `Vec<TocItem>` for `kindle_reader_kit::render_reader_view`.
@@ -1081,7 +1021,7 @@ impl ReaderState {
         let config = self.layout_config;
         self.last_measurer = Some(Arc::clone(&measurer));
 
-        let adapter = ArcMeasurer(measurer);
+        let adapter = ArcGlyphMeasurer(measurer);
         let block_specs = self.build_block_box_specs(&config);
         let doc = paginate_with_blocks(&self.source, &config, &adapter, &block_specs);
         let preserved_page = doc.page_for_byte_offset(cur_byte_start);
@@ -1220,9 +1160,7 @@ pub fn render_reader_screen(
     // Avoid O(chapters) Vec<TocItem> allocations on every clean page turn; only
     // materialize TOC entries when the TOC tab is actually open.
     let toc_storage;
-    let toc: &[TocItem] = if reader.chrome_visible
-        && reader.unified.panel.active_tab == ReaderPanelTab::Toc
-    {
+    let toc: &[TocItem] = if is_toc_tab_active(&reader.unified) {
         toc_storage = reader.toc_items();
         &toc_storage
     } else {
