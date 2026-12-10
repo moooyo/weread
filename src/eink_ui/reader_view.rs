@@ -1245,17 +1245,9 @@ pub fn render_reader_screen(
             render_weread_notes_overlay(ui, reader);
         }
 
-        if let Some(msg) = toast_msg {
+        if toast_msg.is_some() {
             let bottom_pad = unified_bottom_bar_height(&t).saturating_add(16);
-            ui.vstack(
-                LayoutStyle::fill()
-                    .with_align(Align::Center)
-                    .with_justify(Justify::End)
-                    .with_padding(Edges::new(0, 0, bottom_pad, 0)),
-                |ui| {
-                    kindle_eink_ui::toast(ui, msg);
-                },
-            );
+            kindle_app_shell::render_toast_overlay_at(ui, toast_msg, bottom_pad, None);
         }
     });
 }
