@@ -33,43 +33,27 @@ pub const fn library_page_size(t: &ThemeMetrics) -> usize {
     shelf_items_per_page(t)
 }
 
-struct NavLabels {
-    shelf: String,
-    store: String,
-    notes: String,
-    settings: String,
-}
-
-fn load_nav_labels() -> NavLabels {
+fn build_nav_tabs<'a>() -> [ShellNavTab<'a, Action>; 4] {
     let s = i18n::shell_strings();
-    NavLabels {
-        shelf: s.nav.shelf.clone(),
-        store: i18n::text("weread_nav_store"),
-        notes: i18n::text("weread_nav_notes"),
-        settings: s.nav.settings.clone(),
-    }
-}
-
-fn build_nav_tabs(labels: &NavLabels) -> [ShellNavTab<'_, Action>; 4] {
     [
         ShellNavTab {
             icon: IconId::Book,
-            label: labels.shelf.as_str(),
+            label: s.nav.shelf.as_str(),
             action: Action::SelectNavTab(NavTab::Library),
         },
         ShellNavTab {
             icon: IconId::Search,
-            label: labels.store.as_str(),
+            label: i18n::text_ref("weread_nav_store"),
             action: Action::SelectNavTab(NavTab::Bookstore),
         },
         ShellNavTab {
             icon: IconId::Bookmark,
-            label: labels.notes.as_str(),
+            label: i18n::text_ref("weread_nav_notes"),
             action: Action::SelectNavTab(NavTab::Notes),
         },
         ShellNavTab {
             icon: IconId::Settings,
-            label: labels.settings.as_str(),
+            label: s.nav.settings.as_str(),
             action: Action::SelectNavTab(NavTab::Settings),
         },
     ]
@@ -97,8 +81,7 @@ where
 pub fn render_library_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
     let t = *ui.theme();
     let strings = i18n::shell_strings();
-    let nav_labels = load_nav_labels();
-    let nav_tabs = build_nav_tabs(&nav_labels);
+    let nav_tabs = build_nav_tabs();
     let per_page = library_page_size(&t);
 
     let filtered = app.filtered_library_books();
@@ -108,27 +91,25 @@ pub fn render_library_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
     let end = (start + per_page).min(filtered.len());
     let visible = &filtered[start..end];
 
-    let f_all = i18n::text("filter_all");
-    let f_reading = i18n::text("filter_reading");
-    let f_unread = i18n::text("filter_unread");
-    let f_finished = i18n::text("weread_filter_finished");
-    let f_local = i18n::text("filter_local");
     let filters = [
-        (f_all.as_str(), Action::SetLibraryFilter(LibraryFilter::All)),
         (
-            f_reading.as_str(),
+            i18n::text_ref("filter_all"),
+            Action::SetLibraryFilter(LibraryFilter::All),
+        ),
+        (
+            i18n::text_ref("filter_reading"),
             Action::SetLibraryFilter(LibraryFilter::Reading),
         ),
         (
-            f_unread.as_str(),
+            i18n::text_ref("filter_unread"),
             Action::SetLibraryFilter(LibraryFilter::Unread),
         ),
         (
-            f_finished.as_str(),
+            i18n::text_ref("weread_filter_finished"),
             Action::SetLibraryFilter(LibraryFilter::Finished),
         ),
         (
-            f_local.as_str(),
+            i18n::text_ref("filter_local"),
             Action::SetLibraryFilter(LibraryFilter::Local),
         ),
     ];
@@ -140,6 +121,8 @@ pub fn render_library_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
         LibraryFilter::Local => 4,
     };
 
+    let finished_lbl = i18n::text_ref("read_finished");
+    let local_lbl = i18n::text_ref("filter_local");
     let subs_with_prog: Vec<String> = visible
         .iter()
         .map(|b| {
@@ -151,46 +134,43 @@ pub fn render_library_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
             }
         })
         .collect();
-    let badges: Vec<Option<String>> = visible
-        .iter()
-        .map(|b| {
-            if b.finished || b.progress >= 0.995 {
-                Some(i18n::text("read_finished"))
-            } else if b.source == "local" {
-                Some(i18n::text("filter_local"))
-            } else {
-                None
-            }
-        })
-        .collect();
 
     let cards: Vec<ShelfCardItem<'_, Action>> = visible
         .iter()
         .enumerate()
-        .map(|(i, book)| ShelfCardItem {
-            title: &book.title,
-            subtitle_with_progress: Some(subs_with_prog[i].as_str()),
-            subtitle_plain: (!book.author.is_empty()).then_some(book.author.as_str()),
-            badge: badges[i].as_deref(),
-            cover: app.covers.get_loaded(&book.id),
-            on_tap: Action::OpenReaderForBook {
-                book_id: book.id.clone(),
-                chapter_index: None,
-            },
-            on_long_press: Some(Action::OpenBookDetail(book.id.clone())),
+        .map(|(i, book)| {
+            let badge = if book.finished || book.progress >= 0.995 {
+                Some(finished_lbl)
+            } else if book.source == "local" {
+                Some(local_lbl)
+            } else {
+                None
+            };
+            ShelfCardItem {
+                title: &book.title,
+                subtitle_with_progress: Some(subs_with_prog[i].as_str()),
+                subtitle_plain: (!book.author.is_empty()).then_some(book.author.as_str()),
+                badge,
+                cover: app.covers.get_loaded(&book.id),
+                on_tap: Action::OpenReaderForBook {
+                    book_id: book.id.clone(),
+                    chapter_index: None,
+                },
+                on_long_press: Some(Action::OpenBookDetail(book.id.clone())),
+            }
         })
         .collect();
 
-    let m_import = i18n::text("weread_shelf_import");
-    let m_sync = i18n::text("weread_shelf_refresh");
-    let m_auth = i18n::text("login_title");
-    let m_sleep = i18n::text("sleep_cover_preview");
-    let manage_actions = [
-        PopoverItem::new(&m_import, Action::ImportLocalFiles),
-        PopoverItem::new(&m_sync, Action::SyncBookshelf),
-        PopoverItem::new(&m_auth, Action::OpenAuth),
-        PopoverItem::new(&m_sleep, Action::EnterSleepCover),
-    ];
+    let manage_actions = if app.show_sort_popover {
+        vec![
+            PopoverItem::new(i18n::text_ref("weread_shelf_import"), Action::ImportLocalFiles),
+            PopoverItem::new(i18n::text_ref("weread_shelf_refresh"), Action::SyncBookshelf),
+            PopoverItem::new(i18n::text_ref("login_title"), Action::OpenAuth),
+            PopoverItem::new(i18n::text_ref("sleep_cover_preview"), Action::EnterSleepCover),
+        ]
+    } else {
+        Vec::new()
+    };
 
     let more_menu = app.show_sort_popover.then(|| ShelfMoreMenuModel {
         active_sort: app.library_sort,
@@ -203,7 +183,11 @@ pub fn render_library_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
         on_dismiss: Action::ToggleSortPopover,
     });
 
-    let (jump_lbls, jump_idxs) = build_jump_entries(total_pages, page, Action::SetLibraryPage);
+    let (jump_lbls, jump_idxs) = if app.shelf_jump_open {
+        build_jump_entries(total_pages, page, Action::SetLibraryPage)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let jump_entries: Vec<JumpPageEntry<'_, Action>> = jump_lbls
         .iter()
         .zip(jump_idxs.iter())
@@ -813,8 +797,7 @@ fn render_otp_entry_widget(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
 
 /// 5. Notes & Statistics screen (2 sub-tabs: Notes | Statistics, upgraded to List Kit + B1 status bar).
 pub fn render_auxiliary_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
-    let nav_labels = load_nav_labels();
-    let nav_tabs = build_nav_tabs(&nav_labels);
+    let nav_tabs = build_nav_tabs();
     let active_tab_idx = match app.aux_tab {
         AuxTab::Notes => 0,
         AuxTab::Statistics => 1,
@@ -1075,8 +1058,7 @@ fn stat_tile(ui: &mut Ui<'_, Action>, label: &str, value: &str) {
 pub fn render_settings_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
     let t = *ui.theme();
     let strings = i18n::shell_strings();
-    let nav_labels = load_nav_labels();
-    let nav_tabs = build_nav_tabs(&nav_labels);
+    let nav_tabs = build_nav_tabs();
 
     let acc_group_title = i18n::text("weread_account_group");
     let acc_status_title = i18n::text("weread_account_sub");

@@ -1,10 +1,10 @@
-use std::{collections::BTreeMap, sync::OnceLock};
+use std::{collections::HashMap, sync::OnceLock};
 
 use kindle_app_shell::ShellStrings;
 use kindle_reader_kit::ReaderStrings;
 
-fn table() -> &'static BTreeMap<String, String> {
-    static STRINGS: OnceLock<BTreeMap<String, String>> = OnceLock::new();
+fn table() -> &'static HashMap<&'static str, String> {
+    static STRINGS: OnceLock<HashMap<&'static str, String>> = OnceLock::new();
     STRINGS.get_or_init(|| {
         let raw = std::str::from_utf8(kindle_fonts::startup_hot_bytes!(
             "../assets/i18n/zh-CN.json"
@@ -14,11 +14,14 @@ fn table() -> &'static BTreeMap<String, String> {
     })
 }
 
+/// Zero-copy lookup returning a borrowed string slice from the static i18n table.
+#[inline]
+pub fn text_ref<'a>(key: &'a str) -> &'a str {
+    table().get(key).map_or(key, String::as_str)
+}
+
 pub fn text(key: &str) -> String {
-    table()
-        .get(key)
-        .cloned()
-        .unwrap_or_else(|| key.to_owned())
+    text_ref(key).to_owned()
 }
 
 pub fn format(key: &str, values: &[(&str, String)]) -> String {

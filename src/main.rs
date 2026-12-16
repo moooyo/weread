@@ -205,13 +205,13 @@ fn run_bench_with_backend<B: DisplayBackend>(
     rt.backend_mut().wait_for_complete()?;
     let first_screen_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    // Persist warm Frame #1 UI glyphs so subsequent launches skip skrifa
-    // rasterization on the library header and visible titles.
+    // Persist warm Frame #1 UI glyphs (512 cap covers full KS1 5x3 shelf + status/nav)
+    // so subsequent cold launches hit the warm glyph cache without faulting the 16 MB OTF.
     let glyph_cache_path = rt.app().data_dir.join("eink-glyph-cache.bin");
     if rt.app().font_fingerprint != 0 && rt.fonts().atlas().misses() > 0 {
         let _ = rt
             .fonts()
-            .save_warm_cache(&glyph_cache_path, rt.app().font_fingerprint, 256);
+            .save_warm_cache(&glyph_cache_path, rt.app().font_fingerprint, 512);
     }
 
     // Record startup hot pages for subsequent cold boots (`KHOT0001`).
@@ -537,7 +537,7 @@ fn run_kindle_mode(t0: Instant, args: &CliArgs, config: EinkAppConfig) -> Result
         let _ = core
             .runtime()
             .fonts()
-            .save_warm_cache(&glyph_cache_path, fp, 256);
+            .save_warm_cache(&glyph_cache_path, fp, 512);
     }
 
     // Record `KHOT0001` startup hot pages (`hot-pages.v1`) on clean exit.

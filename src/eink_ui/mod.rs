@@ -463,11 +463,12 @@ pub struct WereadEinkApp {
     pub storage_summary: StorageSummary,
     pub import_candidates: Vec<PathBuf>,
 
-    // Font store metadata & discovered fonts
+    // Font store metadata & lazily discovered fonts
     pub shared_store_root: PathBuf,
     pub font_source_label: String,
     pub font_fingerprint: u64,
     pub discovered_fonts: Vec<ReaderFontEntry>,
+    pub fonts_discovered: bool,
 
     // Transient UI state
     pub toast: Option<String>,
@@ -574,7 +575,6 @@ impl WereadEinkApp {
         let full_refresh_every = preferences.reader.refresh_interval.min(20);
         let mut status_provider = SystemStatusProvider::new();
         let status_snapshot = status_provider.snapshot(Instant::now());
-        let discovered_fonts = load_discovered_fonts(&shared_store_root);
 
         let mut app = Self {
             data_dir: config.data_dir,
@@ -598,7 +598,7 @@ impl WereadEinkApp {
             shelf_filter_overflow_open: false,
             shelf_jump_open: false,
             shelf_jump_group: 0,
-            search_input: TextInputState::new(i18n::text("search_hint"))
+            search_input: TextInputState::new(i18n::text_ref("search_hint"))
                 .with_policy(AdmissionPolicy::search_query(128, 64)),
             ime: ImeController::new(),
             search_results: Vec::new(),
@@ -634,11 +634,7 @@ impl WereadEinkApp {
             auth_need_otp: false,
             auth_otp_digits: String::new(),
             auth_otp_submitting: false,
-            auth_status: if config.offline || config.demo {
-                i18n::text("offline_banner")
-            } else {
-                i18n::text("login_connecting")
-            },
+            auth_status: String::new(),
             account_label,
             aux_tab: AuxTab::Notes,
             all_notes: Vec::new(),
@@ -649,7 +645,10 @@ impl WereadEinkApp {
             shared_store_root,
             font_source_label,
             font_fingerprint,
-            discovered_fonts,
+            // Defer cold-disk font directory traversal until after Frame #1
+            // (`WarmStartupDeferred`, Settings, or Reader font picker).
+            discovered_fonts: Vec::new(),
+            fonts_discovered: false,
             toast: None,
             theme_snapshot: theme,
         };
@@ -659,6 +658,13 @@ impl WereadEinkApp {
         app.navigate_initial_screen(config.initial_screen, &theme);
 
         Ok((app, font_registry, theme))
+    }
+
+    pub fn ensure_fonts_discovered(&mut self) {
+        if !self.fonts_discovered {
+            self.discovered_fonts = load_discovered_fonts(&self.shared_store_root);
+            self.fonts_discovered = true;
+        }
     }
 
     fn sync_reader_display_settings(&mut self) {
@@ -672,7 +678,9 @@ impl WereadEinkApp {
         d.full_refresh_every = self.full_refresh_every;
         self.reader.can_sync_thoughts =
             !self.offline && !self.demo_mode && self.backend.is_authenticated();
-        self.reader.refresh_app_config();
+        if !self.reader.book_id.is_empty() {
+            self.reader.refresh_app_config();
+        }
     }
 
     /// Attach the live `EventLoopCore` [`AppProxy`] so background network jobs
@@ -734,6 +742,7 @@ impl WereadEinkApp {
                 self.screen = Screen::Auxiliary;
             }
             Screen::Settings => {
+                self.ensure_fonts_discovered();
                 self.reload_auxiliary_data();
                 self.screen = Screen::Settings;
             }
@@ -1601,6 +1610,10 @@ impl WereadEinkApp {
                 self.reader.chrome_visible = false;
                 self.reader.sub_panel = ReaderSubPanel::None;
                 self.reader.in_book_search_open = true;
+                if self.reader.in_book_search_input.placeholder().is_empty() {
+                    self.reader.in_book_search_input =
+                        TextInputState::new(i18n::text_ref("weread_in_book_search_placeholder"));
+                }
                 self.reader.sync_unified_controller();
                 let label = i18n::text("weread_in_book_search_title");
                 self.reader.in_book_search_input.open_ime(
@@ -1610,6 +1623,11 @@ impl WereadEinkApp {
                     false,
                 );
                 ctx.request_refresh(RefreshIntent::UiNormal);
+                return;
+            }
+            ReaderAction::ToggleFontPicker => {
+                self.ensure_fonts_discovered();
+                ctx.request_refresh(res.refresh_intent);
                 return;
             }
             ReaderAction::OpenDrawer(tab) => {
@@ -1918,6 +1936,7 @@ impl EinkApp for WereadEinkApp {
                         self.screen = Screen::Auxiliary;
                     }
                     NavTab::Settings => {
+                        self.ensure_fonts_discovered();
                         self.reload_auxiliary_data();
                         self.settings_active_group = theme.scribe.then_some(
                             self.settings_active_group.unwrap_or(0),
@@ -1976,6 +1995,7 @@ impl EinkApp for WereadEinkApp {
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }
             Action::WarmStartupDeferred => {
+                self.ensure_fonts_discovered();
                 if self.recent_queries.is_empty() {
                     self.recent_queries = self.store.recent_queries(6).unwrap_or_default();
                 }
@@ -2218,6 +2238,7 @@ impl EinkApp for WereadEinkApp {
             }
             Action::RefreshDiscoveredFonts => {
                 self.discovered_fonts = load_discovered_fonts(&self.shared_store_root);
+                self.fonts_discovered = true;
                 self.toast = Some(format!("{}", self.discovered_fonts.len()));
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }

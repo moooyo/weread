@@ -449,13 +449,15 @@ impl ReaderState {
         text_ctrl.margins = margins;
         text_ctrl.cjk_squeeze = true;
 
-        let mut unified = ReaderController::new(
+        // Defer `build_weread_reader_app_config` and i18n placeholder strings
+        // until `open_reader()` / in-book search so Library Frame #1 avoids
+        // reader-specific allocations on cold start.
+        let unified = ReaderController::new(
             "",
             "",
             ControlProfile::Text(text_ctrl),
             Instant::now(),
         );
-        unified.panel.app_config = build_weread_reader_app_config(0, 0, true, true, false);
 
         let ink_path = data_dir.join("ink-annotations.kink");
         let ink_store = InkAnnotationStore::default();
@@ -498,9 +500,7 @@ impl ReaderState {
             thoughts_filter: ThoughtsFilter::All,
             active_thought_modal: None,
             in_book_search_open: false,
-            in_book_search_input: TextInputState::new(i18n::text(
-                "weread_in_book_search_placeholder",
-            )),
+            in_book_search_input: TextInputState::new(""),
             in_book_search_hits: Vec::new(),
             in_book_search_page: 0,
             session_id: String::new(),
