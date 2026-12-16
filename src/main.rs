@@ -154,7 +154,7 @@ fn apply_aux_subtab(app: &mut WereadEinkApp, screen_arg: &str) {
             app.reload_auxiliary_data();
         }
         "settings" | "profile" => {
-            app.aux_tab = AuxTab::Settings;
+            app.screen = Screen::Settings;
             app.reload_auxiliary_data();
         }
         _ => {}

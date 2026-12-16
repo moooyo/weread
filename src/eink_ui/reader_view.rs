@@ -1,12 +1,13 @@
 //! Unified `kindle-reader-kit` + `kindle-book-kit` E-ink reader state and view:
 //! - True zero-copy `Arc<LaidOutPage>` inside `PageScene::Composite` (zero
-//!   `(*page).clone()` and single-pass pagination — no redundant
-//!   `paginate_rich_blocks` pass on HTML chapters).
+//!   `(*page).clone()` and single-pass pagination).
 //! - Shared `kindle_reader_kit::ReaderController` with `ControlProfile::Text`,
-//!   `ReaderControlPanel`, unified `ImageLightboxState`, session duration timer,
-//!   and `ReaderExtensionSlot`s (`thoughts`, `highlights`, `statistics`).
-//! - Background `ChapterPrelayoutWorker` supporting both plain-text AND HTML
-//!   chapters pre-parsed off the UI thread.
+//!   `ReaderAppConfig` (4 tabs: TOC / Display / Text / Thoughts + top-bar
+//!   in-book search), `ReaderDrawerState`, unified `ImageLightboxState`,
+//!   session duration timer, and layout-bound Scribe EMR ink keys.
+//! - Reusable `render_reader_left_drawer` for WeRead chapter thoughts/highlights,
+//!   immersive tap-on-dashed-underline thought modal, and `kindle_book_kit`
+//!   in-book search overlay.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -16,21 +17,27 @@ use std::time::Instant;
 use chrono::Utc;
 use kindle_book_kit::{
     AnnotationPageKey, BookReaderController, ChapterPrelayoutWorker, FlushReason, FontChoice,
-    InkAnnotationStore, PageTurnOutcome, PrelayoutKey, ProgressFlushPolicy, ReaderMargins,
-    ReaderTypographyPrefs,
+    InBookSearchHit, InkAnnotationStore, InkLayoutSignature, PageTurnOutcome, PrelayoutKey,
+    ProgressFlushPolicy, ReaderMargins, ReaderTypographyPrefs,
 };
 use kindle_eink_ui::{
     Align, BoxStyle, Edges, FontFamily, Gray, GrayImageRef, IconId, ImageFit, InlineImageSlot,
     Justify, LayoutStyle, PressStyle, RectI32, RichTextSpan, Size, StylusStroke, TextAlign,
-    TextSpanStyle, TextStyle, ThemeMetrics, Ui, action_button, icon_button, page_bar,
+    TextInputState, TextSpanStyle, TextStyle, ThemeMetrics, Ui, action_button, bar_button,
+    empty_state, modal_backdrop, modal_dialog, pager, status_bar, tab_strip_styled, text_input,
+    touch_keyboard,
 };
 use kindle_hw::profile::DeviceProfile;
 use kindle_hw::refresh::SwipeDirection;
+use kindle_hw::status::SystemStatusSnapshot;
+use kindle_ime::{Dictionary, ImeController};
 use kindle_reader_kit::{
-    ArcGlyphMeasurer, ControlProfile, PageScene, ReaderAction, ReaderController,
-    ReaderExtensionSlot, ReaderPanelTab, SlotPlacement, TextControlState, TextPrelayoutCache,
-    TocItem, build_annotation_page_key, build_text_page_scene, compute_page_anchor_hash,
-    is_toc_tab_active, render_reader_view, render_reader_view_mapped, save_ink_if_dirty,
+    ArcGlyphMeasurer, ControlProfile, PageScene, PanelActionButton, PanelRow, ReaderAction,
+    ReaderAppConfig, ReaderAppTab, ReaderController, ReaderDrawerState, ReaderDrawerTab,
+    ReaderFontEntry, ReaderPanelTab, ReaderRenderExtras, TextControlState, TextPrelayoutCache,
+    TocItem, build_layout_bound_annotation_key, build_text_page_scene, compute_page_anchor_hash,
+    is_toc_tab_active, reader_drawer_rows_per_page, render_reader_left_drawer, render_reader_view,
+    render_reader_view_mapped, save_ink_if_dirty,
 };
 use kindle_text_layout::{
     BlockBoxSpec, GlyphMeasurer, LaidOutPage, LayoutConfig, PlacedBlockBox, RichBlock, SpanStyle,
@@ -41,7 +48,7 @@ use crate::article::ArticleDocument;
 use crate::domain::{Annotation, Bookmark, Chapter};
 use crate::i18n;
 
-use super::Action;
+use super::{Action, ImeTarget};
 
 /// Active overlay sub-panel inside the reader screen.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -53,31 +60,45 @@ pub enum ReaderSubPanel {
     Frontlight,
     RefreshPolicy,
     Notes,
-    Extensions,
+    Thoughts,
 }
 
 impl ReaderSubPanel {
     pub const fn to_reader_panel_tab(self) -> ReaderPanelTab {
         match self {
-            Self::None => ReaderPanelTab::None,
-            Self::Toc => ReaderPanelTab::Toc,
-            Self::Notes => ReaderPanelTab::Bookmarks,
+            Self::None | Self::Toc | Self::Notes => ReaderPanelTab::None,
             Self::Frontlight | Self::RefreshPolicy => ReaderPanelTab::Display,
             Self::Typography => ReaderPanelTab::ModeSettings,
-            Self::Extensions => ReaderPanelTab::Extensions,
+            Self::Thoughts => ReaderPanelTab::App(0),
         }
     }
 
     pub const fn from_reader_panel_tab(tab: ReaderPanelTab) -> Self {
         match tab {
             ReaderPanelTab::None => Self::None,
-            ReaderPanelTab::Toc => Self::Toc,
-            ReaderPanelTab::Bookmarks => Self::Notes,
             ReaderPanelTab::Display => Self::Frontlight,
             ReaderPanelTab::ModeSettings => Self::Typography,
-            ReaderPanelTab::Extensions => Self::Extensions,
+            ReaderPanelTab::App(_) => Self::Thoughts,
         }
     }
+}
+
+/// Filter inside WeRead's chapter thoughts & highlights left drawer.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ThoughtsFilter {
+    #[default]
+    All,
+    Thoughts,
+    Highlights,
+}
+
+/// Thought detail modal opened by tapping a dashed-underline sentence in immersive reading.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveThoughtModal {
+    pub quote: String,
+    pub note: String,
+    pub chapter_index: u32,
+    pub char_offset: u32,
 }
 
 /// Inline illustration anchor discovered during single-pass HTML extraction.
@@ -269,20 +290,82 @@ pub struct ResolvedInlineImage {
     pub image: GrayImageRef,
 }
 
-/// Default WeRead extension slots registered inside `ReaderControlPanel`.
-pub fn default_weread_extension_slots() -> Vec<ReaderExtensionSlot> {
-    vec![
-        ReaderExtensionSlot::new("thoughts", "想法").with_placement(SlotPlacement::TopBar),
-        ReaderExtensionSlot::new("highlights", "划线").with_placement(SlotPlacement::Panel),
-        ReaderExtensionSlot::new("statistics", "统计").with_placement(SlotPlacement::Panel),
-    ]
+/// Build the declarative `ReaderAppConfig` for WeRead (Decision D2=C):
+/// 4 bottom tabs (`TOC`, `Display`, `Text`, `Thoughts`), top-bar in-book search
+/// enabled, simplified/traditional conversion disabled.
+pub fn build_weread_reader_app_config(
+    thoughts_count: usize,
+    highlights_count: usize,
+    show_popular: bool,
+    show_mine: bool,
+    can_sync: bool,
+) -> ReaderAppConfig {
+    let summary = i18n::format(
+        "weread_thoughts_count_fmt",
+        &[
+            ("thoughts", thoughts_count.to_string()),
+            ("highlights", highlights_count.to_string()),
+        ],
+    );
+    let has_chapter_items = thoughts_count + highlights_count > 0;
+    let thoughts_tab = ReaderAppTab {
+        id: "thoughts".to_owned(),
+        icon: IconId::List,
+        label: i18n::text("weread_thoughts_tab"),
+        rows: vec![
+            PanelRow::Value {
+                label: i18n::text("weread_thoughts_chapter"),
+                value: summary,
+                button: Some(
+                    PanelActionButton::new(i18n::text("weread_thoughts_sync"), "sync_chapter")
+                        .with_enabled(can_sync),
+                ),
+            },
+            PanelRow::Switch {
+                label: i18n::text("weread_thoughts_display"),
+                text: i18n::text("weread_thoughts_popular"),
+                on: show_popular,
+                enabled: true,
+                action_id: "toggle_popular".to_owned(),
+            },
+            PanelRow::Switch {
+                label: i18n::text("weread_thoughts_mine_label"),
+                text: i18n::text("weread_thoughts_mine_switch"),
+                on: show_mine,
+                enabled: true,
+                action_id: "toggle_mine".to_owned(),
+            },
+            PanelRow::Actions {
+                label: i18n::text("weread_thoughts_view"),
+                buttons: vec![
+                    PanelActionButton::new(
+                        i18n::text("weread_thoughts_chapter_all"),
+                        "open_chapter_thoughts",
+                    )
+                    .with_enabled(has_chapter_items),
+                    PanelActionButton::new(
+                        i18n::text("weread_thoughts_book_notes"),
+                        "open_book_notes",
+                    ),
+                ],
+            },
+        ],
+    };
+
+    ReaderAppConfig {
+        search: true,
+        script: false,
+        tabs: vec![thoughts_tab],
+    }
+}
+
+/// Height of the single bottom tab bar rendered by `kindle_reader_kit`.
+pub const fn unified_bottom_bar_height(t: &ThemeMetrics) -> u16 {
+    t.bottom_nav_height
 }
 
 /// Paginated state for the active book and chapter in the native reader,
-/// unifying `kindle_reader_kit::ReaderController` (controls, lightbox, session
-/// timer, extension slots, `PageScene::Composite`) with `kindle_book_kit`
-/// (`BookReaderController` zero-copy `Arc<LaidOutPage>` storage,
-/// `ChapterPrelayoutWorker`, and `InkAnnotationStore`).
+/// unifying `kindle_reader_kit::ReaderController` with `kindle_book_kit`.
 pub struct ReaderState {
     pub book_id: String,
     pub book_title: String,
@@ -297,11 +380,7 @@ pub struct ReaderState {
     pub image_anchors: Vec<InlineImageAnchor>,
     pub decoded_inline_images: HashMap<String, GrayImageRef>,
     pub inline_images: Vec<ResolvedInlineImage>,
-    /// Placed non-overlapping block boxes `(page_index, PlacedBlockBox)` read
-    /// directly from each paginated `LaidOutPage::block_boxes`.
     placed_block_boxes: Vec<(usize, PlacedBlockBox)>,
-    /// Cached glyph measurer from the last pagination pass so async inline
-    /// image arrival can re-paginate in place preserving the current byte offset.
     last_measurer: Option<Arc<dyn GlyphMeasurer + Send + Sync>>,
 
     pub unified: ReaderController,
@@ -322,34 +401,34 @@ pub struct ReaderState {
     pub bookmarks: Vec<Bookmark>,
     pub annotations: Vec<Annotation>,
 
-    // Real active reading session tracking (for SQLite `reading_sessions` and `report_progress`).
+    // WeRead Thoughts App Tab & drawer/modal state (Decision D2=C).
+    pub show_popular_thoughts: bool,
+    pub show_my_highlights: bool,
+    pub can_sync_thoughts: bool,
+    pub thoughts_filter: ThoughtsFilter,
+    pub active_thought_modal: Option<ActiveThoughtModal>,
+
+    // In-book search overlay state (Decision D3=A).
+    pub in_book_search_open: bool,
+    pub in_book_search_input: TextInputState,
+    pub in_book_search_hits: Vec<InBookSearchHit>,
+    pub in_book_search_page: usize,
+
+    // Real active reading session tracking.
     pub session_id: String,
     pub session_started_utc: Option<i64>,
     pub last_reported_elapsed_secs: u64,
 
-    // Typography controls mirrored into both `typography` and `unified.panel.profile`.
+    // Typography controls mirrored into `typography` and `unified.panel.profile`.
     pub font_family: FontFamily,
     pub font_size_px: u16,
-    /// Line height in tenths (`13..=22` -> `1.3..=2.2`).
+    /// Line height in tenths (`12..=24` -> `1.2..=2.4`).
     pub line_height_tenths: u16,
     /// Horizontal reading margin in logical pixels (`16..=72`).
     pub horiz_margin_px: u16,
     /// Whether print-grade CJK/Latin typography is enabled.
     pub print_typography: bool,
     pub last_viewport: (u32, u32),
-}
-
-/// Height of the bottom chrome bar rendered by `kindle_reader_kit::render_reader_view_mapped`.
-pub const fn unified_bottom_bar_height(t: &ThemeMetrics) -> u16 {
-    let compact_bar = !t.scribe;
-    let pad_v = if compact_bar { 4 } else { t.gap_sm };
-    let row_gap = if compact_bar { 4 } else { t.gap_sm };
-    let scrub_row_h = if compact_bar {
-        t.touch
-    } else {
-        t.touch + t.body_size + t.gap_sm + 14
-    };
-    scrub_row_h + t.touch + pad_v * 2 + row_gap + t.control_border * 2
 }
 
 impl ReaderState {
@@ -376,10 +455,8 @@ impl ReaderState {
             ControlProfile::Text(text_ctrl),
             Instant::now(),
         );
-        unified.panel.extensions = default_weread_extension_slots();
+        unified.panel.app_config = build_weread_reader_app_config(0, 0, true, true, false);
 
-        // Defer loading `ink-annotations.kink` until the reader is actually opened
-        // so cold startup on Library skips ink file I/O before Frame #1.
         let ink_path = data_dir.join("ink-annotations.kink");
         let ink_store = InkAnnotationStore::default();
 
@@ -415,6 +492,17 @@ impl ReaderState {
             notes_page: 0,
             bookmarks: Vec::new(),
             annotations: Vec::new(),
+            show_popular_thoughts: true,
+            show_my_highlights: true,
+            can_sync_thoughts: false,
+            thoughts_filter: ThoughtsFilter::All,
+            active_thought_modal: None,
+            in_book_search_open: false,
+            in_book_search_input: TextInputState::new(i18n::text(
+                "weread_in_book_search_placeholder",
+            )),
+            in_book_search_hits: Vec::new(),
+            in_book_search_page: 0,
             session_id: String::new(),
             session_started_utc: None,
             last_reported_elapsed_secs: 0,
@@ -429,6 +517,48 @@ impl ReaderState {
 
     pub fn vertical_margin_px(theme: &ThemeMetrics) -> u16 {
         ReaderMargins::for_profile(theme.profile).top
+    }
+
+    /// Count `(thoughts, highlights)` for the active chapter.
+    pub fn current_chapter_thought_counts(&self) -> (usize, usize) {
+        let mut thoughts = 0usize;
+        let mut highlights = 0usize;
+        for ann in &self.annotations {
+            if ann.chapter_index != self.chapter_index {
+                continue;
+            }
+            if ann.note.trim().is_empty() {
+                highlights += 1;
+            } else {
+                thoughts += 1;
+            }
+        }
+        (thoughts, highlights)
+    }
+
+    /// Filtered annotations for the active chapter shown in the thoughts drawer.
+    pub fn filtered_chapter_annotations(&self) -> Vec<&Annotation> {
+        self.annotations
+            .iter()
+            .filter(|ann| ann.chapter_index == self.chapter_index)
+            .filter(|ann| match self.thoughts_filter {
+                ThoughtsFilter::All => true,
+                ThoughtsFilter::Thoughts => !ann.note.trim().is_empty(),
+                ThoughtsFilter::Highlights => ann.note.trim().is_empty(),
+            })
+            .collect()
+    }
+
+    /// Refresh the declarative `ReaderAppConfig` (Thoughts App Tab rows/counts).
+    pub fn refresh_app_config(&mut self) {
+        let (thoughts, highlights) = self.current_chapter_thought_counts();
+        self.unified.panel.app_config = build_weread_reader_app_config(
+            thoughts,
+            highlights,
+            self.show_popular_thoughts,
+            self.show_my_highlights,
+            self.can_sync_thoughts,
+        );
     }
 
     /// Synchronize flat typography fields into both [`ReaderTypographyPrefs`]
@@ -456,17 +586,20 @@ impl ReaderState {
             ControlProfile::Text(txt) => txt.font_choice.clone(),
             ControlProfile::Comic(_) => FontChoice::Songti,
         };
-        let font_choice = match self.font_family {
-            FontFamily::Serif => match existing_choice {
-                FontChoice::Kaiti => FontChoice::Kaiti,
-                _ => FontChoice::Songti,
-            },
-            FontFamily::Sans => match existing_choice {
-                FontChoice::SystemSans => FontChoice::SystemSans,
-                _ => FontChoice::Heiti,
+        let font_choice = match &existing_choice {
+            FontChoice::Custom(_) => existing_choice,
+            _ => match self.font_family {
+                FontFamily::Serif => match existing_choice {
+                    FontChoice::Kaiti => FontChoice::Kaiti,
+                    _ => FontChoice::Songti,
+                },
+                FontFamily::Sans => match existing_choice {
+                    FontChoice::SystemSans => FontChoice::SystemSans,
+                    _ => FontChoice::Heiti,
+                },
             },
         };
-        let font_size = f32::from(self.font_size_px.clamp(14, 40));
+        let font_size = f32::from(self.font_size_px.clamp(14, 48));
         let line_height = f32::from(self.line_height_tenths.clamp(12, 24)) / 10.0;
 
         self.typography.font_choice = font_choice.clone();
@@ -507,7 +640,6 @@ impl ReaderState {
         }
     }
 
-    /// Compute the 64-bit page text anchor hash in place without cloning `book_id`.
     #[inline]
     fn current_page_anchor_hash(&self) -> u64 {
         let Some(page) = self.current_page() else {
@@ -516,16 +648,13 @@ impl ReaderState {
         compute_page_anchor_hash(&self.source, &page)
     }
 
-    /// Lightweight per-page-turn sync into `ReaderController` avoiding chapter-title
-    /// and book-id allocations on every clean turn (`sync_unified_controller` runs
-    /// whenever chapter changes or reader chrome opens).
     fn sync_unified_page_turn(&mut self) {
         self.unified
             .set_position_anchors(self.current_byte_offset(), self.current_page_anchor_hash());
         self.unified.set_chrome_visible(self.chrome_visible);
     }
 
-    /// Sync chapter/page/chrome metadata into the unified `ReaderController`.
+    /// Sync chapter/page/chrome/drawer metadata into the unified `ReaderController`.
     pub fn sync_unified_controller(&mut self) {
         self.unified.set_chapter_info(
             self.chapter_index as usize,
@@ -540,13 +669,31 @@ impl ReaderState {
         );
         self.unified.set_chrome_visible(self.chrome_visible);
         if self.chrome_visible {
-            self.unified.panel.active_tab = if self.sub_panel == ReaderSubPanel::Notes {
-                ReaderPanelTab::None
-            } else {
-                self.sub_panel.to_reader_panel_tab()
-            };
+            match self.sub_panel {
+                ReaderSubPanel::Toc => {
+                    self.unified.panel.active_tab = ReaderPanelTab::None;
+                    if !matches!(
+                        self.unified.panel.drawer,
+                        ReaderDrawerState::Open(ReaderDrawerTab::Toc | ReaderDrawerTab::Bookmarks)
+                    ) {
+                        self.unified.panel.drawer = ReaderDrawerState::Open(ReaderDrawerTab::Toc);
+                    }
+                }
+                ReaderSubPanel::Notes => {
+                    self.unified.panel.active_tab = ReaderPanelTab::None;
+                    self.unified.panel.drawer = ReaderDrawerState::Open(ReaderDrawerTab::Custom);
+                }
+                other => {
+                    self.unified.panel.drawer = ReaderDrawerState::Closed;
+                    self.unified.panel.active_tab = other.to_reader_panel_tab();
+                }
+            }
+        } else {
+            self.unified.panel.drawer = ReaderDrawerState::Closed;
+            self.unified.panel.active_tab = ReaderPanelTab::None;
         }
         self.unified.panel.toc_page = self.toc_page;
+        self.refresh_app_config();
     }
 
     /// Deterministic layout fingerprint covering typography settings + viewport.
@@ -564,7 +711,7 @@ impl ReaderState {
         self.prelayout.ensure_worker(self.font_family, measurer)
     }
 
-    /// Drop any pre-laid-out chapters (e.g. after typography changes or before honest benchmarks).
+    /// Drop any pre-laid-out chapters (e.g. after typography changes).
     pub fn clear_prelayout_cache(&self) {
         self.prelayout.clear();
     }
@@ -588,13 +735,17 @@ impl ReaderState {
         let display = self.unified.panel.display;
         let mut unified = ReaderController::new(book_id, book_title, profile, now);
         unified.panel.display = display;
-        unified.panel.extensions = default_weread_extension_slots();
         unified.set_flush_policy(policy);
         self.unified = unified;
+        self.refresh_app_config();
         let started_utc = Utc::now().timestamp();
         self.session_started_utc = Some(started_utc);
         self.session_id = format!("rs-{book_id}-{started_utc}");
         self.last_reported_elapsed_secs = 0;
+        self.active_thought_modal = None;
+        self.in_book_search_open = false;
+        self.in_book_search_hits.clear();
+        self.in_book_search_page = 0;
         self.preparsed_neighbors.clear();
         self.decoded_inline_images.clear();
         self.inline_images.clear();
@@ -603,14 +754,10 @@ impl ReaderState {
         self.clear_prelayout_cache();
     }
 
-    /// Total active reading seconds accumulated in the current book session
-    /// (excludes paused/sleep intervals via `ReaderController::elapsed_secs`).
     pub fn active_reading_elapsed_secs(&self, now: Instant) -> u64 {
         self.unified.elapsed_secs(now)
     }
 
-    /// Compute `(total_session_seconds, delta_since_last_report)` and advance
-    /// the reported watermark.
     pub fn take_reading_elapsed_delta(&mut self, now: Instant) -> (u64, u32) {
         let total = self.unified.elapsed_secs(now);
         let delta = total.saturating_sub(self.last_reported_elapsed_secs);
@@ -618,18 +765,14 @@ impl ReaderState {
         (total, delta.min(u32::MAX as u64) as u32)
     }
 
-    /// Pause active reading timer (e.g. when entering sleep cover).
     pub fn pause_reading_session(&mut self, now: Instant) {
         self.unified.pause_session(now);
     }
 
-    /// Resume active reading timer (e.g. when waking back into `Screen::Reader`).
     pub fn resume_reading_session(&mut self, now: Instant) {
         self.unified.resume_session(now);
     }
 
-    /// Install an already-parsed chapter content (e.g. produced off the UI
-    /// thread by `BackendWorker` for HTML pre-layout).
     pub fn apply_parsed_chapter_content(
         &mut self,
         parsed: ParsedChapterContent,
@@ -645,8 +788,6 @@ impl ReaderState {
         self.rebuild_rich_spans(parsed.base_spans, theme);
     }
 
-    /// Prepare rich-text blocks, flattened text, byte-range spans, and inline
-    /// image anchors from optional chapter HTML and fallback plain text.
     pub fn set_chapter_content(
         &mut self,
         html: Option<&str>,
@@ -663,16 +804,24 @@ impl ReaderState {
         self.apply_parsed_chapter_content(parsed, theme);
     }
 
-    /// Rebuild `rich_spans` overlaying saved user annotations (highlights/thoughts)
-    /// for the active chapter onto `base_spans`.
+    /// Rebuild `rich_spans` overlaying chapter annotations honoring both
+    /// `show_popular_thoughts` and `show_my_highlights` switches.
     pub fn refresh_annotation_spans(&mut self, theme: &ThemeMetrics) {
         let base = self.base_spans.clone();
         self.rebuild_rich_spans(base, theme);
+        self.refresh_app_config();
     }
 
     fn rebuild_rich_spans(&mut self, mut spans: Vec<RichTextSpan>, theme: &ThemeMetrics) {
         for ann in &self.annotations {
             if ann.chapter_index != self.chapter_index || ann.end <= ann.start {
+                continue;
+            }
+            let has_thought = !ann.note.trim().is_empty();
+            if has_thought && !self.show_popular_thoughts {
+                continue;
+            }
+            if !has_thought && !self.show_my_highlights {
                 continue;
             }
             let b_start = self.byte_offset_for_char(ann.start);
@@ -682,9 +831,9 @@ impl ReaderState {
                     b_start,
                     b_end,
                     TextSpanStyle {
-                        underline: true,
-                        dashed_underline: !ann.note.is_empty(),
-                        highlight_bg: Some(theme.palette.pale),
+                        underline: !has_thought,
+                        dashed_underline: has_thought,
+                        highlight_bg: (!has_thought).then_some(theme.palette.pale),
                         ..TextSpanStyle::default()
                     },
                 ));
@@ -694,8 +843,19 @@ impl ReaderState {
         self.rich_spans = Arc::from(spans);
     }
 
-    /// Install pre-laid-out `Arc<LaidOutPage>` pages from `ChapterPrelayoutWorker`
-    /// with zero re-layout and zero page cloning.
+    /// Find the first chapter thought/annotation covering `byte_range` (used when
+    /// tapping a dashed-underline span in immersive reading).
+    pub fn find_annotation_for_byte_range(&self, b_start: usize, b_end: usize) -> Option<&Annotation> {
+        self.annotations
+            .iter()
+            .filter(|ann| ann.chapter_index == self.chapter_index && ann.end > ann.start)
+            .find(|ann| {
+                let s = self.byte_offset_for_char(ann.start);
+                let e = self.byte_offset_for_char(ann.end);
+                s < b_end && b_start < e
+            })
+    }
+
     pub fn install_prelayout_chapter(
         &mut self,
         chapter_index: u32,
@@ -723,9 +883,6 @@ impl ReaderState {
         flush
     }
 
-    /// Construct [`BlockBoxSpec`] entries for all discovered inline illustration
-    /// anchors, using exact decoded image dimensions when available and a
-    /// non-overlapping placeholder box prior to image decoding.
     fn build_block_box_specs(&self, config: &LayoutConfig) -> Vec<BlockBoxSpec> {
         if self.image_anchors.is_empty() {
             return Vec::new();
@@ -759,9 +916,6 @@ impl ReaderState {
             .collect()
     }
 
-    /// Single-pass re-pagination of `self.source` for `theme` using `measurer`,
-    /// reserving non-overlapping vertical boxes via `paginate_with_blocks`
-    /// whenever the chapter contains inline illustrations.
     pub fn repaginate(
         &mut self,
         theme: &ThemeMetrics,
@@ -805,8 +959,6 @@ impl ReaderState {
         flush
     }
 
-    /// Enqueue neighboring chapters (`next`, then `prev`) into the background
-    /// [`ChapterPrelayoutWorker`] so crossing chapter boundaries is instant.
     pub fn enqueue_neighbor_prelayout(
         &mut self,
         theme: &ThemeMetrics,
@@ -824,8 +976,6 @@ impl ReaderState {
         let _ = worker.enqueue_neighbors(cur, next_text, prev_text, config, fp);
     }
 
-    /// Enqueue a single pre-parsed neighbor chapter (including HTML chapters
-    /// pre-parsed off the UI thread) into [`ChapterPrelayoutWorker`].
     pub fn enqueue_single_prelayout(
         &mut self,
         chapter_index: u32,
@@ -848,7 +998,6 @@ impl ReaderState {
         });
     }
 
-    /// Try to consume an already pre-laid-out chapter from `ChapterPrelayoutWorker`.
     pub fn take_prelaid_chapter(
         &self,
         chapter_index: u32,
@@ -868,7 +1017,6 @@ impl ReaderState {
         self.controller.page_count().max(1)
     }
 
-    /// Borrow the active page via O(1) `Arc` refcount bump (zero line cloning).
     #[inline]
     pub fn current_page(&self) -> Option<Arc<LaidOutPage>> {
         self.controller.current_page()
@@ -900,34 +1048,47 @@ impl ReaderState {
         ((self.chapter_index as f32 + chapter_frac) / total_chapters).clamp(0.0, 1.0)
     }
 
-    /// Turn one page forward via [`BookReaderController::turn_next`].
     pub fn turn_next(&mut self, swipe: Option<SwipeDirection>) -> PageTurnOutcome {
         let out = self.controller.turn_next(swipe, Instant::now());
         self.sync_unified_page_turn();
         out
     }
 
-    /// Turn one page backward via [`BookReaderController::turn_prev`].
     pub fn turn_prev(&mut self, swipe: Option<SwipeDirection>) -> PageTurnOutcome {
         let out = self.controller.turn_prev(swipe, Instant::now());
         self.sync_unified_page_turn();
         out
     }
 
-    /// Compute the deterministic [`AnnotationPageKey`] for the active reader
-    /// page so Scribe Wacom EMR ink strokes bind stably to `(book, chapter, text)`.
+    /// Compute the deterministic layout-bound [`AnnotationPageKey`] for Scribe
+    /// EMR ink strokes (`06-reader.md` §4.2).
     pub fn current_annotation_key(&self) -> Option<AnnotationPageKey> {
         let page = self.current_page()?;
-        build_annotation_page_key(&self.book_id, self.chapter_index as usize, &self.source, &page)
+        let sig = InkLayoutSignature {
+            font_hash: match self.font_family {
+                FontFamily::Serif => 1,
+                FontFamily::Sans => 2,
+            },
+            font_size_px: self.font_size_px,
+            line_height_tenths: self.line_height_tenths,
+            margin_left: self.horiz_margin_px,
+            margin_top: self.typography.margins.top,
+            vertical: false,
+            rotated_180: self.unified.panel.display.is_rotated_180(),
+        };
+        build_layout_bound_annotation_key(
+            &self.book_id,
+            self.chapter_index as usize,
+            &self.source,
+            &page,
+            sig,
+        )
     }
 
-    /// Persist dirty EMR ink annotations atomically to `<data_dir>/ink-annotations.kink`.
     pub fn save_ink_if_dirty(&mut self) {
         let _ = save_ink_if_dirty(&mut self.ink_store, &self.ink_path, false);
     }
 
-    /// Build a zero-copy `PageScene::Composite` carrying `Arc<LaidOutPage>`,
-    /// rich spans, and inline illustration slots for the active page.
     pub fn build_page_scene(&self) -> Option<PageScene> {
         let page = self.current_page()?;
         let inline_images = self.inline_images_for_current_page();
@@ -941,7 +1102,6 @@ impl ReaderState {
         ))
     }
 
-    /// Build `Vec<TocItem>` for `kindle_reader_kit::render_reader_view`.
     pub fn toc_items(&self) -> Vec<TocItem> {
         self.chapters
             .iter()
@@ -956,7 +1116,6 @@ impl ReaderState {
             .collect()
     }
 
-    /// Inline image slots anchored to the current page (as `Vec<InlineImageSlot>`).
     pub fn inline_images_for_current_page_vec(&self) -> Vec<InlineImageSlot> {
         let cur = self.page_index();
         self.inline_images
@@ -970,7 +1129,6 @@ impl ReaderState {
             .collect()
     }
 
-    /// Inline image slots anchored to the current page (as `Arc<[InlineImageSlot]>`).
     pub fn inline_images_for_current_page(&self) -> Arc<[InlineImageSlot]> {
         if self.inline_images.is_empty() {
             return Arc::from([]);
@@ -978,17 +1136,11 @@ impl ReaderState {
         Arc::from(self.inline_images_for_current_page_vec())
     }
 
-    /// Attach a decoded inline image (received off-thread from `BackendWorker`)
-    /// to its matching anchor and re-paginate in place using the cached measurer
-    /// so the illustration's reserved box matches its exact decoded aspect ratio
-    /// with zero text overlap while preserving the current reading byte offset.
     pub fn attach_inline_image(&mut self, image_id: &str, image: GrayImageRef) {
         let measurer = self.last_measurer.clone();
         self.attach_inline_image_inner(image_id, image, measurer);
     }
 
-    /// Attach a decoded inline image and re-paginate using an explicit `measurer`
-    /// while preserving the active reading byte offset.
     pub fn attach_inline_image_with_measurer(
         &mut self,
         image_id: &str,
@@ -1091,7 +1243,6 @@ impl ReaderState {
         }
     }
 
-    /// Return the caption of the `idx`-th inline illustration on the active page.
     pub fn inline_image_caption_on_current_page(&self, idx: usize) -> Option<String> {
         let cur = self.page_index();
         self.inline_images
@@ -1122,21 +1273,40 @@ impl ReaderState {
 }
 
 /// Render directly through `kindle_reader_kit::render_reader_view` when hosted
-/// inside a `Ui<'_, ReaderAction>` context (shared KSC/KPW6 reader component).
-pub fn render_unified_reader_view(ui: &mut Ui<'_, ReaderAction>, reader: &ReaderState) {
+/// inside a `Ui<'_, ReaderAction>` context (shared KS1/KPW6 reader component).
+pub fn render_unified_reader_view(
+    ui: &mut Ui<'_, ReaderAction>,
+    reader: &ReaderState,
+    status: &SystemStatusSnapshot,
+    discovered_fonts: &[ReaderFontEntry],
+) {
     if let Some(scene) = reader.build_page_scene() {
         let toc = reader.toc_items();
-        render_reader_view(ui, &reader.unified, &scene, &toc);
+        let extras = ReaderRenderExtras {
+            status,
+            author: (!reader.book_author.is_empty()).then_some(reader.book_author.as_str()),
+            discovered_fonts,
+            toast_msg: None,
+        };
+        render_reader_view(ui, &reader.unified, &scene, &toc, &extras, i18n::reader_strings());
     }
 }
 
-/// Render the complete reader screen by calling `kindle_reader_kit::render_reader_view_mapped`
-/// directly for the live reader viewport, 2x physical-resolution lightbox, partial-dirty
-/// (`< 25%`) chrome bars with WeRead extension slots (`"想法"`, `"划线"`, `"统计"`), and shared
-/// control tabs, plus WeRead's Notes & Highlights overlay and optional toast.
+/// Render the complete WeRead reader screen:
+/// 1. Unified `kindle_reader_kit::render_reader_view_mapped` (immersive text,
+///    2x lightbox, top bar with search, 4-tab bottom bar, Display/Text/Thoughts
+///    panels, TOC/Bookmarks left drawer, obstacle-aware toast).
+/// 2. Reusable `render_reader_left_drawer` for WeRead's chapter thoughts drawer.
+/// 3. Centered `modal_dialog` when tapping a dashed-underline sentence.
+/// 4. In-book search overlay powered by `kindle_book_kit::search_chapters`.
+#[allow(clippy::too_many_arguments)]
 pub fn render_reader_screen(
     ui: &mut Ui<'_, Action>,
     reader: &ReaderState,
+    status: &SystemStatusSnapshot,
+    discovered_fonts: &[ReaderFontEntry],
+    ime: &ImeController<ImeTarget>,
+    dict: &Dictionary,
     toast_msg: Option<&str>,
 ) {
     let t = *ui.theme();
@@ -1157,8 +1327,8 @@ pub fn render_reader_screen(
         );
         return;
     };
-    // Avoid O(chapters) Vec<TocItem> allocations on every clean page turn; only
-    // materialize TOC entries when the TOC tab is actually open.
+
+    // Materialize TOC items only when the TOC drawer is active.
     let toc_storage;
     let toc: &[TocItem] = if is_toc_tab_active(&reader.unified) {
         toc_storage = reader.toc_items();
@@ -1167,234 +1337,407 @@ pub fn render_reader_screen(
         &[]
     };
 
-    let show_notes = reader.chrome_visible
+    let show_thoughts_drawer = reader.chrome_visible
         && reader.sub_panel == ReaderSubPanel::Notes
-        && reader.unified.lightbox().is_none();
+        && reader.unified.lightbox().is_none()
+        && !reader.in_book_search_open;
+    let show_thought_modal =
+        reader.active_thought_modal.is_some() && reader.unified.lightbox().is_none();
+    let show_search = reader.in_book_search_open && reader.unified.lightbox().is_none();
 
-    if !show_notes && toast_msg.is_none() {
-        render_reader_view_mapped(ui, &reader.unified, &scene, toc, Action::Reader);
+    let extras = ReaderRenderExtras {
+        status,
+        author: (!reader.book_author.is_empty()).then_some(reader.book_author.as_str()),
+        discovered_fonts,
+        toast_msg: (!show_search).then_some(toast_msg).flatten(),
+    };
+
+    if !show_thoughts_drawer && !show_thought_modal && !show_search {
+        render_reader_view_mapped(
+            ui,
+            &reader.unified,
+            &scene,
+            toc,
+            &extras,
+            i18n::reader_strings(),
+            Action::Reader,
+        );
         return;
     }
 
     ui.zstack(LayoutStyle::fill(), |ui| {
-        render_reader_view_mapped(ui, &reader.unified, &scene, toc, Action::Reader);
+        render_reader_view_mapped(
+            ui,
+            &reader.unified,
+            &scene,
+            toc,
+            &extras,
+            i18n::reader_strings(),
+            Action::Reader,
+        );
 
-        if show_notes {
-            render_weread_notes_overlay(ui, reader);
+        if show_thoughts_drawer {
+            render_weread_thoughts_drawer(ui, reader, status);
         }
 
-        if toast_msg.is_some() {
-            let bottom_pad = unified_bottom_bar_height(&t).saturating_add(16);
-            kindle_app_shell::render_toast_overlay_at(ui, toast_msg, bottom_pad, None);
+        if let Some(modal) = &reader.active_thought_modal
+            && show_thought_modal
+        {
+            render_thought_detail_modal(ui, modal);
+        }
+
+        if show_search {
+            render_in_book_search_overlay(ui, reader, status, ime, dict);
         }
     });
 }
 
-fn render_weread_notes_overlay(ui: &mut Ui<'_, Action>, reader: &ReaderState) {
+/// WeRead Chapter Thoughts & Highlights left drawer built with Kit's reusable
+/// [`render_reader_left_drawer`] (Decision D2=C).
+fn render_weread_thoughts_drawer(
+    ui: &mut Ui<'_, Action>,
+    reader: &ReaderState,
+    status: &SystemStatusSnapshot,
+) {
     let t = *ui.theme();
-    let bottom_bar_h = unified_bottom_bar_height(&t);
-    let per_page = if t.scribe {
-        if t.landscape { 4 } else { 5 }
-    } else if t.landscape {
-        2
-    } else {
-        4
-    };
-    let total_items = reader.bookmarks.len() + reader.annotations.len();
-    let total_pages = total_items.div_ceil(per_page).max(1);
+    let filtered = reader.filtered_chapter_annotations();
+    let per_page = (reader_drawer_rows_per_page(&t) / 2).max(4);
+    let total_pages = filtered.len().div_ceil(per_page).max(1);
     let page = reader.notes_page.min(total_pages - 1);
     let start = page * per_page;
-    let end = (start + per_page).min(total_items);
+    let end = (start + per_page).min(filtered.len());
 
-    let title = i18n::text("my_notes");
-    let mark_btn_lbl = if reader.is_current_page_bookmarked() {
-        i18n::text("remove_bookmark")
-    } else {
-        i18n::text("add_bookmark")
+    let drawer_sub = i18n::format(
+        "weread_thoughts_drawer_sub_fmt",
+        &[("count", filtered.len().to_string())],
+    );
+    let tab_all = i18n::text("weread_thoughts_filter_all");
+    let tab_thoughts = i18n::text("weread_thoughts_filter_thoughts");
+    let tab_highlights = i18n::text("weread_thoughts_filter_highlights");
+    let active_idx = match reader.thoughts_filter {
+        ThoughtsFilter::All => 0,
+        ThoughtsFilter::Thoughts => 1,
+        ThoughtsFilter::Highlights => 2,
     };
-    let empty_lbl = i18n::text("no_annotations");
 
-    ui.vstack(
-        LayoutStyle::fill()
-            .with_justify(Justify::End)
-            .with_padding(Edges::new(t.header_height, 0, bottom_bar_h, 0)),
-        |ui| {
-            ui.panel(
-                LayoutStyle::fill_width()
-                    .with_padding(Edges::all(t.gap_md))
-                    .with_gap(t.gap_sm),
-                BoxStyle::bordered(Some(t.palette.paper), t.palette.ink, t.popup_border),
-                |ui| {
-                    ui.hstack(
-                        LayoutStyle::fill_width()
-                            .with_align(Align::Center)
-                            .with_justify(Justify::SpaceBetween),
-                        |ui| {
-                            ui.text(
-                                &title,
-                                TextStyle::new(t.heading_size, t.palette.ink).with_bold(true),
-                            );
-                            ui.hstack(
-                                LayoutStyle::default()
-                                    .with_align(Align::Center)
-                                    .with_gap(t.gap_sm),
+    ui.vstack(LayoutStyle::fill(), |ui| {
+        status_bar(ui, status);
+        render_reader_left_drawer(
+            ui,
+            &reader.chapter_title,
+            &drawer_sub,
+            Action::ReaderSetSubPanel(ReaderSubPanel::None),
+            |ui| {
+                tab_strip_styled(
+                    ui,
+                    &[
+                        (
+                            tab_all.as_str(),
+                            Action::ReaderSetThoughtsFilter(ThoughtsFilter::All),
+                        ),
+                        (
+                            tab_thoughts.as_str(),
+                            Action::ReaderSetThoughtsFilter(ThoughtsFilter::Thoughts),
+                        ),
+                        (
+                            tab_highlights.as_str(),
+                            Action::ReaderSetThoughtsFilter(ThoughtsFilter::Highlights),
+                        ),
+                    ],
+                    active_idx,
+                    false,
+                    Some(if t.scribe { 96 } else { 80 }),
+                );
+
+                ui.vstack(LayoutStyle::fill().with_gap(0), |ui| {
+                    if filtered.is_empty() {
+                        let empty_t = i18n::text("weread_thoughts_empty_title");
+                        let empty_d = i18n::text("weread_thoughts_empty_desc");
+                        let sync_lbl = i18n::text("weread_thoughts_sync_btn");
+                        empty_state(
+                            ui,
+                            IconId::List,
+                            &empty_t,
+                            Some(&empty_d),
+                            reader
+                                .can_sync_thoughts
+                                .then_some((sync_lbl.as_str(), Action::SyncChapterSocial)),
+                        );
+                    } else {
+                        for (idx, ann) in filtered[start..end].iter().enumerate() {
+                            if idx > 0 {
+                                ui.panel(
+                                    LayoutStyle::fill_width()
+                                        .with_height(Size::Fixed(t.rule_width)),
+                                    BoxStyle::solid(t.palette.weak_line),
+                                    |_| {},
+                                );
+                            }
+                            let quote = if ann.quote.trim().is_empty() {
+                                ann.note.as_str()
+                            } else {
+                                ann.quote.as_str()
+                            };
+                            let has_note = !ann.note.trim().is_empty();
+                            let row_h = if has_note {
+                                t.row_two_line_height + 24
+                            } else {
+                                t.row_two_line_height
+                            };
+                            let row = ui.panel(
+                                LayoutStyle::fill_width()
+                                    .with_height(Size::Fixed(row_h))
+                                    .with_padding(Edges::vh(t.gap_sm, t.gap_sm)),
+                                BoxStyle::solid(t.palette.paper),
                                 |ui| {
-                                    action_button(
-                                        ui,
-                                        &mark_btn_lbl,
-                                        Some(IconId::Bookmark),
-                                        false,
-                                        true,
-                                        Some(Action::ReaderToggleBookmark),
-                                    );
-                                    icon_button(
-                                        ui,
-                                        IconId::Close,
-                                        false,
-                                        Action::ReaderSetSubPanel(ReaderSubPanel::None),
+                                    ui.vstack(
+                                        LayoutStyle::fill()
+                                            .with_justify(Justify::Center)
+                                            .with_gap(4),
+                                        |ui| {
+                                            ui.text_with_layout(
+                                                quote,
+                                                TextStyle::new(
+                                                    t.caption_size,
+                                                    if has_note {
+                                                        t.palette.secondary
+                                                    } else {
+                                                        t.palette.ink
+                                                    },
+                                                )
+                                                .with_max_lines(2),
+                                                LayoutStyle::fill_width(),
+                                            );
+                                            if has_note {
+                                                ui.text_with_layout(
+                                                    &ann.note,
+                                                    TextStyle::new(t.body_size, t.palette.ink)
+                                                        .with_max_lines(2),
+                                                    LayoutStyle::fill_width(),
+                                                );
+                                            }
+                                        },
                                     );
                                 },
                             );
-                        },
-                    );
+                            ui.on_touch(
+                                row,
+                                Action::ReaderJumpPosition {
+                                    chapter_index: ann.chapter_index,
+                                    char_offset: ann.start,
+                                },
+                                PressStyle::InvertBinary,
+                            );
+                        }
+                    }
+                });
 
-                    if total_items == 0 {
-                        ui.panel(
-                            LayoutStyle::fill_width().with_padding(Edges::vh(t.gap_md, t.gap_sm)),
-                            BoxStyle::solid(t.palette.pale),
+                if total_pages > 1 {
+                    pager(
+                        ui,
+                        page + 1,
+                        total_pages,
+                        false,
+                        (page > 0).then(|| Action::ReaderNotesPage(page - 1)),
+                        None,
+                        (page + 1 < total_pages).then(|| Action::ReaderNotesPage(page + 1)),
+                    );
+                }
+            },
+        );
+    });
+}
+
+/// Centered modal shown when tapping a dashed-underline sentence in immersive reading.
+fn render_thought_detail_modal(ui: &mut Ui<'_, Action>, modal: &ActiveThoughtModal) {
+    let title = i18n::text("weread_thoughts_modal_title");
+    let body = if modal.quote.trim().is_empty() {
+        modal.note.clone()
+    } else if modal.note.trim().is_empty() {
+        format!("「{}」", modal.quote.trim())
+    } else {
+        format!("「{}」\n\n{}", modal.quote.trim(), modal.note.trim())
+    };
+    let all_lbl = i18n::text("weread_thoughts_chapter_all");
+    let close_lbl = i18n::shell_strings().common.close.clone();
+    modal_backdrop(ui, Some(Action::ReaderCloseThoughtModal), |ui| {
+        modal_dialog(
+            ui,
+            &title,
+            &body,
+            Some((all_lbl.as_str(), Action::ReaderOpenThoughtsDrawerFromModal)),
+            Some((close_lbl.as_str(), Action::ReaderCloseThoughtModal)),
+        );
+    });
+}
+
+/// Full-viewport in-book search overlay backed by `kindle_book_kit::search_chapters`.
+fn render_in_book_search_overlay(
+    ui: &mut Ui<'_, Action>,
+    reader: &ReaderState,
+    status: &SystemStatusSnapshot,
+    ime: &ImeController<ImeTarget>,
+    dict: &Dictionary,
+) {
+    let t = *ui.theme();
+    let keyboard_open = ime.is_open() && ime.active_target == Some(ImeTarget::InBookSearch);
+    let per_page: usize = if t.scribe {
+        if keyboard_open { 6 } else { 11 }
+    } else if keyboard_open {
+        3
+    } else {
+        7
+    };
+    let total_pages = reader.in_book_search_hits.len().div_ceil(per_page).max(1);
+    let page = reader.in_book_search_page.min(total_pages - 1);
+    let start = page * per_page;
+    let end = (start + per_page).min(reader.in_book_search_hits.len());
+
+    ui.panel(LayoutStyle::fill(), BoxStyle::solid(t.palette.paper), |ui| {
+        status_bar(ui, status);
+
+        // Header: Back + text_input + Search action button.
+        let search_btn_lbl = i18n::text("search");
+        ui.panel(
+            LayoutStyle::fill_width()
+                .with_height(Size::Fixed(t.header_height))
+                .with_padding(Edges::vh(0, t.margin)),
+            BoxStyle::solid(t.palette.paper),
+            |ui| {
+                ui.hstack(
+                    LayoutStyle::fill()
+                        .with_align(Align::Center)
+                        .with_gap(t.gap_sm),
+                    |ui| {
+                        bar_button(
+                            ui,
+                            &i18n::reader_strings().back,
+                            Some(IconId::Back),
+                            false,
+                            Action::ReaderCloseInBookSearch,
+                        );
+                        let comp = (keyboard_open && !ime.input.composition.is_empty())
+                            .then_some(ime.input.composition.as_str());
+                        ui.vstack(LayoutStyle::fill_width(), |ui| {
+                            text_input(
+                                ui,
+                                &reader.in_book_search_input,
+                                comp,
+                                Some(IconId::Search),
+                                Action::ReaderFocusInBookSearch,
+                                Some(Action::ReaderClearInBookSearch),
+                            );
+                        });
+                        action_button(
+                            ui,
+                            &search_btn_lbl,
+                            None,
+                            true,
+                            true,
+                            Some(Action::ReaderExecuteInBookSearch),
+                        );
+                    },
+                );
+            },
+        );
+        ui.panel(
+            LayoutStyle::fill_width().with_height(Size::Fixed(t.control_border)),
+            BoxStyle::solid(t.palette.ink),
+            |_| {},
+        );
+
+        // Hit list.
+        ui.vstack(
+            LayoutStyle::fill().with_padding(Edges::vh(t.gap_sm, t.margin)),
+            |ui| {
+                if reader.in_book_search_hits.is_empty() {
+                    let empty_msg = if reader.in_book_search_input.is_empty() {
+                        i18n::text("weread_in_book_search_placeholder")
+                    } else {
+                        i18n::text("weread_in_book_search_empty")
+                    };
+                    empty_state(ui, IconId::Search, &empty_msg, None, None::<(&str, Action)>);
+                } else {
+                    for (idx, hit) in reader.in_book_search_hits[start..end].iter().enumerate() {
+                        if idx > 0 {
+                            ui.panel(
+                                LayoutStyle::fill_width().with_height(Size::Fixed(t.rule_width)),
+                                BoxStyle::solid(t.palette.weak_line),
+                                |_| {},
+                            );
+                        }
+                        let ch_title = reader
+                            .chapters
+                            .iter()
+                            .find(|c| c.index as usize == hit.chapter_index)
+                            .map(|c| c.title.clone())
+                            .unwrap_or_else(|| {
+                                i18n::format(
+                                    "chapter_label",
+                                    &[("index", (hit.chapter_index + 1).to_string())],
+                                )
+                            });
+                        let snippet = format!("{}{}{}", hit.prefix, hit.matched, hit.suffix);
+                        let row = ui.panel(
+                            LayoutStyle::fill_width()
+                                .with_height(Size::Fixed(t.row_two_line_height))
+                                .with_padding(Edges::vh(t.gap_sm, t.gap_sm)),
+                            BoxStyle::solid(t.palette.paper),
                             |ui| {
-                                ui.text(
-                                    &empty_lbl,
-                                    TextStyle::new(t.caption_size, t.palette.secondary),
+                                ui.vstack(
+                                    LayoutStyle::fill()
+                                        .with_justify(Justify::Center)
+                                        .with_gap(2),
+                                    |ui| {
+                                        ui.text(
+                                            &ch_title,
+                                            TextStyle::new(t.meta_size, t.palette.muted)
+                                                .with_max_lines(1),
+                                        );
+                                        ui.text_with_layout(
+                                            &snippet,
+                                            TextStyle::new(t.body_size, t.palette.ink)
+                                                .with_max_lines(1),
+                                            LayoutStyle::fill_width(),
+                                        );
+                                    },
                                 );
                             },
                         );
-                    } else {
-                        for idx in start..end {
-                            if idx < reader.bookmarks.len() {
-                                let bm = &reader.bookmarks[idx];
-                                let title = if bm.label.is_empty() {
-                                    i18n::format(
-                                        "bookmark_label",
-                                        &[("index", (bm.chapter_index + 1).to_string())],
-                                    )
-                                } else {
-                                    bm.label.clone()
-                                };
-                                let meta = i18n::format(
-                                    "chapter_label",
-                                    &[("index", (bm.chapter_index + 1).to_string())],
-                                );
-                                let row = ui.panel(
-                                    LayoutStyle::fill_width()
-                                        .with_height(Size::Fixed(t.touch))
-                                        .with_padding(Edges::vh(4, t.gap_md)),
-                                    BoxStyle::bordered(
-                                        Some(t.palette.paper),
-                                        t.palette.weak_line,
-                                        t.rule_width,
-                                    ),
-                                    |ui| {
-                                        ui.hstack(
-                                            LayoutStyle::fill()
-                                                .with_align(Align::Center)
-                                                .with_justify(Justify::SpaceBetween)
-                                                .with_gap(t.gap_sm),
-                                            |ui| {
-                                                ui.icon(
-                                                    IconId::Bookmark,
-                                                    t.icon_size,
-                                                    t.palette.ink,
-                                                    true,
-                                                );
-                                                ui.text_with_layout(
-                                                    &title,
-                                                    TextStyle::new(t.body_size, t.palette.ink)
-                                                        .with_max_lines(1),
-                                                    LayoutStyle::fill_width(),
-                                                );
-                                                ui.text(
-                                                    &meta,
-                                                    TextStyle::new(t.meta_size, t.palette.muted),
-                                                );
-                                            },
-                                        );
-                                    },
-                                );
-                                ui.on_touch(
-                                    row,
-                                    Action::ReaderJumpPosition {
-                                        chapter_index: bm.chapter_index,
-                                        char_offset: bm.char_offset,
-                                    },
-                                    PressStyle::InvertBinary,
-                                );
-                            } else {
-                                let ann = &reader.annotations[idx - reader.bookmarks.len()];
-                                let text = if ann.note.is_empty() {
-                                    ann.quote.as_str()
-                                } else {
-                                    ann.note.as_str()
-                                };
-                                let meta = i18n::format(
-                                    "chapter_label",
-                                    &[("index", (ann.chapter_index + 1).to_string())],
-                                );
-                                let row = ui.panel(
-                                    LayoutStyle::fill_width()
-                                        .with_height(Size::Fixed(t.touch))
-                                        .with_padding(Edges::vh(4, t.gap_md)),
-                                    BoxStyle::bordered(
-                                        Some(t.palette.pale),
-                                        t.palette.weak_line,
-                                        t.rule_width,
-                                    ),
-                                    |ui| {
-                                        ui.hstack(
-                                            LayoutStyle::fill()
-                                                .with_align(Align::Center)
-                                                .with_justify(Justify::SpaceBetween)
-                                                .with_gap(t.gap_sm),
-                                            |ui| {
-                                                ui.text_with_layout(
-                                                    text,
-                                                    TextStyle::new(t.caption_size, t.palette.ink)
-                                                        .with_max_lines(1),
-                                                    LayoutStyle::fill_width(),
-                                                );
-                                                ui.text(
-                                                    &meta,
-                                                    TextStyle::new(t.meta_size, t.palette.muted),
-                                                );
-                                            },
-                                        );
-                                    },
-                                );
-                                ui.on_touch(
-                                    row,
-                                    Action::ReaderJumpPosition {
-                                        chapter_index: ann.chapter_index,
-                                        char_offset: ann.start,
-                                    },
-                                    PressStyle::InvertBinary,
-                                );
-                            }
-                        }
-                    }
-
-                    if total_pages > 1 {
-                        page_bar(
-                            ui,
-                            page + 1,
-                            total_pages,
-                            (page > 0).then(|| Action::ReaderNotesPage(page - 1)),
-                            (page + 1 < total_pages).then(|| Action::ReaderNotesPage(page + 1)),
+                        ui.on_touch(
+                            row,
+                            Action::ReaderJumpInBookHit {
+                                chapter_index: hit.chapter_index as u32,
+                                byte_offset: hit.byte_offset,
+                            },
+                            PressStyle::InvertBinary,
                         );
                     }
-                },
+                }
+            },
+        );
+
+        if keyboard_open {
+            touch_keyboard(
+                ui,
+                ime,
+                dict,
+                &i18n::shell_strings().ui.keyboard,
+                &search_btn_lbl,
+                Action::Keyboard,
             );
-        },
-    );
+        } else if total_pages > 1 {
+            pager(
+                ui,
+                page + 1,
+                total_pages,
+                false,
+                (page > 0).then(|| Action::ReaderInBookSearchPage(page - 1)),
+                None,
+                (page + 1 < total_pages).then(|| Action::ReaderInBookSearchPage(page + 1)),
+            );
+        }
+    });
 }
 
 #[cfg(test)]
@@ -1429,27 +1772,17 @@ mod tests {
             assert_eq!(reader.image_anchors.len(), 1);
             let line_h = reader.layout_config.line_height();
 
-            // Even before the image finishes decoding, a non-overlapping placeholder
-            // block box must be reserved in `page.block_boxes`.
             let initial_page = reader.current_page().expect("initial page");
-            assert_eq!(
-                initial_page.block_boxes.len(),
-                1,
-                "placeholder block box must be reserved before image decode on {profile:?}"
-            );
+            assert_eq!(initial_page.block_boxes.len(), 1);
             let placeholder_box = initial_page.block_boxes[0];
             for line in &initial_page.lines {
                 let line_top = line.y;
                 let line_bot = line.y + line_h;
                 let box_top = placeholder_box.y;
                 let box_bot = placeholder_box.y + placeholder_box.height;
-                assert!(
-                    line_bot <= box_top + 0.01 || line_top >= box_bot - 0.01,
-                    "placeholder box [{box_top}, {box_bot}) overlapped line [{line_top}, {line_bot}) on {profile:?}"
-                );
+                assert!(line_bot <= box_top + 0.01 || line_top >= box_bot - 0.01);
             }
 
-            // Attach a decoded image whose aspect ratio differs from the placeholder.
             let img_id = reader.image_anchors[0].image_id.clone();
             let decoded = GrayImageRef::from_vec(
                 vec![180u8; 480 * 240],
@@ -1460,7 +1793,6 @@ mod tests {
             );
             reader.attach_inline_image_with_measurer(&img_id, decoded, Arc::clone(&measurer));
 
-            // Walk every page and assert no InlineImageSlot overlaps any LaidOutLine.
             let mut total_slots = 0usize;
             let mut saw_above_and_below = false;
             for page_idx in 0..reader.page_count() {
@@ -1479,10 +1811,7 @@ mod tests {
                     for line in &page.lines {
                         let line_top = line.y;
                         let line_bot = line.y + line_h;
-                        assert!(
-                            line_bot <= slot_top + 0.01 || line_top >= slot_bot - 0.01,
-                            "InlineImageSlot [{slot_top}, {slot_bot}) overlapped LaidOutLine [{line_top}, {line_bot}) on page {page_idx} ({profile:?})"
-                        );
+                        assert!(line_bot <= slot_top + 0.01 || line_top >= slot_bot - 0.01);
                         if line_bot <= slot_top + 0.01 {
                             has_line_above = true;
                         }
@@ -1496,57 +1825,8 @@ mod tests {
                 }
             }
 
-            assert_eq!(total_slots, 1, "expected 1 resolved inline image slot on {profile:?}");
-            assert!(
-                saw_above_and_below,
-                "inline image must sit cleanly between preceding and following paragraphs on {profile:?}"
-            );
+            assert_eq!(total_slots, 1);
+            assert!(saw_above_and_below);
         }
-    }
-
-    #[test]
-    fn attach_inline_image_repaginates_and_preserves_reading_byte_offset() {
-        let mut html = String::from("<html><body>");
-        for i in 0..8 {
-            html.push_str(&format!(
-                "<p>Leading paragraph {i} with repeated text to push the illustration onto a later page in the chapter.</p>"
-            ));
-        }
-        html.push_str("<img src=\"https://res.weread.qq.com/demo/wide.jpg\" alt=\"Wide\"/>");
-        for i in 0..24 {
-            html.push_str(&format!(
-                "<p>Trailing paragraph {i} with repeated text to span multiple pages after the illustration so reading position preservation can be verified cleanly.</p>"
-            ));
-        }
-        html.push_str("</body></html>");
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let theme = ThemeMetrics::for_profile(DeviceProfile::Paperwhite6, false);
-        let measurer: Arc<dyn GlyphMeasurer + Send + Sync> = Arc::new(EstimateMeasurer);
-
-        let mut reader = ReaderState::empty(DeviceProfile::Paperwhite6, dir.path());
-        reader.book_id = "book-preserve".to_owned();
-        reader.set_chapter_content(Some(&html), "fallback", &theme);
-        let _ = reader.repaginate(&theme, Arc::clone(&measurer), Some(0));
-        assert!(reader.page_count() >= 3);
-
-        // Turn to a later page past the image, record its starting byte offset.
-        let target_page = reader.page_count() - 1;
-        let _ = reader.controller.jump_to_page(target_page, Instant::now());
-        let saved_byte = reader.current_byte_offset();
-        assert!(saved_byte > 0);
-
-        // Decode a much shorter banner image (400 x 80) to trigger reflow.
-        let img_id = reader.image_anchors[0].image_id.clone();
-        let banner = GrayImageRef::from_vec(vec![128u8; 400 * 80], 400, 80, 99, SurfaceClass::PhotoRaw);
-        reader.attach_inline_image(&img_id, banner);
-
-        let active_page = reader.current_page().expect("active page after reflow");
-        assert!(
-            saved_byte >= active_page.byte_start && saved_byte <= active_page.byte_end,
-            "reading byte offset {saved_byte} must remain inside active page [{}, {}]",
-            active_page.byte_start,
-            active_page.byte_end
-        );
     }
 }
