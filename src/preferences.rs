@@ -7,6 +7,14 @@ pub const DEFAULT_DOWNLOAD_CONCURRENCY: u32 = 8;
 pub const MAX_DOWNLOAD_CONCURRENCY: u32 = 16;
 const STARTUP_DARK_MODE_HINT_FILE: &str = "startup-dark-mode";
 const MAX_STARTUP_HINT_BYTES: u64 = 16;
+const VALID_TAP_MODES: &[&str] = &[
+    "default",
+    "mirrored",
+    "right_asym",
+    "full_next",
+    "l_shaped",
+    "swipe",
+];
 
 /// A requested image policy, separate from a device's effective processing.
 /// Off preserves the application's existing sixteen-level, non-Bayer default.
@@ -340,7 +348,7 @@ impl AppPreferences {
             "article_font" if !value.trim().is_empty() && value.len() <= 256 => {
                 self.article.font = value.into();
             }
-            "reader_tap_mode" | "tap_mode" if ["default", "mirrored", "swipe"].contains(&value) => {
+            "reader_tap_mode" | "tap_mode" if VALID_TAP_MODES.contains(&value) => {
                 self.reader.tap_mode = value.into();
             }
             "reader_refresh_interval" | "refresh_interval" => {
@@ -478,7 +486,7 @@ impl AppPreferences {
         self.reader.gap = self.reader.gap.min(2);
         self.article.weight = nearest(self.article.weight, &[300, 400, 700]);
         self.article.gap = self.article.gap.min(2);
-        if !["default", "mirrored", "swipe"].contains(&self.reader.tap_mode.as_str()) {
+        if !VALID_TAP_MODES.contains(&self.reader.tap_mode.as_str()) {
             self.reader.tap_mode = "default".into();
         }
         if ![0, 1, 6, 12].contains(&self.reader.refresh_interval) {

@@ -36,8 +36,8 @@ use kindle_hw::refresh_policy::{RefreshPolicyConfig, RefreshPreset};
 use kindle_hw::status::{SystemStatusProvider, SystemStatusSnapshot};
 use kindle_ime::{Dictionary, ImeController};
 use kindle_reader_kit::{
-    ControlProfile, NavigationRequest, PageScene, ReaderAction, ReaderDrawerState, ReaderDrawerTab,
-    ReaderFontEntry, ReaderFontSource,
+    BookmarkEntry, ControlProfile, NavigationRequest, PageScene, ReaderAction, ReaderDrawerState,
+    ReaderDrawerTab, ReaderFontEntry, ReaderFontSource,
 };
 use kindle_text_layout::GlyphMeasurer;
 
@@ -417,6 +417,7 @@ pub struct WereadEinkApp {
 
     // Detail state
     pub detail_book: Option<Book>,
+    pub detail_position: Option<ReadingPosition>,
     pub detail_chapters: Vec<Chapter>,
     pub detail_bookmarks: Vec<Bookmark>,
     pub detail_filter: DetailFilter,
@@ -557,6 +558,9 @@ impl WereadEinkApp {
         );
 
         let mut reader = ReaderState::empty(config.profile, &config.data_dir);
+        let tap_zone_preset = tap_zone_preset_from_str(&preferences.reader.tap_mode);
+        reader.controller.set_tap_zone_preset(tap_zone_preset);
+        reader.unified.set_tap_zone_preset(tap_zone_preset);
         reader.font_family = if preferences.reader.font == "hei" {
             FontFamily::Sans
         } else {
@@ -607,6 +611,7 @@ impl WereadEinkApp {
             search_jump_open: false,
             search_jump_group: 0,
             detail_book: None,
+            detail_position: None,
             detail_chapters: Vec::new(),
             detail_bookmarks: Vec::new(),
             detail_filter: DetailFilter::All,
@@ -616,7 +621,7 @@ impl WereadEinkApp {
             detail_jump_group: 0,
             detail_synopsis_open: false,
             settings_active_group: is_scribe.then_some(0),
-            tap_zone_preset: TapZonePreset::StandardThreeZone,
+            tap_zone_preset,
             show_tap_zones_dialog: false,
             show_clear_cache_dialog: false,
             show_logout_dialog: false,
@@ -836,7 +841,8 @@ impl WereadEinkApp {
             .collect();
 
         match self.library_sort {
-            ShelfSort::Recent | ShelfSort::Updated => {}
+            ShelfSort::Recent => {}
+            ShelfSort::Updated => items.sort_by(|a, b| b.updated.cmp(&a.updated)),
             ShelfSort::Title => items.sort_by(|a, b| a.title.cmp(&b.title)),
             ShelfSort::Progress => items.sort_by(|a, b| {
                 b.progress
@@ -906,6 +912,7 @@ impl WereadEinkApp {
 
     pub fn open_detail(&mut self, book_id: &str) {
         self.detail_book = self.store.book(book_id).ok().flatten();
+        self.detail_position = self.store.position(book_id).ok().flatten();
         if let Some(ref b) = self.detail_book
             && !self.covers.is_probed(&b.id)
             && !b.cover_url.is_empty()
@@ -965,9 +972,12 @@ impl WereadEinkApp {
         self.reader.toc_page = 0;
         self.reader.notes_page = 0;
         self.reader.reset_for_book(book_id, &book_title, chapter_count);
+        self.reader.controller.set_tap_zone_preset(self.tap_zone_preset);
+        self.reader.unified.set_tap_zone_preset(self.tap_zone_preset);
         self.sync_reader_display_settings();
 
         self.load_reader_chapter(target_chapter, target_char, false, theme);
+        self.sync_unified_bookmarks();
         self.screen = Screen::Reader;
         self.show_sort_popover = false;
     }
@@ -1147,6 +1157,7 @@ impl WereadEinkApp {
 
         // Enqueue neighboring chapters (both plain text AND HTML sidecars) into
         // `ChapterPrelayoutWorker` for instant chapter transitions.
+        self.sync_unified_bookmarks();
         self.enqueue_neighbor_chapters(theme);
     }
 
@@ -1363,18 +1374,78 @@ impl WereadEinkApp {
         }
     }
 
+    fn sync_unified_bookmarks(&mut self) {
+        let entries: Vec<BookmarkEntry> = self
+            .reader
+            .bookmarks
+            .iter()
+            .map(|bm| {
+                let ch_title = self
+                    .reader
+                    .chapters
+                    .iter()
+                    .find(|c| c.index == bm.chapter_index)
+                    .map(|c| c.title.clone())
+                    .unwrap_or_else(|| {
+                        i18n::format(
+                            "chapter_label",
+                            &[("index", (bm.chapter_index + 1).to_string())],
+                        )
+                    });
+                let in_current_chapter = bm.chapter_index == self.reader.chapter_index;
+                let page_index = if in_current_chapter {
+                    self.reader.page_index_for_char_offset(bm.char_offset)
+                } else {
+                    0
+                };
+                let label = if bm.label.trim().is_empty() {
+                    ch_title.clone()
+                } else {
+                    bm.label.clone()
+                };
+                let location_meta = if in_current_chapter {
+                    let page_str = i18n::format(
+                        "suite.list.jump_page_fmt",
+                        &[("page", (page_index + 1).to_string())],
+                    );
+                    if label.starts_with(&ch_title) {
+                        page_str
+                    } else {
+                        format!("{ch_title} · {page_str}")
+                    }
+                } else if label == ch_title {
+                    i18n::format(
+                        "chapter_label",
+                        &[("index", (bm.chapter_index + 1).to_string())],
+                    )
+                } else {
+                    ch_title
+                };
+                BookmarkEntry {
+                    chapter_index: bm.chapter_index as usize,
+                    page_index,
+                    byte_offset: bm.char_offset as usize,
+                    label,
+                    location_meta,
+                }
+            })
+            .collect();
+        self.reader.unified.set_bookmarks(entries);
+    }
+
     fn toggle_current_bookmark(&mut self) {
         if self.reader.book_id.is_empty() {
             return;
         }
-        let cur_char = self.reader.current_char_offset();
+        let (cur_char, page_end_char) = self.reader.current_page_char_range();
         let existing_id = self
             .reader
             .bookmarks
             .iter()
             .find(|bm| {
                 bm.chapter_index == self.reader.chapter_index
-                    && bm.char_offset.abs_diff(cur_char) < 256
+                    && ((bm.char_offset >= cur_char && bm.char_offset <= page_end_char)
+                        || bm.char_offset.abs_diff(cur_char) < 256)
             })
             .map(|bm| bm.id.clone());
 
@@ -1382,6 +1453,19 @@ impl WereadEinkApp {
             let _ = self.store.delete_bookmark(&id);
             self.toast = Some(i18n::text("bookmark_removed"));
         } else {
+            let excerpt = self.reader.current_page_excerpt();
+            let label = if excerpt.is_empty() {
+                format!(
+                    "{} · {}",
+                    self.reader.chapter_title,
+                    i18n::format(
+                        "suite.list.jump_page_fmt",
+                        &[("page", (self.reader.page_index() + 1).to_string())],
+                    )
+                )
+            } else {
+                excerpt
+            };
             let bm = Bookmark {
                 id: format!(
                     "bm-{}-{}-{}",
@@ -1390,24 +1474,14 @@ impl WereadEinkApp {
                 book_id: self.reader.book_id.clone(),
                 chapter_index: self.reader.chapter_index,
                 char_offset: cur_char,
-                label: format!(
-                    "{} (p.{})",
-                    self.reader.chapter_title,
-                    self.reader.page_index() + 1
-                ),
+                label,
                 created_at: Utc::now().timestamp(),
             };
             let _ = self.store.save_bookmark(&bm);
             self.toast = Some(i18n::text("bookmark_added"));
         }
         self.reader.bookmarks = load_bounded_bookmarks(&self.store, &self.reader.book_id, 64);
-        if self.reader.unified.is_current_bookmarked() != self.reader.is_current_page_bookmarked() {
-            let _ = self.reader.unified.apply_action(
-                ReaderAction::ToggleBookmark,
-                None,
-                Instant::now(),
-            );
-        }
+        self.sync_unified_bookmarks();
     }
 
     /// Initiate a real WeRead QR login flow (`LoginFlow::begin` + background
@@ -1640,6 +1714,7 @@ impl WereadEinkApp {
                 return;
             }
             ReaderAction::CloseDrawer => {
+                self.reader.chrome_visible = false;
                 self.reader.sub_panel = ReaderSubPanel::None;
                 ctx.request_refresh(res.refresh_intent);
                 return;
@@ -1665,6 +1740,17 @@ impl WereadEinkApp {
             }
             ReaderAction::ToggleBookmark => {
                 self.toggle_current_bookmark();
+                ctx.request_refresh(res.refresh_intent);
+                return;
+            }
+            ReaderAction::RemoveBookmark(idx) => {
+                if let Some(bm) = self.reader.bookmarks.get(idx).cloned() {
+                    let _ = self.store.delete_bookmark(&bm.id);
+                    self.reader.bookmarks =
+                        load_bounded_bookmarks(&self.store, &self.reader.book_id, 64);
+                    self.sync_unified_bookmarks();
+                    self.toast = Some(i18n::text("bookmark_removed"));
+                }
                 ctx.request_refresh(res.refresh_intent);
                 return;
             }
@@ -1715,8 +1801,22 @@ impl WereadEinkApp {
                 ctx.request_refresh(res.refresh_intent);
                 return;
             }
+            ReaderAction::UndoInkStroke => {
+                if let Some(page_key) = self.reader.current_annotation_key() {
+                    self.reader.ink_store.undo_last_stroke(&page_key);
+                }
+                ctx.request_refresh(res.refresh_intent);
+                return;
+            }
+            ReaderAction::ClearPageInk => {
+                if let Some(page_key) = self.reader.current_annotation_key() {
+                    self.reader.ink_store.clear_page(&page_key);
+                }
+                ctx.request_refresh(res.refresh_intent);
+                return;
+            }
             ReaderAction::ToggleRotate180 => {
-                ctx.dispatch(Action::TogglePortrait180);
+                ctx.request_refresh(RefreshIntent::CleanFlash);
                 return;
             }
             ReaderAction::ImportFont => {
@@ -1761,7 +1861,8 @@ impl WereadEinkApp {
                     self.reader.chrome_visible = false;
                     self.reader.sub_panel = ReaderSubPanel::None;
                     self.flush_reader_progress_and_cancel_timer(ctx);
-                    self.load_reader_chapter(bm.chapter_index as u32, 0, false, theme);
+                    let char_offset = bm.byte_offset.min(u32::MAX as usize) as u32;
+                    self.load_reader_chapter(bm.chapter_index as u32, char_offset, false, theme);
                     self.flush_reader_progress_local();
                     ctx.request_refresh(res.refresh_intent);
                     return;
@@ -1840,6 +1941,26 @@ impl WereadEinkApp {
             ReaderSubPanel::None
         };
         ctx.request_refresh(res.refresh_intent);
+    }
+}
+
+fn tap_zone_preset_to_str(preset: TapZonePreset) -> &'static str {
+    match preset {
+        TapZonePreset::StandardThreeZone => "default",
+        TapZonePreset::AsymmetricRightHanded => "right_asym",
+        TapZonePreset::FullScreenAdvance => "full_next",
+        TapZonePreset::LShaped => "l_shaped",
+        TapZonePreset::SwipeOnly => "swipe",
+    }
+}
+
+fn tap_zone_preset_from_str(value: &str) -> TapZonePreset {
+    match value {
+        "right_asym" => TapZonePreset::AsymmetricRightHanded,
+        "full_next" => TapZonePreset::FullScreenAdvance,
+        "l_shaped" => TapZonePreset::LShaped,
+        "swipe" => TapZonePreset::SwipeOnly,
+        _ => TapZonePreset::StandardThreeZone,
     }
 }
 
@@ -2093,6 +2214,7 @@ impl EinkApp for WereadEinkApp {
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }
             Action::ClearRecentQueries => {
+                let _ = self.store.clear_recent_queries();
                 self.recent_queries.clear();
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }
@@ -2234,12 +2356,18 @@ impl EinkApp for WereadEinkApp {
             Action::SelectTapZonePreset(preset) => {
                 self.tap_zone_preset = preset;
                 self.reader.controller.set_tap_zone_preset(preset);
+                self.reader.unified.set_tap_zone_preset(preset);
+                self.preferences.reader.tap_mode = tap_zone_preset_to_str(preset).to_owned();
+                self.save_preferences();
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }
             Action::RefreshDiscoveredFonts => {
                 self.discovered_fonts = load_discovered_fonts(&self.shared_store_root);
                 self.fonts_discovered = true;
-                self.toast = Some(format!("{}", self.discovered_fonts.len()));
+                self.toast = Some(i18n::format(
+                    "weread_fonts_refreshed_toast_fmt",
+                    &[("count", self.discovered_fonts.len().to_string())],
+                ));
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }
             Action::OpenClearCacheDialog => {
@@ -2248,7 +2376,13 @@ impl EinkApp for WereadEinkApp {
             }
             Action::ConfirmClearCache => {
                 self.show_clear_cache_dialog = false;
+                let _ = self.store.clear_cached_bodies();
+                let _ = fs::remove_dir_all(self.data_dir.join("chapter-html"));
+                let _ = fs::remove_dir_all(self.data_dir.join("covers"));
                 self.covers = CoverCache::for_device(theme.scribe);
+                self.reader.clear_prelayout_cache();
+                self.reader.preparsed_neighbors.clear();
+                self.reload_library();
                 self.reload_auxiliary_data();
                 self.toast = Some(i18n::text("weread_cache_cleared_toast"));
                 ctx.request_refresh(RefreshIntent::UiNormal);
@@ -2802,6 +2936,7 @@ impl EinkApp for WereadEinkApp {
                     .is_some_and(|b| b.id == book_id)
                 {
                     self.detail_book = self.store.book(&book_id).ok().flatten();
+                    self.detail_position = self.store.position(&book_id).ok().flatten();
                     self.detail_chapters =
                         self.store.chapter_metadata(&book_id).unwrap_or_default();
                     ctx.request_refresh(RefreshIntent::UiNormal);

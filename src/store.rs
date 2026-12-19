@@ -495,6 +495,19 @@ impl Store {
         Ok(())
     }
 
+    /// Clear cached chapter bodies from SQLite and reset `books.cached_chapters` to 0.
+    pub fn clear_cached_bodies(&self) -> Result<()> {
+        let tx = self.connection.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE chapters SET body = NULL, content_status = 'unknown', content_account_key = ''
+             WHERE body IS NOT NULL",
+            [],
+        )?;
+        tx.execute("UPDATE books SET cached_chapters = 0", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn save_position(&self, position: &ReadingPosition) -> Result<()> {
         validate_identifier(&position.book_id)?;
         self.connection.execute(
@@ -851,6 +864,11 @@ impl Store {
             .prepare("SELECT query FROM query_history ORDER BY sequence DESC LIMIT ?1")?;
         let rows = stmt.query_map([limit.min(MAX_RECENT_QUERIES) as i64], |row| row.get(0))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn clear_recent_queries(&self) -> Result<()> {
+        self.connection.execute("DELETE FROM query_history", [])?;
+        Ok(())
     }
 
     pub fn summary(&self) -> Result<StorageSummary> {

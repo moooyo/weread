@@ -730,12 +730,15 @@ impl ReaderState {
         now: Instant,
     ) {
         let policy = self.controller.flush_policy();
+        let tap_zone = self.unified.tap_zone_preset();
         self.controller = BookReaderController::new(book_id, chapter_count, policy);
+        self.controller.set_tap_zone_preset(tap_zone);
         let profile = self.unified.panel.profile.clone();
         let display = self.unified.panel.display;
         let mut unified = ReaderController::new(book_id, book_title, profile, now);
         unified.panel.display = display;
         unified.set_flush_policy(policy);
+        unified.set_tap_zone_preset(tap_zone);
         self.unified = unified;
         self.refresh_app_config();
         let started_utc = Utc::now().timestamp();
@@ -1252,7 +1255,7 @@ impl ReaderState {
             .and_then(|img| (!img.caption.is_empty()).then(|| img.caption.clone()))
     }
 
-    pub fn is_current_page_bookmarked(&self) -> bool {
+    pub fn current_page_char_range(&self) -> (u32, u32) {
         let cur_char = self.current_char_offset();
         let page_end_char = self
             .current_page()
@@ -1264,6 +1267,62 @@ impl ReaderState {
                 self.source[..end].chars().count() as u32
             })
             .unwrap_or(cur_char);
+        (cur_char, page_end_char)
+    }
+
+    pub fn current_page_excerpt(&self) -> String {
+        let Some(page) = self.current_page() else {
+            return String::new();
+        };
+        let mut start = page.byte_start.min(self.source.len());
+        while start < self.source.len() && !self.source.is_char_boundary(start) {
+            start += 1;
+        }
+        let mut end = page.byte_end.min(self.source.len());
+        while end > start && !self.source.is_char_boundary(end) {
+            end -= 1;
+        }
+        let raw = self.source[start..end].trim();
+        let mut out = String::new();
+        let mut prev_ws = false;
+        let mut count = 0usize;
+        for ch in raw.chars() {
+            if ch.is_whitespace() {
+                if !out.is_empty() && !prev_ws {
+                    out.push(' ');
+                    prev_ws = true;
+                }
+            } else {
+                out.push(ch);
+                prev_ws = false;
+                count += 1;
+                if count >= 32 {
+                    break;
+                }
+            }
+        }
+        out.trim().to_owned()
+    }
+
+    pub fn page_index_for_char_offset(&self, char_offset: u32) -> usize {
+        let target_byte = self.byte_offset_for_char(char_offset);
+        let cur_page = self.page_index() as isize;
+        let total = self.page_count();
+        (0..total)
+            .find(|&p| {
+                self.controller.peek_page(p as isize - cur_page).is_some_and(|pg| {
+                    if p + 1 < total {
+                        target_byte >= pg.byte_start && target_byte < pg.byte_end
+                    } else {
+                        target_byte >= pg.byte_start && target_byte <= pg.byte_end
+                    }
+                })
+            })
+            .unwrap_or(0)
+    }
+
+    pub fn is_current_page_bookmarked(&self) -> bool {
+        let (cur_char, page_end_char) = self.current_page_char_range();
         self.bookmarks.iter().any(|bm| {
             bm.chapter_index == self.chapter_index
                 && bm.char_offset >= cur_char

@@ -398,15 +398,18 @@ pub fn render_detail_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
         strings.detail.start_reading.as_str()
     };
     let pct_str = format_book_progress(book.progress, book.finished);
-    let pos_label = app
-        .detail_chapters
-        .first()
+    let current_chapter_idx = app.detail_position.as_ref().map(|p| p.chapter_index);
+    let pos_label = current_chapter_idx
+        .and_then(|idx| app.detail_chapters.iter().find(|c| c.index == idx))
+        .or_else(|| app.detail_chapters.first())
         .map(|c| c.title.clone());
 
     let status_val = if book.finished {
         i18n::text("read_finished")
-    } else {
+    } else if book.progress > 0.001 {
         i18n::text("filter_reading")
+    } else {
+        i18n::text("filter_unread")
     };
     let ch_count = book.total_chapters.max(app.detail_chapters.len() as u32);
     let chapters_val = i18n::format("weread_meta_chapters_fmt", &[("count", ch_count.to_string())]);
@@ -454,7 +457,10 @@ pub fn render_detail_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
         .detail_chapters
         .iter()
         .filter(|ch| match app.detail_filter {
-            DetailFilter::All | DetailFilter::Unread | DetailFilter::Bookmarks => true,
+            DetailFilter::All | DetailFilter::Bookmarks => true,
+            DetailFilter::Unread => {
+                !book.finished && current_chapter_idx.is_none_or(|cur| ch.index >= cur)
+            }
             DetailFilter::Cached => ch.cached,
         })
         .collect();
@@ -473,6 +479,7 @@ pub fn render_detail_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
     let end = (start + per_page).min(total_items);
 
     let cached_lbl = strings.detail.status_cached.as_str();
+    let current_lbl = i18n::text_ref("current_chapter");
     let ch_indices: Vec<String> = if is_bookmarks {
         Vec::new()
     } else {
@@ -487,24 +494,40 @@ pub fn render_detail_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
         filtered_chapters[start..end]
             .iter()
             .enumerate()
-            .map(|(i, ch)| ChapterRowModel {
-                index_label: ch_indices[i].as_str(),
-                title: &ch.title,
-                sub_line: t.scribe.then_some(strings.detail.status_unread.as_str()),
-                is_current: false,
-                is_read: false,
-                has_bookmark: false,
-                trailing: if ch.cached {
-                    ChapterTrailing::Text(cached_lbl)
+            .map(|(i, ch)| {
+                let is_current = current_chapter_idx == Some(ch.index);
+                let is_read =
+                    book.finished || current_chapter_idx.is_some_and(|cur| ch.index < cur);
+                let has_bookmark = app
+                    .detail_bookmarks
+                    .iter()
+                    .any(|bm| bm.chapter_index == ch.index);
+                let status_sub = if is_current {
+                    current_lbl
+                } else if is_read {
+                    strings.detail.status_read.as_str()
                 } else {
-                    ChapterTrailing::None
-                },
-                batch_selected: None,
-                enabled: true,
-                on_tap: Some(Action::OpenReaderForBook {
-                    book_id: book.id.clone(),
-                    chapter_index: Some(ch.index),
-                }),
+                    strings.detail.status_unread.as_str()
+                };
+                ChapterRowModel {
+                    index_label: ch_indices[i].as_str(),
+                    title: &ch.title,
+                    sub_line: t.scribe.then_some(status_sub),
+                    is_current,
+                    is_read,
+                    has_bookmark,
+                    trailing: if ch.cached {
+                        ChapterTrailing::Text(cached_lbl)
+                    } else {
+                        ChapterTrailing::None
+                    },
+                    batch_selected: None,
+                    enabled: true,
+                    on_tap: Some(Action::OpenReaderForBook {
+                        book_id: book.id.clone(),
+                        chapter_index: Some(ch.index),
+                    }),
+                }
             })
             .collect()
     };
@@ -544,8 +567,25 @@ pub fn render_detail_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
         Vec::new()
     };
 
+    let reader_strings = i18n::reader_strings();
+    let empty_bm_rows = [ChapterRowModel {
+        index_label: "",
+        title: reader_strings.drawer_bookmarks_empty_title.as_str(),
+        sub_line: Some(reader_strings.drawer_bookmarks_empty_desc.as_str()),
+        is_current: false,
+        is_read: false,
+        has_bookmark: false,
+        trailing: ChapterTrailing::None,
+        batch_selected: None,
+        enabled: false,
+        on_tap: None,
+    }];
     let catalog = if is_bookmarks {
-        DetailCatalogContent::Bookmarks(&bm_rows)
+        if bm_rows.is_empty() {
+            DetailCatalogContent::Chapters(&empty_bm_rows)
+        } else {
+            DetailCatalogContent::Bookmarks(&bm_rows)
+        }
     } else {
         DetailCatalogContent::Chapters(&ch_rows)
     };
@@ -960,7 +1000,8 @@ fn render_statistics_tab(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                     let bar_start = report.bars.len().saturating_sub(bar_count);
                     for bar in &report.bars[bar_start..] {
                         let ratio = (bar.seconds as f32) / (max_sec as f32);
-                        let mins = format!("{}m", bar.seconds / 60);
+                        let mins =
+                            i18n::format("minutes", &[("count", (bar.seconds / 60).to_string())]);
                         ui.hstack(
                             LayoutStyle::fill_width()
                                 .with_height(Size::Fixed(bar_row_h))
@@ -983,7 +1024,7 @@ fn render_statistics_tab(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                                     &mins,
                                     TextStyle::new(t.meta_size, t.palette.muted)
                                         .with_align(TextAlign::Right),
-                                    LayoutStyle::fixed(56, bar_row_h),
+                                    LayoutStyle::fixed(if t.scribe { 84 } else { 68 }, bar_row_h),
                                 );
                             },
                         );
@@ -1114,9 +1155,16 @@ pub fn render_settings_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
         t.logical_height
     );
     let font_dir_summary = Some((
-        format!("{}", app.discovered_fonts.len()),
+        i18n::format(
+            "weread_fonts_count_fmt",
+            &[("count", app.discovered_fonts.len().to_string())],
+        ),
         Action::RefreshDiscoveredFonts,
     ));
+    let shared_fonts_label = i18n::format(
+        "weread_shared_fonts_summary_fmt",
+        &[("count", app.discovered_fonts.len().to_string())],
+    );
 
     let shared_state = SharedSettingsState {
         kind: AppKind::Text,
@@ -1155,7 +1203,7 @@ pub fn render_settings_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
         cache_size_label: cache_label_owned.as_deref(),
         on_open_clear_cache: Action::OpenClearCacheDialog,
         device_label,
-        shared_fonts_label: app.font_source_label.clone(),
+        shared_fonts_label,
         app_version: format!("v{}", env!("CARGO_PKG_VERSION")),
     };
 
@@ -1237,7 +1285,7 @@ pub fn render_settings_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                     title: &strings.settings.exit_title,
                     body: &strings.settings.exit_body,
                     cancel_label: Some(&strings.common.cancel),
-                    confirm_label: &strings.common.confirm,
+                    confirm_label: &strings.common.exit,
                     on_cancel: Some(Action::CloseSettingsDialogs),
                     on_confirm: Action::Quit,
                     on_backdrop: Action::CloseSettingsDialogs,
