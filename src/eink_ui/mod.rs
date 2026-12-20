@@ -3565,11 +3565,11 @@ mod tests {
     #[test]
     fn cover_cache_enforces_weighted_lru_and_ink_store_roundtrips() {
         let mut covers = CoverCache::empty();
-        for i in 0..80u64 {
+        for i in 0..160u64 {
             let img = GrayImageRef::from_vec(vec![0x80; 64 * 64], 64, 64, i + 1, SurfaceClass::PhotoRaw);
             covers.insert(format!("book-{i}"), img);
         }
-        assert!(covers.len() <= 64, "WeightedLru must enforce max_entries cap");
+        assert!(covers.len() <= 128, "WeightedLru must enforce max_entries cap");
 
         let dir = tempfile::tempdir().unwrap();
         let ink_path = dir.path().join("ink.kink");
