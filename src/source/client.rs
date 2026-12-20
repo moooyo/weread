@@ -1127,6 +1127,10 @@ impl WeReadClient {
                 .ok_or(SourceError::InvalidResponse("reader_url"))?;
             let request = self
                 .web_request_template(Method::GET, path)?
+                .header(
+                    "Accept",
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                )
                 .header("Referer", &url);
             let response_limit = tier.map(ReaderTier::bytes).or(auth.response_limit);
             let (html, response_budget_exceeded) = self
@@ -1255,6 +1259,7 @@ impl WeReadClient {
         )?;
         let request = self
             .web_request_template(Method::POST, endpoint)?
+            .header("Accept", "application/json, text/plain, */*")
             .header("Referer", reader_url(book_id, Some(chapter_uid))?)
             .json(&payload);
         let text = self.web_text_read(request, auth, true).await?;
@@ -1907,7 +1912,8 @@ impl WeReadClient {
         {
             return Err(SourceError::WebLoginRequired);
         }
-        Ok(self
+        let is_get = method == Method::GET;
+        let mut builder = self
             .http
             .request(method, format!("{}{path}", self.web_origin()))
             .header(
@@ -1918,8 +1924,11 @@ impl WeReadClient {
                     "gzip"
                 },
             )
-            .header("Origin", WEB_ORIGIN)
-            .header("Referer", format!("{WEB_ORIGIN}/")))
+            .header("Referer", format!("{WEB_ORIGIN}/"));
+        if !is_get {
+            builder = builder.header("Origin", WEB_ORIGIN);
+        }
+        Ok(builder)
     }
 
     pub(super) fn web_request(&self, method: Method, path: &str) -> Result<RequestBuilder> {
@@ -2076,6 +2085,10 @@ fn http_client_builder(max_idle_per_host: usize) -> ClientBuilder {
             headers.insert(
                 "Accept-Encoding",
                 reqwest::header::HeaderValue::from_static("identity"),
+            );
+            headers.insert(
+                "Accept-Language",
+                reqwest::header::HeaderValue::from_static("zh-CN,zh;q=0.9"),
             );
             headers
         })

@@ -243,13 +243,15 @@ impl LoginFlow {
             url.push('=');
             url.push_str(&encode_component(code));
         }
-        let request = self
+        let mut request = self
             .http
             .get(url)
             .header("Accept", "application/json, text/plain, */*")
             .header("Referer", SKILLS_PAGE)
-            .header("Cookie", cookie_header(&state.cookies)?)
             .timeout(Duration::from_secs(8));
+        if !state.cookies.is_empty() {
+            request = request.header("Cookie", cookie_header(&state.cookies)?);
+        }
         let response = match request.send().await {
             Ok(response) => response,
             Err(error) if error.is_timeout() => return Ok(QrLoginState::Pending),
@@ -295,7 +297,10 @@ impl LoginFlow {
             "LOGIN_TIMEOUT" | "OTP_EXPIRED" => Ok(QrLoginState::Expired),
             "OTP_NOT_MATCH" => Ok(QrLoginState::CodeMismatch),
             "" => Ok(QrLoginState::Pending),
-            _ => Err(SourceError::InvalidResponse("login_state")),
+            other => {
+                kindle_diag::diagnostic!("weread: login poll pending logicCode={other}");
+                Ok(QrLoginState::Pending)
+            }
         }
     }
 
@@ -364,20 +369,38 @@ impl LoginFlow {
             self.origin(),
             encode_component(&user_vid)
         );
-        let user_info = self
+        let user_info = match self
             .authenticated_json(&user_url, &mut cookies, &user_vid, &access_token)
-            .await?;
+            .await
+        {
+            Ok(user_info) => Some(user_info),
+            Err(
+                error @ (SourceError::Api(_)
+                | SourceError::Http(400 | 401 | 403 | 404 | 500..=599)
+                | SourceError::Timeout),
+            ) => {
+                // Newly-issued QR credentials can transiently fail `/api/userInfo`
+                // on first login before session state propagates. Fall back cleanly
+                // to an empty display name instead of aborting an already-valid login.
+                kindle_diag::diagnostic!("weread: login userInfo fallback error={error}");
+                None
+            }
+            Err(error) => return Err(error),
+        };
         if generation != self.generation.load(Ordering::SeqCst) {
             return Err(SourceError::Unsupported("login_cancelled"));
         }
-        let account_name = scalar_text_at(&user_info, &["name"]);
+        let account_name_text = user_info
+            .as_ref()
+            .map(|info| scalar_text_at(info, &["name"]));
+        let account_name = account_name_text.as_ref().map_or("", |name| name.as_str());
         {
             let mut proposal = AuthSessionView::login(
                 BorrowedCookies::from_jar(&cookies)?,
                 &user_vid,
                 now_seconds(),
             );
-            proposal.account_name = account_name.as_str();
+            proposal.account_name = account_name;
             // A large account name never needs to be copied or followed by
             // another authenticated GET merely to establish its capacity.
             proposal.admit()?;
@@ -407,7 +430,7 @@ impl LoginFlow {
                             now_seconds(),
                         );
                         proposal.api_key = api_key.as_str();
-                        proposal.account_name = account_name.as_str();
+                        proposal.account_name = account_name;
                         // Both selected response fields remain borrowed through the
                         // exact encoded forecast. Only an admitted session can queue.
                         return Ok(proposal.admit()?.into_owned());
@@ -449,7 +472,7 @@ impl LoginFlow {
             &user_vid,
             now_seconds(),
         );
-        proposal.account_name = account_name.as_str();
+        proposal.account_name = account_name;
         Ok(proposal.admit()?.into_owned())
     }
 
@@ -468,9 +491,17 @@ impl LoginFlow {
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 continue;
             }
-            let value = response_json(response).await?;
-            *cookies = updated;
-            return Ok(value);
+            match response_json(response).await {
+                Ok(value) => {
+                    *cookies = updated;
+                    return Ok(value);
+                }
+                Err(SourceError::Api(_)) if attempt < 2 => {
+                    *cookies = updated;
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                }
+                Err(error) => return Err(error),
+            }
         }
         Err(SourceError::Http(401))
     }

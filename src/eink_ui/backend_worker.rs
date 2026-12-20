@@ -731,6 +731,7 @@ impl BackendWorker {
             let challenge = match flow.begin().await {
                 Ok(c) => c,
                 Err(err) => {
+                    kindle_diag::diagnostic!("weread: qr_login begin failed err={err}");
                     if shared.login_generation.load(Ordering::SeqCst) == generation {
                         shared.emit(Action::BackendQrError {
                             generation,
@@ -777,6 +778,10 @@ impl BackendWorker {
                         return;
                     }
                     Err(err) => {
+                        kindle_diag::diagnostic!(
+                            "weread: qr_login poll error retryable={} err={err}",
+                            err.retryable()
+                        );
                         if !err.retryable() {
                             shared.emit(Action::BackendQrError {
                                 generation,
@@ -969,12 +974,35 @@ impl BackendWorker {
             let Ok(client) = shared.authenticated_client() else {
                 return;
             };
-            let info = client.book_info(&book_id).await.ok();
-            let catalog = client.catalog(&book_id).await.ok();
-            let remote_pos = client.progress(&book_id).await.ok();
+            let info_res = client.book_info(&book_id).await;
+            let catalog_res = client.catalog(&book_id).await;
+            let progress_res = client.progress(&book_id).await;
             shared.persist_updated_session(&client);
 
+            let first_err_msg = {
+                let first_err = catalog_res
+                    .as_ref()
+                    .err()
+                    .or_else(|| info_res.as_ref().err())
+                    .or_else(|| progress_res.as_ref().err());
+                if let Some(err) = first_err {
+                    kindle_diag::diagnostic!(
+                        "weread: fetch_book_detail partial/error book_id={} err={}",
+                        book_id,
+                        err
+                    );
+                    Some(format_source_error(err))
+                } else {
+                    None
+                }
+            };
+            let info = info_res.ok();
+            let catalog = catalog_res.ok();
+            let remote_pos = progress_res.ok();
+
             if info.is_none() && catalog.is_none() && remote_pos.is_none() {
+                let message = first_err_msg.unwrap_or_else(|| crate::i18n::text("api_error"));
+                shared.emit(Action::BackendBookDetailFailed { book_id, message });
                 return;
             }
             let id_for_db = book_id.clone();
@@ -1061,6 +1089,15 @@ impl BackendWorker {
                 Ok(content) => {
                     let plain = content.plain_text.clone();
                     let html = content.html.clone();
+                    if plain.trim().is_empty() && html.trim().is_empty() {
+                        drop(inflight_guard);
+                        shared.emit(Action::BackendChapterFailed {
+                            book_id,
+                            chapter_index,
+                            message: crate::i18n::text("no_content"),
+                        });
+                        return;
+                    }
                     let bid = book_id.clone();
                     let _ = shared
                         .db
@@ -1087,8 +1124,17 @@ impl BackendWorker {
                     });
                 }
                 Err(err) => {
+                    kindle_diag::diagnostic!(
+                        "weread: fetch_chapter failed book_id={} chapter={} uid={} err={}",
+                        book_id,
+                        chapter_index,
+                        chapter_uid,
+                        err
+                    );
                     drop(inflight_guard);
-                    shared.emit(Action::BackendError {
+                    shared.emit(Action::BackendChapterFailed {
+                        book_id,
+                        chapter_index,
                         message: format_source_error(&err),
                     });
                 }

@@ -119,6 +119,8 @@ pub struct AppPreferences {
     pub keep_awake: bool,
     pub wifi_idle: bool,
     pub sleep_cover: bool,
+    #[serde(default)]
+    pub tap_cover_open_reader: bool,
     pub image_dithering: ImageDithering,
 }
 
@@ -151,6 +153,7 @@ impl Default for AppPreferences {
             keep_awake: true,
             wifi_idle: true,
             sleep_cover: true,
+            tap_cover_open_reader: false,
             image_dithering: ImageDithering::Off,
         }
     }
@@ -249,6 +252,7 @@ impl AppPreferences {
             "keep_awake" => &mut self.keep_awake,
             "wifi_idle" => &mut self.wifi_idle,
             "sleep_cover" => &mut self.sleep_cover,
+            "tap_cover_open_reader" => &mut self.tap_cover_open_reader,
             "reader_justify" | "justify" => &mut self.reader.justify,
             "reader_print_typography" | "print_typography" => &mut self.reader.print_typography,
             "reader_book_only" | "book_only" => &mut self.reader.book_only,
@@ -456,6 +460,7 @@ impl AppPreferences {
             "keep_awake" => self.keep_awake.to_string(),
             "wifi_idle" => self.wifi_idle.to_string(),
             "sleep_cover" => self.sleep_cover.to_string(),
+            "tap_cover_open_reader" => self.tap_cover_open_reader.to_string(),
             _ => String::new(),
         }
     }

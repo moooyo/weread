@@ -146,17 +146,31 @@ pub fn render_library_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
             } else {
                 None
             };
+            let (on_tap, on_long_press) = if app.preferences.tap_cover_open_reader {
+                (
+                    Action::OpenReaderForBook {
+                        book_id: book.id.clone(),
+                        chapter_index: None,
+                    },
+                    Some(Action::OpenBookDetail(book.id.clone())),
+                )
+            } else {
+                (
+                    Action::OpenBookDetail(book.id.clone()),
+                    Some(Action::OpenReaderForBook {
+                        book_id: book.id.clone(),
+                        chapter_index: None,
+                    }),
+                )
+            };
             ShelfCardItem {
                 title: &book.title,
                 subtitle_with_progress: Some(subs_with_prog[i].as_str()),
                 subtitle_plain: (!book.author.is_empty()).then_some(book.author.as_str()),
                 badge,
                 cover: app.covers.get_loaded(&book.id),
-                on_tap: Action::OpenReaderForBook {
-                    book_id: book.id.clone(),
-                    chapter_index: None,
-                },
-                on_long_press: Some(Action::OpenBookDetail(book.id.clone())),
+                on_tap,
+                on_long_press,
             }
         })
         .collect();
@@ -1188,6 +1202,8 @@ pub fn render_settings_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
         on_toggle_rotate_180: Action::TogglePortrait180,
         tap_zone_label,
         on_open_tap_zones: Action::OpenTapZonesDialog,
+        tap_cover_open_reader: app.preferences.tap_cover_open_reader,
+        on_toggle_tap_cover_open_reader: Action::TogglePreference("tap_cover_open_reader"),
         font_dir_summary,
         comic_smart_crop: false,
         on_toggle_comic_smart_crop: Action::ClearToast,

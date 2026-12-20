@@ -341,9 +341,18 @@ pub enum Action {
     BackendBookDetailReady {
         book_id: String,
     },
+    BackendBookDetailFailed {
+        book_id: String,
+        message: String,
+    },
     BackendChapterReady {
         book_id: String,
         chapter_index: u32,
+    },
+    BackendChapterFailed {
+        book_id: String,
+        chapter_index: u32,
+        message: String,
     },
     BackendInlineImageReady {
         book_id: String,
@@ -1030,7 +1039,7 @@ impl WereadEinkApp {
         .ok()
         .filter(|h| !h.trim().is_empty());
 
-        let is_missing_body = cached_body.is_none();
+        let is_missing_body = cached_body.is_none() && cached_html.is_none();
         let body = cached_body.unwrap_or_else(|| {
             if !self.offline && !self.demo_mode && self.backend.is_authenticated() {
                 format!("{}\n\n{}", chapter_title, i18n::text("loading_chapter"))
@@ -1152,6 +1161,11 @@ impl WereadEinkApp {
             if !uid.is_empty() {
                 self.backend
                     .fetch_chapter(self.reader.book_id.clone(), clamped_idx, uid);
+            } else {
+                // Local catalog is missing (e.g. opened directly from shelf before
+                // visiting book detail): fetch book metadata + TOC first so
+                // `BackendBookDetailReady` can resolve `chapter_uid` and fetch body.
+                self.backend.fetch_book_detail(self.reader.book_id.clone());
             }
         }
 
@@ -2941,6 +2955,50 @@ impl EinkApp for WereadEinkApp {
                         self.store.chapter_metadata(&book_id).unwrap_or_default();
                     ctx.request_refresh(RefreshIntent::UiNormal);
                 }
+                if self.screen == Screen::Reader && self.reader.book_id == book_id {
+                    let chapters = self.store.chapter_metadata(&book_id).unwrap_or_default();
+                    if !chapters.is_empty() && self.reader.chapters.is_empty() {
+                        let book_title = self.reader.book_title.clone();
+                        let saved_pos = self.store.position(&book_id).ok().flatten();
+                        let target_chapter = if self.reader.chapter_index == 0
+                            && self.reader.current_char_offset() == 0
+                        {
+                            saved_pos
+                                .as_ref()
+                                .map_or(self.reader.chapter_index, |p| p.chapter_index)
+                        } else {
+                            self.reader.chapter_index
+                        };
+                        let target_char = if self.reader.chapter_index == 0
+                            && self.reader.current_char_offset() == 0
+                        {
+                            saved_pos.as_ref().map_or(0, |p| p.char_offset)
+                        } else {
+                            self.reader.current_char_offset()
+                        };
+                        let chapter_count = chapters.len().max(1);
+                        self.reader.chapters = chapters;
+                        self.reader.reset_for_book(&book_id, &book_title, chapter_count);
+                        self.reader.controller.set_tap_zone_preset(self.tap_zone_preset);
+                        self.reader.unified.set_tap_zone_preset(self.tap_zone_preset);
+                        self.sync_reader_display_settings();
+                        self.load_reader_chapter(target_chapter, target_char, false, &theme);
+                        ctx.request_refresh(RefreshIntent::UiNormal);
+                    }
+                }
+            }
+            Action::BackendBookDetailFailed { book_id, message } => {
+                self.toast = Some(message.clone());
+                if self.screen == Screen::Reader
+                    && self.reader.book_id == book_id
+                    && self.reader.chapters.is_empty()
+                {
+                    let err_body = format!("{}\n\n{}", self.reader.chapter_title, message);
+                    self.reader.set_chapter_content(None, &err_body, &theme);
+                    let measurer = self.active_measurer();
+                    let _ = self.reader.repaginate(&theme, measurer, Some(0));
+                }
+                ctx.request_refresh(RefreshIntent::UiNormal);
             }
             Action::BackendChapterReady {
                 book_id,
@@ -2954,6 +3012,23 @@ impl EinkApp for WereadEinkApp {
                     self.load_reader_chapter(chapter_index, cur_char, false, &theme);
                     ctx.request_refresh(RefreshIntent::UiNormal);
                 }
+            }
+            Action::BackendChapterFailed {
+                book_id,
+                chapter_index,
+                message,
+            } => {
+                self.toast = Some(message.clone());
+                if self.screen == Screen::Reader
+                    && self.reader.book_id == book_id
+                    && self.reader.chapter_index == chapter_index
+                {
+                    let err_body = format!("{}\n\n{}", self.reader.chapter_title, message);
+                    self.reader.set_chapter_content(None, &err_body, &theme);
+                    let measurer = self.active_measurer();
+                    let _ = self.reader.repaginate(&theme, measurer, Some(0));
+                }
+                ctx.request_refresh(RefreshIntent::UiNormal);
             }
             Action::BackendInlineImageReady {
                 book_id,
