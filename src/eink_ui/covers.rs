@@ -22,11 +22,13 @@ use qrcode::{Color, QrCode};
 use crate::cache::{FileCache, decode_gray8_raw};
 
 pub const MAX_COVER_DIM: u32 = 1024;
-pub const COVER_TARGET_W: u32 = 240;
-pub const COVER_TARGET_H: u32 = 340;
+/// Exact physical size of shelf cover cards (`150 x 200` logical at `scale = 2`
+/// on both KSC and KPW6) so `surface.blit_image` hits the 1:1 row `memcpy` fast path.
+pub const COVER_TARGET_W: u32 = 300;
+pub const COVER_TARGET_H: u32 = 400;
 const MAX_COVER_FILE_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_COVER_LRU_BYTES: usize = 16 * 1024 * 1024;
-const DEFAULT_COVER_LRU_ENTRIES: usize = 64;
+const DEFAULT_COVER_LRU_ENTRIES: usize = 128;
 const NEGATIVE_ENTRY_WEIGHT_BYTES: usize = 64;
 
 fn cover_entry_weight(image: &Option<GrayImageRef>) -> usize {
@@ -153,6 +155,91 @@ fn resize_and_wrap_gray(
     ))
 }
 
+/// Decode raw image bytes into an exact `target_w x target_h` center-cropped
+/// (`ImageFit::Cover`) `GrayImageRef` off the UI thread so shelf cards blit 1:1.
+fn decode_exact_cover_off_thread(
+    bytes: &[u8],
+    target_w: u32,
+    target_h: u32,
+    generation: u64,
+) -> Option<GrayImageRef> {
+    if bytes.is_empty() || bytes.len() > MAX_COVER_FILE_BYTES || target_w == 0 || target_h == 0 {
+        return None;
+    }
+    if check_decode_cancelled().is_err() {
+        return None;
+    }
+    let _permit = decode_permit().ok()?;
+
+    // Fast path: pre-cropped exact-size WRG8 payload (zero resize!).
+    if let Some((w, h, pixels)) = decode_gray8_raw(bytes, (MAX_COVER_DIM, MAX_COVER_DIM)) {
+        if w == target_w && h == target_h {
+            return Some(GrayImageRef::new(
+                Arc::from(pixels),
+                w,
+                h,
+                generation,
+                SurfaceClass::PhotoRaw,
+            ));
+        }
+        return center_crop_and_resize_gray(pixels, w, h, target_w, target_h, generation);
+    }
+
+    let prepared = FileCache::prepare_cover_gray8_exact(bytes, target_w, target_h).ok()?;
+    let grayscale = prepared.into_gray();
+    let (w, h) = grayscale.dimensions();
+    (w > 0 && h > 0).then(|| {
+        GrayImageRef::from_vec(
+            grayscale.into_raw(),
+            w,
+            h,
+            generation,
+            SurfaceClass::PhotoRaw,
+        )
+    })
+}
+
+fn center_crop_and_resize_gray(
+    pixels: &[u8],
+    src_w: u32,
+    src_h: u32,
+    target_w: u32,
+    target_h: u32,
+    generation: u64,
+) -> Option<GrayImageRef> {
+    let sw = u64::from(src_w.max(1));
+    let sh = u64::from(src_h.max(1));
+    let dw = u64::from(target_w);
+    let dh = u64::from(target_h);
+    let crop = if sw * dh > sh * dw {
+        let cw = ((sh * dw + dh / 2) / dh).clamp(1, sw) as u32;
+        SourceRect {
+            x: (src_w.saturating_sub(cw)) / 2,
+            y: 0,
+            width: cw,
+            height: src_h.max(1),
+        }
+    } else if sw * dh < sh * dw {
+        let ch = ((sw * dh + dw / 2) / dw).clamp(1, sh) as u32;
+        SourceRect {
+            x: 0,
+            y: (src_h.saturating_sub(ch)) / 2,
+            width: src_w.max(1),
+            height: ch,
+        }
+    } else {
+        SourceRect::full(src_w.max(1), src_h.max(1))
+    };
+    let resized = resize_gray_triangle_q15(pixels, src_w, src_h, crop, target_w, target_h).ok()?;
+    Some(GrayImageRef::from_vec(
+        resized,
+        target_w,
+        target_h,
+        generation,
+        SurfaceClass::PhotoRaw,
+    ))
+}
+
 /// Persist a downloaded cover as a pre-decoded `WRG8` thumbnail inside
 /// `FileCache` and return the display-ready `GrayImageRef` completely off the UI
 /// thread without re-reading the written cache file back from disk.
@@ -165,9 +252,11 @@ pub fn prepare_and_cache_cover_off_thread(
     if bytes.is_empty() || bytes.len() > MAX_COVER_FILE_BYTES {
         return None;
     }
-    if let Ok(prepared) = FileCache::prepare_cover_gray8(bytes, COVER_TARGET_W, COVER_TARGET_H) {
+    if let Ok(prepared) =
+        FileCache::prepare_cover_gray8_exact(bytes, COVER_TARGET_W, COVER_TARGET_H)
+    {
         if let Ok(cache) = FileCache::open_deferred_maintenance(cache_dir, 64 * 1024 * 1024) {
-            let key = format!("cover-gray8:{book_id}");
+            let key = format!("cover-gray8-300x400:{book_id}");
             let _ = cache.put_prepared_gray8(&key, &prepared);
         }
         let grayscale = prepared.into_gray();
@@ -182,7 +271,7 @@ pub fn prepare_and_cache_cover_off_thread(
             ));
         }
     }
-    decode_gray_image_off_thread(bytes, COVER_TARGET_W, COVER_TARGET_H, generation)
+    decode_exact_cover_off_thread(bytes, COVER_TARGET_W, COVER_TARGET_H, generation)
 }
 
 /// Probe `FileCache` (or a local filesystem cover path) and decode the cover
@@ -194,6 +283,26 @@ pub fn load_cached_cover_off_thread(
     generation: u64,
 ) -> Option<GrayImageRef> {
     if let Ok(cache) = FileCache::open_deferred_maintenance(cache_dir, 64 * 1024 * 1024) {
+        let exact_key = format!("cover-gray8-300x400:{book_id}");
+        if let Ok(Some(path)) = cache.get(&exact_key)
+            && let Ok(meta) = fs::metadata(&path)
+            && meta.len() > 0
+            && (meta.len() as usize) <= MAX_COVER_FILE_BYTES
+            && let Ok(bytes) = fs::read(&path)
+            && let Ok(Some(img)) = with_background_decode::<_, kindle_imaging::decode_scheduler::DecodeCancelled>(
+                None,
+                || {
+                    Ok(decode_exact_cover_off_thread(
+                        &bytes,
+                        COVER_TARGET_W,
+                        COVER_TARGET_H,
+                        generation,
+                    ))
+                },
+            )
+        {
+            return Some(img);
+        }
         for key in [
             format!("cover-gray8:{book_id}"),
             format!("cover:{book_id}"),
@@ -210,7 +319,7 @@ pub fn load_cached_cover_off_thread(
                 && let Ok(Some(img)) = with_background_decode::<_, kindle_imaging::decode_scheduler::DecodeCancelled>(
                     None,
                     || {
-                        Ok(decode_gray_image_off_thread(
+                        Ok(decode_exact_cover_off_thread(
                             &bytes,
                             COVER_TARGET_W,
                             COVER_TARGET_H,
@@ -234,7 +343,7 @@ pub fn load_cached_cover_off_thread(
             return with_background_decode::<_, kindle_imaging::decode_scheduler::DecodeCancelled>(
                 None,
                 || {
-                    Ok(decode_gray_image_off_thread(
+                    Ok(decode_exact_cover_off_thread(
                         &bytes,
                         COVER_TARGET_W,
                         COVER_TARGET_H,

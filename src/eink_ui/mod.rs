@@ -64,6 +64,8 @@ use reader_view::{
 
 /// Named timer ID for debounced reading-progress persistence (avoids per-turn SQLite fsync).
 pub const TIMER_ID_FLUSH_PROGRESS: u64 = 100;
+/// Coalesces bursts of background shelf cover arrivals into a single EPDC repaint.
+pub const TIMER_ID_COVER_REFRESH: u64 = 101;
 
 const SKILLS_FALLBACK_QR_URL: &str = "https://weread.qq.com/r/weread-skills";
 
@@ -202,6 +204,7 @@ pub enum Action {
     ToggleShelfJump,
     SetShelfJumpGroup(usize),
     SetLibraryPage(usize),
+    FlushCoverRefresh,
     SyncBookshelf,
 
     // Bookstore / Search & IME
@@ -808,16 +811,42 @@ impl WereadEinkApp {
 
     /// Dispatch off-UI-thread cover disk-probe / network-fetch + `WRG8` decode
     /// for books visible on the current shelf page (zero JPEG/PNG/WRG8 I/O on UI thread).
+    fn is_book_visible_on_current_shelf_page(&self, book_id: &str) -> bool {
+        let page_size = screens::library_page_size(&self.theme_snapshot);
+        let filtered = self.filtered_library_books();
+        let total_pages = filtered.len().div_ceil(page_size).max(1);
+        let page = self.library_page.min(total_pages - 1);
+        let start = page * page_size;
+        let end = (start + page_size).min(filtered.len());
+        filtered[start..end].iter().any(|b| b.id == book_id)
+    }
+
     pub fn warm_visible_covers(&mut self) -> usize {
         let page_size = screens::library_page_size(&self.theme_snapshot);
-        let start = self.library_page * page_size;
-        let targets: Vec<(String, String)> = self
-            .filtered_library_books()
-            .into_iter()
-            .skip(start)
-            .take(page_size)
-            .map(|b| (b.id.clone(), b.cover_url.clone()))
-            .collect();
+        let filtered = self.filtered_library_books();
+        let total_pages = filtered.len().div_ceil(page_size).max(1);
+        let page = self.library_page.min(total_pages - 1);
+
+        // Warm current page first, then adjacent pages (`page + 1`, `page - 1`)
+        // so continuous left/right shelf paging hits RAM 100% with zero disk/network lag.
+        let mut pages_to_warm = Vec::with_capacity(3);
+        pages_to_warm.push(page);
+        if page + 1 < total_pages {
+            pages_to_warm.push(page + 1);
+        }
+        if page > 0 {
+            pages_to_warm.push(page - 1);
+        }
+
+        let mut targets: Vec<(String, String)> = Vec::with_capacity(page_size * pages_to_warm.len());
+        for p in pages_to_warm {
+            let start = p * page_size;
+            let end = (start + page_size).min(filtered.len());
+            for b in &filtered[start..end] {
+                targets.push((b.id.clone(), b.cover_url.clone()));
+            }
+        }
+
         let mut scheduled = 0usize;
         for (id, url) in targets {
             if !self.covers.is_probed(&id) && !url.is_empty() {
@@ -2197,11 +2226,17 @@ impl EinkApp for WereadEinkApp {
                 ctx.request_refresh(RefreshIntent::FastUi);
             }
             Action::SetLibraryPage(page) => {
+                ctx.cancel_timer(TIMER_ID_COVER_REFRESH);
                 self.library_page = page;
                 self.show_sort_popover = false;
                 self.shelf_jump_open = false;
                 let _ = self.warm_visible_covers();
                 ctx.request_refresh(RefreshIntent::FastUi);
+            }
+            Action::FlushCoverRefresh => {
+                if self.screen == Screen::Library {
+                    ctx.request_refresh(RefreshIntent::FastUi);
+                }
             }
             Action::SyncBookshelf => {
                 self.show_sort_popover = false;
@@ -3094,9 +3129,30 @@ impl EinkApp for WereadEinkApp {
                 }
             }
             Action::BackendCoverReady { book_id, image } => {
+                let is_detail_match = self
+                    .detail_book
+                    .as_ref()
+                    .is_some_and(|b| b.id == book_id);
+                let is_shelf_visible = self.screen == Screen::Library
+                    && self.is_book_visible_on_current_shelf_page(&book_id);
                 self.covers.insert(book_id, image);
-                if matches!(self.screen, Screen::Library | Screen::Detail | Screen::SleepCover) {
-                    ctx.request_refresh(RefreshIntent::UiNormal);
+                match self.screen {
+                    Screen::Library if is_shelf_visible => {
+                        // Coalesce burst of arriving covers into a single non-flashing
+                        // refresh so rapid shelf paging is never stalled by 15x GC16 frames.
+                        ctx.schedule_timer(
+                            TIMER_ID_COVER_REFRESH,
+                            std::time::Duration::from_millis(80),
+                            Action::FlushCoverRefresh,
+                        );
+                    }
+                    Screen::Detail if is_detail_match => {
+                        ctx.request_refresh(RefreshIntent::UiNormal);
+                    }
+                    Screen::SleepCover => {
+                        ctx.request_refresh(RefreshIntent::UiNormal);
+                    }
+                    _ => {}
                 }
             }
             Action::BackendCoverMissing { book_id } => {

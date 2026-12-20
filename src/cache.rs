@@ -99,6 +99,34 @@ fn encode_wrg8(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
     encoded
 }
 
+fn cover_center_crop(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> SourceRect {
+    let sw = u64::from(src_w.max(1));
+    let sh = u64::from(src_h.max(1));
+    let dw = u64::from(dst_w.max(1));
+    let dh = u64::from(dst_h.max(1));
+    if sw * dh > sh * dw {
+        let crop_w = ((sh * dw + dh / 2) / dh).clamp(1, sw) as u32;
+        let x = (src_w.saturating_sub(crop_w)) / 2;
+        SourceRect {
+            x,
+            y: 0,
+            width: crop_w,
+            height: src_h.max(1),
+        }
+    } else if sw * dh < sh * dw {
+        let crop_h = ((sw * dh + dw / 2) / dw).clamp(1, sh) as u32;
+        let y = (src_h.saturating_sub(crop_h)) / 2;
+        SourceRect {
+            x: 0,
+            y,
+            width: src_w.max(1),
+            height: crop_h,
+        }
+    } else {
+        SourceRect::full(src_w.max(1), src_h.max(1))
+    }
+}
+
 fn fit_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     if src_w <= max_w && src_h <= max_h {
         return (src_w, src_h);
@@ -232,6 +260,46 @@ impl FileCache {
         };
         let encoded = encode_wrg8(out_w, out_h, &final_pixels);
         let grayscale = GrayFrame::from_raw(out_w, out_h, final_pixels)
+            .context("construct cover grayscale image")?;
+        Ok(PreparedGray8 { encoded, grayscale })
+    }
+
+    /// Decode, center-crop to exact `target_width:target_height` aspect ratio
+    /// (`ImageFit::Cover`), Q15-Triangle-resize to exact `(target_width, target_height)`,
+    /// and encode as `WRG8` off the UI thread so shelf cover rendering hits the
+    /// 1:1 row `memcpy` fast path with zero per-frame UI-thread resampling.
+    pub fn prepare_cover_gray8_exact(
+        bytes: &[u8],
+        target_width: u32,
+        target_height: u32,
+    ) -> Result<PreparedGray8> {
+        ensure!(
+            target_width > 0 && target_height > 0,
+            "invalid thumbnail bounds"
+        );
+        let (src_w, src_h, src_pixels) = decode_to_gray8_bounded(bytes)?;
+        let crop = cover_center_crop(src_w, src_h, target_width, target_height);
+        let final_pixels = if crop.x == 0
+            && crop.y == 0
+            && crop.width == target_width
+            && crop.height == target_height
+            && src_w == target_width
+            && src_h == target_height
+        {
+            src_pixels
+        } else {
+            resize_gray_triangle_q15(
+                &src_pixels,
+                src_w,
+                src_h,
+                crop,
+                target_width,
+                target_height,
+            )
+            .context("resize cover thumbnail")?
+        };
+        let encoded = encode_wrg8(target_width, target_height, &final_pixels);
+        let grayscale = GrayFrame::from_raw(target_width, target_height, final_pixels)
             .context("construct cover grayscale image")?;
         Ok(PreparedGray8 { encoded, grayscale })
     }
