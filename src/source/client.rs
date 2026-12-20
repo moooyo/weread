@@ -1067,6 +1067,7 @@ impl WeReadClient {
         let url = reader_url(book_id, None)?;
         let request = self
             .web_request_template(Method::POST, "/web/book/chapterInfos")?
+            .header("Accept", "application/json, text/plain, */*")
             .header("Referer", url)
             .json(&json!({"bookIds": [book_id]}));
         let value = self.web_json_read(request).await?;

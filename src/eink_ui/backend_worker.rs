@@ -93,17 +93,45 @@ pub fn remote_book_to_domain(remote: &RemoteBook, on_shelf: bool) -> Book {
 
 /// Convert a [`RemoteChapter`] returned by `WeReadClient::catalog` into a
 /// [`Chapter`] header for SQLite persistence.
-pub fn remote_chapter_to_domain(book_id: &str, remote: &RemoteChapter) -> Chapter {
+///
+/// WeRead's `/web/book/chapterInfos` returns 1-based `chapterIdx` values (often
+/// with gaps after cover / zero-word entries are filtered out), whereas
+/// [`Store::replace_catalog`] requires contiguous zero-based `chapter_index`
+/// values (`0..chapters.len()`). Always assign the sequential zero-based index.
+pub fn remote_chapter_to_domain(book_id: &str, seq_index: u32, remote: &RemoteChapter) -> Chapter {
     Chapter {
         id: remote.uid.clone(),
         book_id: book_id.to_owned(),
-        index: remote.index,
+        index: seq_index,
         title: remote.title.clone(),
         cached: false,
         body: None,
         content_status: ContentStatus::Unknown,
         content_account_key: String::new(),
     }
+}
+
+fn resolve_remote_position_chapter_index(
+    pos: &SourceReadingPosition,
+    catalog: Option<&[RemoteChapter]>,
+) -> u32 {
+    if let Some(cat) = catalog {
+        if !pos.chapter_uid.is_empty()
+            && let Some(idx) = cat.iter().position(|rc| rc.uid == pos.chapter_uid)
+        {
+            return idx as u32;
+        }
+        if let Some(idx) = cat.iter().position(|rc| rc.index == pos.chapter_index) {
+            return idx as u32;
+        }
+        if !cat.is_empty() {
+            return pos
+                .chapter_index
+                .saturating_sub(1)
+                .min((cat.len() - 1) as u32);
+        }
+    }
+    pos.chapter_index.saturating_sub(1)
 }
 
 /// Format a human-readable account label from a persisted [`AuthSession`].
@@ -1023,17 +1051,27 @@ impl BackendWorker {
                         }
                         let _ = store.upsert_book(&book);
                     }
-                    if let Some(cat) = catalog {
+                    if let Some(ref cat) = catalog {
                         let chapters: Vec<Chapter> = cat
                             .iter()
-                            .map(|rc| remote_chapter_to_domain(&id_for_db, rc))
+                            .enumerate()
+                            .map(|(seq, rc)| remote_chapter_to_domain(&id_for_db, seq as u32, rc))
                             .collect();
-                        let _ = store.replace_catalog(&id_for_db, &chapters);
+                        if let Err(err) = store.replace_catalog(&id_for_db, &chapters) {
+                            kindle_diag::diagnostic!(
+                                "weread: replace_catalog failed book_id={} chapters={} err={}",
+                                id_for_db,
+                                chapters.len(),
+                                err
+                            );
+                        }
                     }
                     if let Some(pos) = remote_pos {
+                        let resolved_index =
+                            resolve_remote_position_chapter_index(&pos, catalog.as_deref());
                         let domain_pos = crate::domain::ReadingPosition {
                             book_id: id_for_db.clone(),
-                            chapter_index: pos.chapter_index,
+                            chapter_index: resolved_index,
                             char_offset: pos.chapter_offset,
                             updated_at: pos.updated_at,
                             device: pos.device,
@@ -1559,6 +1597,78 @@ impl BackendWorker {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn remote_catalog_with_one_based_and_gapped_indices_persists_to_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("library.sqlite")).unwrap();
+        let book_id = "CB_TEST_BOOK";
+        store
+            .upsert_book(&Book {
+                id: book_id.into(),
+                title: "Test Book".into(),
+                author: String::new(),
+                category: String::new(),
+                intro: String::new(),
+                cover_url: String::new(),
+                source: "weread".into(),
+                progress: 0.0,
+                total_chapters: 3,
+                cached_chapters: 0,
+                updated: false,
+                finished: false,
+                on_shelf: true,
+            })
+            .unwrap();
+        let remote = vec![
+            RemoteChapter {
+                uid: "1001".into(),
+                title: "Chapter 1".into(),
+                index: 2, // 1-based with cover skipped
+                word_count: 1500,
+                resource_url: String::new(),
+            },
+            RemoteChapter {
+                uid: "1002".into(),
+                title: "Chapter 2".into(),
+                index: 3,
+                word_count: 2000,
+                resource_url: String::new(),
+            },
+            RemoteChapter {
+                uid: "1005".into(),
+                title: "Chapter 3".into(),
+                index: 6, // gapped chapterIdx
+                word_count: 1800,
+                resource_url: String::new(),
+            },
+        ];
+        let chapters: Vec<Chapter> = remote
+            .iter()
+            .enumerate()
+            .map(|(seq, rc)| remote_chapter_to_domain(book_id, seq as u32, rc))
+            .collect();
+        store
+            .replace_catalog(book_id, &chapters)
+            .expect("replace_catalog must accept remapped zero-based chapters");
+        let loaded = store.chapter_metadata(book_id).unwrap();
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(loaded[0].index, 0);
+        assert_eq!(loaded[0].id, "1001");
+        assert_eq!(loaded[2].index, 2);
+        assert_eq!(loaded[2].id, "1005");
+
+        let pos = SourceReadingPosition {
+            chapter_uid: "1005".into(),
+            chapter_index: 6,
+            chapter_offset: 120,
+            progress: 50,
+            summary: String::new(),
+            updated_at: 1,
+            device: "test".into(),
+        };
+        assert_eq!(resolve_remote_position_chapter_index(&pos, Some(&remote)), 2);
+    }
 
     #[test]
     fn aborting_inflight_chapter_releases_tracker_for_refetch() {
