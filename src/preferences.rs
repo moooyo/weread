@@ -105,8 +105,6 @@ pub struct AppPreferences {
     pub popular: bool,
     pub mine: bool,
     pub pen_highlight: bool,
-    pub edge_guard: bool,
-    pub edge_region: u32,
     pub popup_height: u32,
     pub popup_position: String,
     pub popup_turn: bool,
@@ -139,8 +137,6 @@ impl Default for AppPreferences {
             popular: true,
             mine: true,
             pen_highlight: false,
-            edge_guard: true,
-            edge_region: 20,
             popup_height: 62,
             popup_position: "center".into(),
             popup_turn: false,
@@ -242,7 +238,6 @@ impl AppPreferences {
             "popular" => &mut self.popular,
             "mine" => &mut self.mine,
             "pen_highlight" => &mut self.pen_highlight,
-            "edge_guard" => &mut self.edge_guard,
             "popup_turn" => &mut self.popup_turn,
             "download_images" => &mut self.download_images,
             "download_article_images" => &mut self.download_article_images,
@@ -276,7 +271,6 @@ impl AppPreferences {
                     &[15, 16, 17, 18, 19, 20, 22, 24, 26, 28, 30, 32],
                 );
             }
-            "edge_region" => self.edge_region = stepped(self.edge_region, delta, 5, 10, 40),
             "popup_height" => self.popup_height = stepped(self.popup_height, delta, 4, 20, 90),
             "download_concurrency" => {
                 self.download_concurrency = stepped(
@@ -446,8 +440,6 @@ impl AppPreferences {
             "popular" => self.popular.to_string(),
             "mine" => self.mine.to_string(),
             "pen_highlight" => self.pen_highlight.to_string(),
-            "edge_guard" => self.edge_guard.to_string(),
-            "edge_region" => self.edge_region.to_string(),
             "popup_height" => self.popup_height.to_string(),
             "popup_position" => self.popup_position.clone(),
             "popup_turn" => self.popup_turn.to_string(),
@@ -473,7 +465,6 @@ impl AppPreferences {
         if !["side", "center", "bottom"].contains(&self.popup_position.as_str()) {
             self.popup_position = "center".into();
         }
-        self.edge_region = self.edge_region.clamp(10, 40);
         self.popup_height = self.popup_height.clamp(20, 90);
         self.download_concurrency = self.download_concurrency.clamp(1, MAX_DOWNLOAD_CONCURRENCY);
         self.reader.font_size = nearest(
@@ -768,8 +759,8 @@ mod tests {
         let mut preferences = AppPreferences::default();
         assert!(!preferences.set_choice("refresh_interval", "99"));
         assert!(!preferences.set_choice("view_mode", "invalid"));
-        assert!(preferences.adjust("edge_region", i32::MAX));
-        assert_eq!(preferences.edge_region, 40);
+        assert!(preferences.adjust("popup_height", i32::MAX));
+        assert_eq!(preferences.popup_height, 90);
         preferences.adjust("popup_height", i32::MIN);
         assert_eq!(preferences.popup_height, 20);
         preferences.reader.font_size = u32::MAX;
