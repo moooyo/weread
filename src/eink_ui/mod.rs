@@ -3205,6 +3205,24 @@ impl EinkApp for WereadEinkApp {
                     ctx.request_refresh(RefreshIntent::UiNormal);
                 }
             }
+            Screen::Library
+                if !self.shelf_jump_open && !self.shelf_filter_overflow_open =>
+            {
+                if let Gesture::Swipe { direction, .. } = gesture {
+                    let per_page = screens::library_page_size(&theme).max(1);
+                    let total_pages = self.filtered_library_books().len().div_ceil(per_page).max(1);
+                    let page = self.library_page.min(total_pages - 1);
+                    match direction {
+                        SwipeDirection::Left if page + 1 < total_pages => {
+                            ctx.dispatch(Action::SetLibraryPage(page + 1));
+                        }
+                        SwipeDirection::Right if page > 0 => {
+                            ctx.dispatch(Action::SetLibraryPage(page - 1));
+                        }
+                        _ => {}
+                    }
+                }
+            }
             Screen::SleepCover => {
                 if matches!(gesture, Gesture::Tap { .. }) {
                     ctx.dispatch(Action::ExitSleepCover);
