@@ -1470,6 +1470,7 @@ impl WereadEinkApp {
                     byte_offset: bm.char_offset as usize,
                     label,
                     location_meta,
+                    deleted: false,
                 }
             })
             .collect();
@@ -1681,6 +1682,20 @@ impl WereadEinkApp {
             .unified
             .apply_action(reader_action.clone(), scene.as_ref(), now);
 
+        // Persist any C8 soft-deleted bookmarks finalized when leaving Bookmarks / closing drawer.
+        if !res.committed_deleted_bookmarks.is_empty() {
+            for removed in &res.committed_deleted_bookmarks {
+                if let Some(bm) = self.reader.bookmarks.iter().find(|b| {
+                    b.chapter_index as usize == removed.chapter_index
+                        && b.char_offset as usize == removed.byte_offset
+                }) {
+                    let _ = self.store.delete_bookmark(&bm.id);
+                }
+            }
+            self.reader.bookmarks = load_bounded_bookmarks(&self.store, &self.reader.book_id, 64);
+            self.sync_unified_bookmarks();
+        }
+
         // Enrich lightbox caption with the HTML illustration caption when available.
         if let ReaderAction::OpenInlineImage(idx) = reader_action
             && let Some(caption) = self.reader.inline_image_caption_on_current_page(idx)
@@ -1786,14 +1801,8 @@ impl WereadEinkApp {
                 ctx.request_refresh(res.refresh_intent);
                 return;
             }
-            ReaderAction::RemoveBookmark(idx) => {
-                if let Some(bm) = self.reader.bookmarks.get(idx).cloned() {
-                    let _ = self.store.delete_bookmark(&bm.id);
-                    self.reader.bookmarks =
-                        load_bounded_bookmarks(&self.store, &self.reader.book_id, 64);
-                    self.sync_unified_bookmarks();
-                    self.toast = Some(i18n::text("bookmark_removed"));
-                }
+            ReaderAction::RemoveBookmark(_) | ReaderAction::RestoreBookmark(_) => {
+                // C8: soft-deleted/restored in place inside `ReaderController`; persisted on drawer close / tab leave.
                 ctx.request_refresh(res.refresh_intent);
                 return;
             }
@@ -2251,6 +2260,10 @@ impl EinkApp for WereadEinkApp {
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }
             Action::FocusSearchInput => {
+                if self.screen != Screen::Bookstore {
+                    self.screen = Screen::Bookstore;
+                    self.run_search();
+                }
                 let label = i18n::text("search");
                 self.search_input
                     .open_ime(&mut self.ime, ImeTarget::Search, &label, false);

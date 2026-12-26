@@ -15,17 +15,21 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::Utc;
+use kindle_app_shell::{
+    BookSearchBodyState, BookSearchPageModel, book_search_results_per_page,
+    render_in_book_search_page,
+};
 use kindle_book_kit::{
     AnnotationPageKey, BookReaderController, ChapterPrelayoutWorker, FlushReason, FontChoice,
     InBookSearchHit, InkAnnotationStore, InkLayoutSignature, PageTurnOutcome, PrelayoutKey,
     ProgressFlushPolicy, ReaderMargins, ReaderTypographyPrefs,
 };
 use kindle_eink_ui::{
-    Align, BoxStyle, Edges, FontFamily, Gray, GrayImageRef, IconId, ImageFit, InlineImageSlot,
-    Justify, LayoutStyle, PressStyle, RectI32, RichTextSpan, Size, StylusStroke, TextAlign,
-    TextInputState, TextSpanStyle, TextStyle, ThemeMetrics, Ui, action_button, bar_button,
-    empty_state, modal_backdrop, modal_dialog, pager, status_bar, tab_strip_styled, text_input,
-    touch_keyboard,
+    Align, BookSearchHitRowModel, BoxStyle, Edges, FontFamily, Gray, GrayImageRef, IconId,
+    ImageFit, InlineImageSlot, Justify, LayoutStyle, PagerModel, PressStyle, RectI32,
+    RichTextSpan, Size, StylusStroke, TextAlign, TextInputState, TextSpanStyle, TextStyle,
+    ThemeMetrics, Ui, empty_state, modal_backdrop, modal_dialog, pager, status_bar,
+    tab_strip_borderless, touch_keyboard,
 };
 use kindle_hw::profile::DeviceProfile;
 use kindle_hw::refresh::SwipeDirection;
@@ -33,11 +37,11 @@ use kindle_hw::status::SystemStatusSnapshot;
 use kindle_ime::{Dictionary, ImeController};
 use kindle_reader_kit::{
     ArcGlyphMeasurer, ControlProfile, PageScene, PanelActionButton, PanelRow, ReaderAction,
-    ReaderAppConfig, ReaderAppTab, ReaderController, ReaderDrawerState, ReaderDrawerTab,
-    ReaderFontEntry, ReaderPanelTab, ReaderRenderExtras, TextControlState, TextPrelayoutCache,
-    TocItem, build_layout_bound_annotation_key, build_text_page_scene, compute_page_anchor_hash,
-    is_toc_tab_active, reader_drawer_rows_per_page, render_reader_left_drawer, render_reader_view,
-    render_reader_view_mapped, save_ink_if_dirty,
+    ReaderAppConfig, ReaderAppTab, ReaderContentStatus, ReaderController, ReaderDrawerState,
+    ReaderDrawerTab, ReaderFontEntry, ReaderPanelTab, ReaderRenderExtras, TextControlState,
+    TextPrelayoutCache, TocItem, build_layout_bound_annotation_key, build_text_page_scene,
+    compute_page_anchor_hash, is_toc_tab_active, reader_drawer_rows_per_page,
+    render_reader_left_drawer, render_reader_view, render_reader_view_mapped, save_ink_if_dirty,
 };
 use kindle_text_layout::{
     BlockBoxSpec, GlyphMeasurer, LaidOutPage, LayoutConfig, PlacedBlockBox, RichBlock, SpanStyle,
@@ -355,6 +359,7 @@ pub fn build_weread_reader_app_config(
     ReaderAppConfig {
         search: true,
         script: false,
+        source_label: None,
         tabs: vec![thoughts_tab],
     }
 }
@@ -1346,6 +1351,8 @@ pub fn render_unified_reader_view(
             author: (!reader.book_author.is_empty()).then_some(reader.book_author.as_str()),
             discovered_fonts,
             toast_msg: None,
+            content_status: ReaderContentStatus::Ready,
+            search_highlight: None,
         };
         render_reader_view(ui, &reader.unified, &scene, &toc, &extras, i18n::reader_strings());
     }
@@ -1404,11 +1411,16 @@ pub fn render_reader_screen(
         reader.active_thought_modal.is_some() && reader.unified.lightbox().is_none();
     let show_search = reader.in_book_search_open && reader.unified.lightbox().is_none();
 
+    let search_kw = (!reader.in_book_search_input.is_empty()
+        && !reader.in_book_search_hits.is_empty())
+    .then_some(reader.in_book_search_input.text());
     let extras = ReaderRenderExtras {
         status,
         author: (!reader.book_author.is_empty()).then_some(reader.book_author.as_str()),
         discovered_fonts,
         toast_msg: (!show_search).then_some(toast_msg).flatten(),
+        content_status: ReaderContentStatus::Ready,
+        search_highlight: search_kw,
     };
 
     if !show_thoughts_drawer && !show_thought_modal && !show_search {
@@ -1487,26 +1499,56 @@ fn render_weread_thoughts_drawer(
             &drawer_sub,
             Action::ReaderSetSubPanel(ReaderSubPanel::None),
             |ui| {
-                tab_strip_styled(
-                    ui,
-                    &[
-                        (
-                            tab_all.as_str(),
-                            Action::ReaderSetThoughtsFilter(ThoughtsFilter::All),
-                        ),
-                        (
-                            tab_thoughts.as_str(),
-                            Action::ReaderSetThoughtsFilter(ThoughtsFilter::Thoughts),
-                        ),
-                        (
-                            tab_highlights.as_str(),
-                            Action::ReaderSetThoughtsFilter(ThoughtsFilter::Highlights),
-                        ),
-                    ],
-                    active_idx,
-                    false,
-                    Some(if t.scribe { 96 } else { 80 }),
-                );
+                // Head row: filter tabs + inline pager (zero bottom pager, P13).
+                ui.vstack(LayoutStyle::fill_width(), |ui| {
+                    ui.hstack(
+                        LayoutStyle::fill_width()
+                            .with_height(Size::Fixed(t.touch))
+                            .with_align(Align::Center)
+                            .with_justify(Justify::SpaceBetween),
+                        |ui| {
+                            tab_strip_borderless(
+                                ui,
+                                &[
+                                    (
+                                        tab_all.as_str(),
+                                        Action::ReaderSetThoughtsFilter(ThoughtsFilter::All),
+                                    ),
+                                    (
+                                        tab_thoughts.as_str(),
+                                        Action::ReaderSetThoughtsFilter(ThoughtsFilter::Thoughts),
+                                    ),
+                                    (
+                                        tab_highlights.as_str(),
+                                        Action::ReaderSetThoughtsFilter(ThoughtsFilter::Highlights),
+                                    ),
+                                ],
+                                active_idx,
+                                Some(if t.scribe { 76 } else { 68 }),
+                            );
+                            if total_pages > 1 {
+                                pager(
+                                    ui,
+                                    &PagerModel {
+                                        current_page: page + 1,
+                                        total_pages,
+                                        jump_open: false,
+                                        on_prev: (page > 0)
+                                            .then(|| Action::ReaderNotesPage(page - 1)),
+                                        on_open_jump: None,
+                                        on_next: (page + 1 < total_pages)
+                                            .then(|| Action::ReaderNotesPage(page + 1)),
+                                    },
+                                );
+                            }
+                        },
+                    );
+                    ui.panel(
+                        LayoutStyle::fill_width().with_height(Size::Fixed(t.rule_width)),
+                        BoxStyle::solid(t.palette.ink),
+                        |_| {},
+                    );
+                });
 
                 ui.vstack(LayoutStyle::fill().with_gap(0), |ui| {
                     if filtered.is_empty() {
@@ -1590,18 +1632,6 @@ fn render_weread_thoughts_drawer(
                         }
                     }
                 });
-
-                if total_pages > 1 {
-                    pager(
-                        ui,
-                        page + 1,
-                        total_pages,
-                        false,
-                        (page > 0).then(|| Action::ReaderNotesPage(page - 1)),
-                        None,
-                        (page + 1 < total_pages).then(|| Action::ReaderNotesPage(page + 1)),
-                    );
-                }
             },
         );
     });
@@ -1630,7 +1660,8 @@ fn render_thought_detail_modal(ui: &mut Ui<'_, Action>, modal: &ActiveThoughtMod
     });
 }
 
-/// Full-viewport in-book search overlay backed by `kindle_book_kit::search_chapters`.
+/// Full-viewport in-book search page (`KS1/KPW6-I8-BookSearch`, `S-*-A8-BookResults`)
+/// backed by `kindle_book_kit::search_chapters`.
 fn render_in_book_search_overlay(
     ui: &mut Ui<'_, Action>,
     reader: &ReaderState,
@@ -1639,164 +1670,112 @@ fn render_in_book_search_overlay(
     dict: &Dictionary,
 ) {
     let t = *ui.theme();
+    let strings = i18n::shell_strings();
     let keyboard_open = ime.is_open() && ime.active_target == Some(ImeTarget::InBookSearch);
-    let per_page: usize = if t.scribe {
-        if keyboard_open { 6 } else { 11 }
-    } else if keyboard_open {
-        3
-    } else {
-        7
-    };
+    let per_page = book_search_results_per_page(&t, keyboard_open);
     let total_pages = reader.in_book_search_hits.len().div_ceil(per_page).max(1);
     let page = reader.in_book_search_page.min(total_pages - 1);
     let start = page * per_page;
     let end = (start + per_page).min(reader.in_book_search_hits.len());
+    let search_btn_lbl = i18n::text("search");
 
-    ui.panel(LayoutStyle::fill(), BoxStyle::solid(t.palette.paper), |ui| {
-        status_bar(ui, status);
+    let mut distinct_chapters = std::collections::HashSet::new();
+    for h in &reader.in_book_search_hits {
+        distinct_chapters.insert(h.chapter_index);
+    }
+    let summary = strings
+        .search
+        .book_results_head(reader.in_book_search_hits.len(), distinct_chapters.len());
 
-        // Header: Back + text_input + Search action button.
-        let search_btn_lbl = i18n::text("search");
-        ui.panel(
-            LayoutStyle::fill_width()
-                .with_height(Size::Fixed(t.header_height))
-                .with_padding(Edges::vh(0, t.margin)),
-            BoxStyle::solid(t.palette.paper),
-            |ui| {
-                ui.hstack(
-                    LayoutStyle::fill()
-                        .with_align(Align::Center)
-                        .with_gap(t.gap_sm),
-                    |ui| {
-                        bar_button(
-                            ui,
-                            &i18n::reader_strings().back,
-                            Some(IconId::Back),
-                            false,
-                            Action::ReaderCloseInBookSearch,
-                        );
-                        let comp = (keyboard_open && !ime.input.composition.is_empty())
-                            .then_some(ime.input.composition.as_str());
-                        ui.vstack(LayoutStyle::fill_width(), |ui| {
-                            text_input(
-                                ui,
-                                &reader.in_book_search_input,
-                                comp,
-                                Some(IconId::Search),
-                                Action::ReaderFocusInBookSearch,
-                                Some(Action::ReaderClearInBookSearch),
-                            );
-                        });
-                        action_button(
-                            ui,
-                            &search_btn_lbl,
-                            None,
-                            true,
-                            true,
-                            Some(Action::ReaderExecuteInBookSearch),
-                        );
-                    },
-                );
+    let page_hits = &reader.in_book_search_hits[start..end];
+    let hit_storage: Vec<(String, String)> = page_hits
+        .iter()
+        .map(|hit| {
+            let ch_title = reader
+                .chapters
+                .iter()
+                .find(|c| c.index as usize == hit.chapter_index)
+                .map(|c| c.title.clone())
+                .unwrap_or_else(|| {
+                    i18n::format(
+                        "chapter_label",
+                        &[("index", (hit.chapter_index + 1).to_string())],
+                    )
+                });
+            let page_lbl = i18n::format("suite.list.jump_page_fmt", &[("page", "1".to_owned())]);
+            (ch_title, page_lbl)
+        })
+        .collect();
+    let hit_rows: Vec<BookSearchHitRowModel<'_, Action>> = page_hits
+        .iter()
+        .enumerate()
+        .map(|(i, hit)| BookSearchHitRowModel {
+            chapter: hit_storage[i].0.as_str(),
+            page_label: hit_storage[i].1.as_str(),
+            prefix: hit.prefix.as_str(),
+            matched: hit.matched.as_str(),
+            suffix: hit.suffix.as_str(),
+            on_tap: Action::ReaderJumpInBookHit {
+                chapter_index: hit.chapter_index as u32,
+                byte_offset: hit.byte_offset,
             },
-        );
-        ui.panel(
-            LayoutStyle::fill_width().with_height(Size::Fixed(t.control_border)),
-            BoxStyle::solid(t.palette.ink),
-            |_| {},
-        );
+        })
+        .collect();
 
-        // Hit list.
-        ui.vstack(
-            LayoutStyle::fill().with_padding(Edges::vh(t.gap_sm, t.margin)),
-            |ui| {
-                if reader.in_book_search_hits.is_empty() {
-                    let empty_msg = if reader.in_book_search_input.is_empty() {
-                        i18n::text("weread_in_book_search_placeholder")
-                    } else {
-                        i18n::text("weread_in_book_search_empty")
-                    };
-                    empty_state(ui, IconId::Search, &empty_msg, None, None::<(&str, Action)>);
-                } else {
-                    for (idx, hit) in reader.in_book_search_hits[start..end].iter().enumerate() {
-                        if idx > 0 {
-                            ui.panel(
-                                LayoutStyle::fill_width().with_height(Size::Fixed(t.rule_width)),
-                                BoxStyle::solid(t.palette.weak_line),
-                                |_| {},
-                            );
-                        }
-                        let ch_title = reader
-                            .chapters
-                            .iter()
-                            .find(|c| c.index as usize == hit.chapter_index)
-                            .map(|c| c.title.clone())
-                            .unwrap_or_else(|| {
-                                i18n::format(
-                                    "chapter_label",
-                                    &[("index", (hit.chapter_index + 1).to_string())],
-                                )
-                            });
-                        let snippet = format!("{}{}{}", hit.prefix, hit.matched, hit.suffix);
-                        let row = ui.panel(
-                            LayoutStyle::fill_width()
-                                .with_height(Size::Fixed(t.row_two_line_height))
-                                .with_padding(Edges::vh(t.gap_sm, t.gap_sm)),
-                            BoxStyle::solid(t.palette.paper),
-                            |ui| {
-                                ui.vstack(
-                                    LayoutStyle::fill()
-                                        .with_justify(Justify::Center)
-                                        .with_gap(2),
-                                    |ui| {
-                                        ui.text(
-                                            &ch_title,
-                                            TextStyle::new(t.meta_size, t.palette.muted)
-                                                .with_max_lines(1),
-                                        );
-                                        ui.text_with_layout(
-                                            &snippet,
-                                            TextStyle::new(t.body_size, t.palette.ink)
-                                                .with_max_lines(1),
-                                            LayoutStyle::fill_width(),
-                                        );
-                                    },
-                                );
-                            },
-                        );
-                        ui.on_touch(
-                            row,
-                            Action::ReaderJumpInBookHit {
-                                chapter_index: hit.chapter_index as u32,
-                                byte_offset: hit.byte_offset,
-                            },
-                            PressStyle::InvertBinary,
-                        );
-                    }
-                }
-            },
-        );
+    let body = if reader.in_book_search_input.is_empty() && reader.in_book_search_hits.is_empty() {
+        BookSearchBodyState::Idle {
+            recent: &[],
+            on_clear_recent: None,
+        }
+    } else if reader.in_book_search_hits.is_empty() {
+        BookSearchBodyState::Empty {
+            query: reader.in_book_search_input.text(),
+        }
+    } else {
+        BookSearchBodyState::Results {
+            summary: &summary,
+            hits: &hit_rows,
+            current_page: page + 1,
+            total_pages,
+            on_prev_page: (page > 0).then(|| Action::ReaderInBookSearchPage(page - 1)),
+            on_next_page: (page + 1 < total_pages)
+                .then(|| Action::ReaderInBookSearchPage(page + 1)),
+            jump_open: false,
+            on_toggle_jump: None,
+            jump_entries: &[],
+            jump_group_page: 1,
+            on_jump_prev_group: None,
+            on_jump_next_group: None,
+        }
+    };
 
-        if keyboard_open {
+    let comp = (keyboard_open && !ime.input.composition.is_empty())
+        .then_some(ime.input.composition.as_str());
+    render_in_book_search_page(
+        ui,
+        &BookSearchPageModel {
+            status,
+            on_back: Action::ReaderCloseInBookSearch,
+            input: &reader.in_book_search_input,
+            composition: comp,
+            on_focus_input: Action::ReaderFocusInBookSearch,
+            on_clear_input: Action::ReaderClearInBookSearch,
+            keyboard_open,
+            body,
+            toast_msg: None,
+        },
+        strings,
+        |ui| {
             touch_keyboard(
                 ui,
                 ime,
                 dict,
-                &i18n::shell_strings().ui.keyboard,
+                &strings.ui.keyboard,
                 &search_btn_lbl,
                 Action::Keyboard,
             );
-        } else if total_pages > 1 {
-            pager(
-                ui,
-                page + 1,
-                total_pages,
-                false,
-                (page > 0).then(|| Action::ReaderInBookSearchPage(page - 1)),
-                None,
-                (page + 1 < total_pages).then(|| Action::ReaderInBookSearchPage(page + 1)),
-            );
-        }
-    });
+        },
+    );
 }
 
 #[cfg(test)]

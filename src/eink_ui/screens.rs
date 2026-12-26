@@ -5,17 +5,17 @@ use kindle_app_shell::{
     AppKind, ConfirmDialogModel, DetailBookmarkItem, DetailCatalogContent, QrActionButton,
     QrActionCardModel, SearchBodyState, SearchPageModel, SearchResultItem, SettingRow,
     SettingsGroup, SettingsPageModel, SharedSettingsState, ShelfCardItem, ShelfMoreMenuModel,
-    ShelfPageModel, ShellHeader, ShellNavTab, SleepCoverModel, SnippetJumpItem,
-    ValueKind, WorkDetailModel, build_shared_settings_groups, detail_chapters_per_page,
-    render_confirm_dialog, render_qr_action_card, render_search_page, render_settings_page,
+    ShelfPageModel, ShellHeader, ShellNavTab, SleepCoverModel, SnippetJumpItem, ValueKind,
+    WorkDetailModel, build_shared_settings_groups, detail_chapters_per_page, render_confirm_dialog,
+    render_cover_grid, render_qr_action_card, render_search_page, render_settings_page,
     render_shelf_page, render_shell_frame, render_sleep_cover, render_snippet_list,
     render_tap_zone_dialog, render_work_detail_page, search_results_per_page, shelf_grid_dims,
     shelf_items_per_page,
 };
 use kindle_eink_ui::{
-    Align, BoxStyle, ChapterRowModel, ChapterTrailing, Edges, GrayImageRef, HeaderAction, IconId,
-    JumpPageEntry, Justify, LayoutStyle, PopoverItem, PressStyle, Size, TextAlign, TextStyle,
-    ThemeMetrics, Ui, empty_state, pager, tab_strip_styled, touch_keyboard,
+    Align, BoxStyle, ChapterRowModel, ChapterTrailing, Edges, GrayImageRef, HeaderAction,
+    HeaderPager, IconId, JumpPageEntry, Justify, LayoutStyle, PopoverItem, PressStyle, Size,
+    TextAlign, TextStyle, ThemeMetrics, Ui, empty_state, tab_strip_styled, touch_keyboard,
 };
 use kindle_hw::gestures::TapZonePreset;
 
@@ -216,7 +216,7 @@ pub fn render_library_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
         kind: AppKind::Text,
         status: &app.status_snapshot,
         nav_tabs: &nav_tabs,
-        on_open_search: Action::SelectNavTab(NavTab::Bookstore),
+        on_open_search: Action::FocusSearchInput,
         on_toggle_more_menu: Action::ToggleSortPopover,
         filters: &filters,
         active_filter,
@@ -244,14 +244,100 @@ pub fn render_library_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
     render_shelf_page(ui, &model, strings);
 }
 
-/// 2. Bookstore & Search screen (`KS1-I1-Search` / `KPW6-I1-Search`).
+/// 2. Bookstore (Tab 2, persistent bottom nav per `04-app-framework.md`) &
+///    Global Search (`KS1/KPW6-I1-Search` when searching or keyboard is docked).
 pub fn render_bookstore_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
     let t = *ui.theme();
     let strings = i18n::shell_strings();
     let keyboard_open =
         app.ime.is_open() && app.ime.active_target == Some(super::ImeTarget::Search);
-    let per_page = search_results_per_page(&t, keyboard_open);
     let query_empty = app.search_input.text().trim().is_empty();
+
+    // Top-level Tab 2 (`书城`) stays inside the persistent App Shell frame with
+    // bottom navigation + header inline pager + Search icon (`04-app-framework.md`).
+    if !keyboard_open && query_empty {
+        let nav_tabs = build_nav_tabs();
+        let (cols, _) = shelf_grid_dims(&t);
+        let per_page = shelf_items_per_page(&t).max(1);
+        let results = &app.search_results;
+        let total_pages = results.len().div_ceil(per_page).max(1);
+        let page = app.search_page.min(total_pages - 1);
+        let start = page * per_page;
+        let visible = &results[start..(start + per_page).min(results.len())];
+
+        let subs: Vec<String> = visible
+            .iter()
+            .map(|b| {
+                if b.category.is_empty() {
+                    b.author.clone()
+                } else {
+                    format!("{} · {}", b.author, b.category)
+                }
+            })
+            .collect();
+        let on_shelf_lbl = i18n::text("on_shelf");
+        let cards: Vec<ShelfCardItem<'_, Action>> = visible
+            .iter()
+            .enumerate()
+            .map(|(i, book)| ShelfCardItem {
+                title: &book.title,
+                subtitle_with_progress: Some(subs[i].as_str()),
+                subtitle_plain: Some(&book.author),
+                badge: book.on_shelf.then_some(on_shelf_lbl.as_str()),
+                cover: app.covers.get_loaded(&book.id),
+                on_tap: Action::OpenBookDetail(book.id.clone()),
+                on_long_press: None,
+            })
+            .collect();
+
+        let header = ShellHeader {
+            title: i18n::text_ref("weread_nav_store"),
+            left: None,
+            pager: (total_pages > 1).then(|| HeaderPager {
+                current_page: page + 1,
+                total_pages,
+                jump_open: false,
+                on_prev: (page > 0).then(|| Action::SetSearchPage(page - 1)),
+                on_open_jump: None,
+                on_next: (page + 1 < total_pages).then(|| Action::SetSearchPage(page + 1)),
+            }),
+            right: vec![HeaderAction::Icon {
+                icon: IconId::Search,
+                active: false,
+                inverted: false,
+                action: Action::FocusSearchInput,
+            }],
+        };
+
+        render_shell_frame(
+            ui,
+            Some(&app.status_snapshot),
+            Some(header),
+            Some((&nav_tabs, 1)),
+            app.toast.as_deref(),
+            |ui| {
+                if cards.is_empty() {
+                    let empty_t = i18n::text("no_books");
+                    empty_state(ui, IconId::Book, &empty_t, None, None);
+                } else {
+                    ui.vstack(
+                        LayoutStyle::fill().with_padding(Edges::new(
+                            t.shelf_grid_pad_top,
+                            t.margin,
+                            t.shelf_grid_pad_bottom,
+                            t.margin,
+                        )),
+                        |ui| {
+                            render_cover_grid(ui, cols, &cards, true, true);
+                        },
+                    );
+                }
+            },
+        );
+        return;
+    }
+
+    let per_page = search_results_per_page(&t, keyboard_open);
     let results = &app.search_results;
     let total_pages = results.len().div_ceil(per_page).max(1);
     let page = app.search_page.min(total_pages - 1);
@@ -311,6 +397,7 @@ pub fn render_bookstore_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
         })
         .collect();
 
+    let results_summary = strings.search.results_head(results.len(), 1);
     let body = if query_empty && results.is_empty() {
         SearchBodyState::Idle {
             recent: &recent_tags,
@@ -326,11 +413,10 @@ pub fn render_bookstore_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
     } else if results.is_empty() {
         SearchBodyState::Empty {
             query: app.search_input.text(),
-            secondary_cta: None,
-            on_clear_query: Action::ClearSearchInput,
         }
     } else {
         SearchBodyState::Results {
+            summary: Some(&results_summary),
             items: &items,
             current_page: page + 1,
             total_pages,
@@ -388,6 +474,7 @@ pub fn render_detail_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
             Some(ShellHeader {
                 title: &strings.detail.book_title,
                 left: Some((IconId::Back, Action::BackToLibrary)),
+                pager: None,
                 right: Vec::new(),
             }),
             None,
@@ -516,17 +603,11 @@ pub fn render_detail_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                     .detail_bookmarks
                     .iter()
                     .any(|bm| bm.chapter_index == ch.index);
-                let status_sub = if is_current {
-                    current_lbl
-                } else if is_read {
-                    strings.detail.status_read.as_str()
-                } else {
-                    strings.detail.status_unread.as_str()
-                };
+                let prog_lbl = is_current.then_some(current_lbl);
                 ChapterRowModel {
                     index_label: ch_indices[i].as_str(),
                     title: &ch.title,
-                    sub_line: t.scribe.then_some(status_sub),
+                    progress_label: prog_lbl,
                     is_current,
                     is_read,
                     has_bookmark,
@@ -537,6 +618,7 @@ pub fn render_detail_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                     },
                     batch_selected: None,
                     enabled: true,
+                    row_height: Some(t.detail_chapter_row_height),
                     on_tap: Some(Action::OpenReaderForBook {
                         book_id: book.id.clone(),
                         chapter_index: Some(ch.index),
@@ -570,36 +652,21 @@ pub fn render_detail_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
                     bm.label.as_str()
                 },
                 location_meta: bm_locs[i].as_str(),
-                on_jump: Action::OpenReaderForBook {
+                deleted: false,
+                on_jump: Some(Action::OpenReaderForBook {
                     book_id: book.id.clone(),
                     chapter_index: Some(bm.chapter_index),
-                },
-                on_delete: Action::DeleteDetailBookmark(bm.id.clone()),
+                }),
+                on_delete: Some(Action::DeleteDetailBookmark(bm.id.clone())),
+                on_restore: None,
             })
             .collect()
     } else {
         Vec::new()
     };
 
-    let reader_strings = i18n::reader_strings();
-    let empty_bm_rows = [ChapterRowModel {
-        index_label: "",
-        title: reader_strings.drawer_bookmarks_empty_title.as_str(),
-        sub_line: Some(reader_strings.drawer_bookmarks_empty_desc.as_str()),
-        is_current: false,
-        is_read: false,
-        has_bookmark: false,
-        trailing: ChapterTrailing::None,
-        batch_selected: None,
-        enabled: false,
-        on_tap: None,
-    }];
     let catalog = if is_bookmarks {
-        if bm_rows.is_empty() {
-            DetailCatalogContent::Chapters(&empty_bm_rows)
-        } else {
-            DetailCatalogContent::Bookmarks(&bm_rows)
-        }
+        DetailCatalogContent::Bookmarks(&bm_rows)
     } else {
         DetailCatalogContent::Chapters(&ch_rows)
     };
@@ -633,6 +700,7 @@ pub fn render_detail_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
         author: &book.author,
         position_label: pos_label.as_deref(),
         position_pct: Some(pct_str.as_str()),
+        position_progress: Some((book.progress * 100.0).round().clamp(0.0, 100.0) as u8),
         primary_label: read_label,
         on_primary: Action::OpenReaderForBook {
             book_id: book.id.clone(),
@@ -685,7 +753,7 @@ pub fn render_auth_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
     if app.auth_need_otp {
         buttons.push(QrActionButton {
             label: submit_lbl.as_str(),
-            icon: Some(IconId::Check),
+            icon: None,
             primary: true,
             enabled: app.auth_otp_digits.len() == 4 && !app.auth_otp_submitting,
             action: Some(Action::AuthOtpSubmit),
@@ -722,6 +790,7 @@ pub fn render_auth_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
         Some(ShellHeader {
             title: title.as_str(),
             left: Some((IconId::Back, Action::BackToLibrary)),
+            pager: None,
             right: vec![HeaderAction::Icon {
                 icon: IconId::Refresh,
                 active: false,
@@ -733,10 +802,14 @@ pub fn render_auth_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
         app.toast.as_deref(),
         |ui| {
             let model = QrActionCardModel {
-                heading: scan_lbl.as_str(),
+                heading: if app.auth_need_otp { scan_lbl.as_str() } else { "" },
                 qr_image: app.auth_qr_image.clone(),
                 placeholder_icon: IconId::Lock,
-                status: app.auth_status.as_str(),
+                status: if app.auth_status.is_empty() {
+                    scan_lbl.as_str()
+                } else {
+                    app.auth_status.as_str()
+                },
                 substatus: (!app.account_label.is_empty()).then_some(app.account_label.as_str()),
                 compact_inline: false,
                 buttons: &buttons,
@@ -864,12 +937,27 @@ pub fn render_auxiliary_screen(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
     let tab_notes = i18n::text("notes");
     let tab_stats = i18n::text("statistics");
 
+    let t = *ui.theme();
+    let notes_per_page = if t.scribe { 8 } else { 6 };
+    let notes_total_pages = app.all_notes.len().div_ceil(notes_per_page).max(1);
+    let notes_page = app.notes_page.min(notes_total_pages - 1);
+    let header_pager = (app.aux_tab == AuxTab::Notes && notes_total_pages > 1).then(|| HeaderPager {
+        current_page: notes_page + 1,
+        total_pages: notes_total_pages,
+        jump_open: false,
+        on_prev: (notes_page > 0).then(|| Action::SetNotesPage(notes_page - 1)),
+        on_open_jump: None,
+        on_next: (notes_page + 1 < notes_total_pages)
+            .then(|| Action::SetNotesPage(notes_page + 1)),
+    });
+
     render_shell_frame(
         ui,
         Some(&app.status_snapshot),
         Some(ShellHeader {
             title: &header_title,
             left: None,
+            pager: header_pager,
             right: vec![HeaderAction::Icon {
                 icon: IconId::Refresh,
                 active: false,
@@ -938,18 +1026,6 @@ fn render_notes_tab(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
             }
         },
     );
-
-    if total_pages > 1 {
-        pager(
-            ui,
-            page + 1,
-            total_pages,
-            false,
-            (page > 0).then(|| Action::SetNotesPage(page - 1)),
-            None,
-            (page + 1 < total_pages).then(|| Action::SetNotesPage(page + 1)),
-        );
-    }
 }
 
 fn render_statistics_tab(ui: &mut Ui<'_, Action>, app: &WereadEinkApp) {
